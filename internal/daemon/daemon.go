@@ -360,6 +360,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		repoStatuses = append(repoStatuses, RepoStatus{Repo: repo, Private: true, PollOK: true})
 	}
 
+	paused = d.Paused()
+
 	plan := d.planner.PlanTick(scheduler.TickInput{
 		Now:           now,
 		Config:        tickCfg,
@@ -418,12 +420,34 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 
 	spawnedPods := make([]scheduler.PodState, 0, len(plan.Spawns))
 	spawnedJobIDs := make(map[int64]bool, len(plan.Spawns))
-	for _, sp := range plan.Spawns {
+	for i, sp := range plan.Spawns {
+		if d.Paused() {
+			for _, rem := range plan.Spawns[i:] {
+				d.planner.ClearIssued(rem.JobID)
+			}
+			paused = true
+			if plan.Waiting == "" {
+				plan.Waiting = "paused"
+			}
+			break
+		}
+
 		jit, jitErr := d.forge.CreateJITConfig(ctx, sp.Repo, sp.RunnerName, sp.JobLabels)
 		if jitErr != nil {
 			d.planner.ClearIssued(sp.JobID)
 			d.logf("%s: CreateJITConfig for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, jitErr)
 			continue
+		}
+
+		if d.Paused() {
+			for _, rem := range plan.Spawns[i:] {
+				d.planner.ClearIssued(rem.JobID)
+			}
+			paused = true
+			if plan.Waiting == "" {
+				plan.Waiting = "paused"
+			}
+			break
 		}
 
 		runErr := d.docker.RunPod(ctx, RunPodSpec{

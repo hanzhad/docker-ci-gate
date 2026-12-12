@@ -628,3 +628,45 @@ func TestColdQuietBootGraceAndPausedReapContinuation(t *testing.T) {
 		t.Fatalf("unexpected cold_quiet reap: %+v", r)
 	}
 }
+
+func TestColdQuietUsesEffectiveJobClassForStolenLittlePod(t *testing.T) {
+	cfg := testConfig()
+	cfg.BootGraceSeconds = 90
+	cfg.ColdQuietTicks = 1
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	pod := PodState{
+		Name:       "stolen-pod",
+		RunnerName: "stolen-pod",
+		Repo:       "org/alpha",
+		JobID:      21,
+		SlotClass:  config.SlotBig,
+		JobClass:   config.SlotLittle,
+		CreatedAt:  t0,
+	}
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+	plan := p.PlanTick(TickInput{
+		Now:           t0.Add(120 * time.Second),
+		Config:        cfg,
+		MemoryAvailMB: intPtr(32768),
+		LoadAvg1m:     floatPtr(1.0),
+		ActivePods:    []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {
+				PollOK:  true,
+				Runners: []forge.Runner{{ID: 501, Name: "stolen-pod", Busy: false}},
+				QueuedJobs: []forge.WorkflowJob{
+					{ID: 99, RunID: 9, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0},
+				},
+			},
+		},
+	})
+
+	if len(plan.Reaps) != 0 {
+		t.Fatalf("expected 0 cold_quiet reaps when little job is queued, got %+v", plan.Reaps)
+	}
+	if p.State.QuietTicks[pod.Name] != 0 {
+		t.Fatalf("expected QuietTicks[%q] == 0, got %d", pod.Name, p.State.QuietTicks[pod.Name])
+	}
+}

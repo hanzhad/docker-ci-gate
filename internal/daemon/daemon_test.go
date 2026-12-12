@@ -31,8 +31,9 @@ type fakeForge struct {
 	jitCalls     []jitCall
 	deleteResult forge.DeleteResult
 	deleteErr    error
-	deleteCalls  []deleteCall
-	onListRuns   func()
+	deleteCalls       []deleteCall
+	onListRuns        func()
+	onCreateJITConfig func()
 }
 
 type jitCall struct {
@@ -83,12 +84,18 @@ func (f *fakeForge) ListRunJobs(_ context.Context, _ string, runID int64) ([]for
 
 func (f *fakeForge) CreateJITConfig(_ context.Context, repo, runnerName string, labels []string) (string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	cb := f.onCreateJITConfig
 	f.jitCalls = append(f.jitCalls, jitCall{repo: repo, runnerName: runnerName, labels: slices.Clone(labels)})
-	if f.jitErr != nil {
-		return "", f.jitErr
+	jitErr := f.jitErr
+	jitVal := f.jitValue
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
 	}
-	return f.jitValue, nil
+	if jitErr != nil {
+		return "", jitErr
+	}
+	return jitVal, nil
 }
 
 func (f *fakeForge) ListRunners(_ context.Context, repo string) ([]forge.Runner, error) {
@@ -125,6 +132,7 @@ type fakeDocker struct {
 	stopCalls    []string
 	forceCalls   []string
 	actionsOrder []string
+	onRunPod     func()
 }
 
 func (d *fakeDocker) ListPods(_ context.Context) ([]scheduler.PodState, error) {
@@ -138,11 +146,16 @@ func (d *fakeDocker) ListPods(_ context.Context) ([]scheduler.PodState, error) {
 
 func (d *fakeDocker) RunPod(_ context.Context, spec RunPodSpec) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	cb := d.onRunPod
 	d.actionsOrder = append(d.actionsOrder, "run:"+spec.Name)
 	d.runCalls = append(d.runCalls, spec)
-	if d.runErr != nil {
-		return d.runErr
+	runErr := d.runErr
+	d.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	if runErr != nil {
+		return runErr
 	}
 	return nil
 }
@@ -649,6 +662,144 @@ func TestMidTickPauseAndResumePreservedInSnapshot(t *testing.T) {
 	if d.Paused() || d.Snapshot().Paused {
 		t.Fatalf("expected Paused=false and Snapshot().Paused=false after mid-tick Resume(), got (%v, %v)", d.Paused(), d.Snapshot().Paused)
 	}
+}
+
+func TestMidPollPausePreventsSpawn(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	fg := newFakeForge()
+	fg.runs["org/app"] = []forge.WorkflowRun{{ID: 10, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+	fg.jobs[10] = []forge.WorkflowJob{{
+		ID: 55, RunID: 10, Repo: "org/app", Name: "test", Status: "queued",
+		Labels: []string{"self-hosted", "Linux", "local-docker"}, CreatedAt: t0,
+	}}
+	dk := &fakeDocker{}
+	planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "abcd1234" }))
+	d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+		WithClock(func() time.Time { return t0 }),
+		WithPlanner(planner),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	fg.onListRuns = func() {
+		if err := d.Pause(); err != nil {
+			t.Errorf("mid-poll Pause() error = %v", err)
+		}
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if len(dk.runCalls) != 0 {
+		t.Fatalf("expected 0 RunPod calls after mid-poll Pause(), got %d", len(dk.runCalls))
+	}
+	if len(fg.jitCalls) != 0 {
+		t.Fatalf("expected 0 CreateJITConfig calls after mid-poll Pause(), got %d", len(fg.jitCalls))
+	}
+	if !d.Paused() || !d.Snapshot().Paused {
+		t.Fatalf("expected Paused=true and Snapshot().Paused=true, got (%v, %v)", d.Paused(), d.Snapshot().Paused)
+	}
+	if snap := d.Snapshot(); snap.Waiting == nil || *snap.Waiting != "paused" {
+		t.Fatalf("expected Waiting=paused, got %v", snap.Waiting)
+	}
+	if _, exists := planner.State.Issued[55]; exists {
+		t.Fatalf("expected Issued[55] absent after mid-poll Pause()")
+	}
+}
+
+func TestMidSpawnLoopPauseClearsRemainingIssued(t *testing.T) {
+	t.Run("pause during CreateJITConfig before RunPod", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.Slots.Little.Count = 2
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{{ID: 10, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+		fg.jobs[10] = []forge.WorkflowJob{
+			{ID: 101, RunID: 10, Repo: "org/app", Name: "job-1", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0},
+			{ID: 102, RunID: 10, Repo: "org/app", Name: "job-2", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)},
+		}
+		dk := &fakeDocker{}
+		planner := scheduler.NewPlanner()
+		d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+			WithPlanner(planner),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		fg.onCreateJITConfig = func() {
+			if err := d.Pause(); err != nil {
+				t.Errorf("mid-loop Pause() error = %v", err)
+			}
+		}
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if len(fg.jitCalls) != 1 || len(dk.runCalls) != 0 {
+			t.Fatalf("expected jit=1 run=0, got jit=%d run=%d", len(fg.jitCalls), len(dk.runCalls))
+		}
+		for _, jobID := range []int64{101, 102} {
+			if _, exists := planner.State.Issued[jobID]; exists {
+				t.Fatalf("expected Issued[%d] cleared after mid-loop Pause()", jobID)
+			}
+		}
+		if !d.Paused() || !d.Snapshot().Paused {
+			t.Fatalf("expected Paused=true and Snapshot().Paused=true")
+		}
+		if snap := d.Snapshot(); snap.Waiting == nil || *snap.Waiting != "paused" {
+			t.Fatalf("expected Waiting=paused, got %v", snap.Waiting)
+		}
+	})
+
+	t.Run("pause during RunPod clears subsequent unspawned items", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.Slots.Little.Count = 2
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{{ID: 10, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+		fg.jobs[10] = []forge.WorkflowJob{
+			{ID: 201, RunID: 10, Repo: "org/app", Name: "job-1", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0},
+			{ID: 202, RunID: 10, Repo: "org/app", Name: "job-2", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)},
+		}
+		dk := &fakeDocker{}
+		planner := scheduler.NewPlanner()
+		d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+			WithPlanner(planner),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		dk.onRunPod = func() {
+			if err := d.Pause(); err != nil {
+				t.Errorf("mid-RunPod Pause() error = %v", err)
+			}
+		}
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if len(fg.jitCalls) != 1 || len(dk.runCalls) != 1 {
+			t.Fatalf("expected jit=1 run=1, got jit=%d run=%d", len(fg.jitCalls), len(dk.runCalls))
+		}
+		if _, exists := planner.State.Issued[201]; !exists {
+			t.Fatalf("expected Issued[201] retained for spawned pod")
+		}
+		if _, exists := planner.State.Issued[202]; exists {
+			t.Fatalf("expected Issued[202] cleared for unspawned item")
+		}
+		if !d.Paused() || !d.Snapshot().Paused {
+			t.Fatalf("expected Paused=true and Snapshot().Paused=true")
+		}
+		if snap := d.Snapshot(); snap.Waiting == nil || *snap.Waiting != "paused" {
+			t.Fatalf("expected Waiting=paused, got %v", snap.Waiting)
+		}
+	})
 }
 
 func TestSchedulerAndDaemonHaveNoExcludedTerms(t *testing.T) {

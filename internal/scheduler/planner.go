@@ -469,7 +469,11 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		delete(p.State.BusySince, pod.RunnerName)
 
 		age := in.Now.Sub(pod.CreatedAt)
-		queuedCount := queuedByRepoClass[pod.Repo][pod.SlotClass]
+		effClass := pod.JobClass
+		if effClass == "" {
+			effClass = pod.SlotClass
+		}
+		queuedCount := queuedByRepoClass[pod.Repo][effClass]
 		if age >= bootGrace && queuedCount == 0 {
 			p.State.QuietTicks[pod.Name]++
 			if p.State.QuietTicks[pod.Name] >= in.Config.ColdQuietTicks {
