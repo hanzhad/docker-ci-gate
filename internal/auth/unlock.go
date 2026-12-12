@@ -90,8 +90,14 @@ func (c *UnlockClient) Unlock(ctx context.Context, opts UnlockOptions) error {
 // ValidateAndStore validates tokenBytes against GET /user and writes the token
 // and expiry metadata into PATStore.
 func (c *UnlockClient) ValidateAndStore(ctx context.Context, tokenBytes []byte, explicitOwner string) error {
-	if len(bytes.TrimSpace(tokenBytes)) == 0 {
+	trimmed := bytes.TrimSpace(tokenBytes)
+	if len(trimmed) == 0 {
 		return fmt.Errorf("%w: token must not be empty", errPermanentUnlock)
+	}
+	for _, b := range trimmed {
+		if b <= 0x20 || b == 0x7f {
+			return fmt.Errorf("%w: token contains invalid whitespace or control character", errPermanentUnlock)
+		}
 	}
 
 	var normExplicit string
@@ -103,7 +109,7 @@ func (c *UnlockClient) ValidateAndStore(ctx context.Context, tokenBytes []byte, 
 		}
 	}
 
-	login, expiry, err := c.validateTokenWithGitHub(ctx, tokenBytes)
+	login, expiry, err := c.validateTokenWithGitHub(ctx, trimmed)
 	if err != nil {
 		return err
 	}
@@ -125,7 +131,7 @@ func (c *UnlockClient) ValidateAndStore(ctx context.Context, tokenBytes []byte, 
 		storeOpts = append(storeOpts, WithTmpfsChecker(c.TmpfsChecker))
 	}
 	store := NewPATStore(c.patDir(), storeOpts...)
-	return store.Set(targetOwner, string(tokenBytes), expiry)
+	return store.Set(targetOwner, string(trimmed), expiry)
 }
 
 func (c *UnlockClient) validateTokenWithGitHub(ctx context.Context, tokenBytes []byte) (string, string, error) {
@@ -150,8 +156,15 @@ func (c *UnlockClient) validateTokenWithGitHub(ctx context.Context, tokenBytes [
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		return "", "", fmt.Errorf("%w: github /user returned HTTP %d", errPermanentUnlock, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		if isRateLimitForbidden(resp.Header) {
+			return "", "", fmt.Errorf("github /user rate limited (HTTP 403)")
+		}
 		return "", "", fmt.Errorf("%w: github /user returned HTTP %d", errPermanentUnlock, resp.StatusCode)
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
@@ -207,6 +220,13 @@ func (c *UnlockClient) retryInterval() time.Duration {
 		return c.RetryInterval
 	}
 	return defaultRetryInterval
+}
+
+func isRateLimitForbidden(h http.Header) bool {
+	if strings.TrimSpace(h.Get("Retry-After")) != "" {
+		return true
+	}
+	return strings.TrimSpace(h.Get("X-RateLimit-Remaining")) == "0"
 }
 
 func (c *UnlockClient) logRedactedError(err error) {

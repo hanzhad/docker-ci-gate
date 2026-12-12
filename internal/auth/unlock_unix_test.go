@@ -383,3 +383,113 @@ func TestBuildWaitWorkerArgsForwardsGitHubURL(t *testing.T) {
 	}
 }
 
+func TestUnlockWaitMalformedTokenFailsFastWithoutRequest(t *testing.T) {
+	patDir := filepath.Join(t.TempDir(), "pat.d")
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	secret := "synthetic-pat-abc\ndef"
+	t.Setenv("GO_WANT_UNLOCK_WAIT_WORKER", "1")
+	t.Setenv("CI_GATE_TEST_PAT_DIR", patDir)
+	t.Setenv("CI_GATE_TEST_GITHUB_URL", srv.URL)
+	t.Setenv("CI_GATE_TEST_OWNER", "octo")
+	t.Setenv("CI_GATE_TEST_TIMEOUT", "10s")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	client := &UnlockClient{
+		PATDir:     patDir,
+		WorkerExe:  exe,
+		WorkerArgs: []string{"-test.run=^TestUnlockWaitWorkerHelperProcess$"},
+		LogWriter:  &logBuf,
+	}
+
+	err = client.Unlock(context.Background(), UnlockOptions{
+		Owner:   "octo",
+		Wait:    true,
+		Timeout: 10 * time.Second,
+		Stdin:   strings.NewReader(secret + "\n"),
+	})
+	if err == nil {
+		t.Fatal("expected error for malformed multiline token, got nil")
+	}
+	if attempts.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for malformed token, got %d", attempts.Load())
+	}
+	if strings.Contains(err.Error(), "synthetic-pat-abc") || strings.Contains(logBuf.String(), "synthetic-pat-abc") {
+		t.Fatal("malformed token error or logs leaked raw PAT")
+	}
+}
+
+func TestUnlockWaitRetriesRateLimited403ThenSucceeds(t *testing.T) {
+	patDir := filepath.Join(t.TempDir(), "pat.d")
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		switch n {
+		case 1:
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case 2:
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"You have exceeded a secondary rate limit"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"login":"octo"}`))
+		}
+	}))
+	defer srv.Close()
+
+	secret := "synthetic-pat-ratelimit-retry-123456"
+	t.Setenv("GO_WANT_UNLOCK_WAIT_WORKER", "1")
+	t.Setenv("CI_GATE_TEST_PAT_DIR", patDir)
+	t.Setenv("CI_GATE_TEST_GITHUB_URL", srv.URL)
+	t.Setenv("CI_GATE_TEST_OWNER", "octo")
+	t.Setenv("CI_GATE_TEST_TIMEOUT", "10s")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	client := &UnlockClient{
+		PATDir:     patDir,
+		WorkerExe:  exe,
+		WorkerArgs: []string{"-test.run=^TestUnlockWaitWorkerHelperProcess$"},
+		LogWriter:  &logBuf,
+	}
+
+	err = client.Unlock(context.Background(), UnlockOptions{
+		Owner:   "octo",
+		Wait:    true,
+		Timeout: 10 * time.Second,
+		Stdin:   strings.NewReader(secret + "\n"),
+	})
+	if err != nil {
+		t.Fatalf("expected rate-limited 403 to retry and succeed, got %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts (two rate-limited 403s + 200), got %d", attempts.Load())
+	}
+
+	store := NewPATStore(patDir, WithTmpfsChecker(func(string) error { return nil }))
+	got, err := store.GetToken("octo")
+	if err != nil {
+		t.Fatalf("store.GetToken failed: %v", err)
+	}
+	if got != secret {
+		t.Fatalf("stored token = %q, want %q", got, secret)
+	}
+}
+
