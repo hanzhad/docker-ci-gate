@@ -1,0 +1,539 @@
+package setup
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+
+	"github.com/hanzhad/docker-ci-gate/internal/network"
+)
+
+// Status represents the outcome of a single readiness check.
+type Status string
+
+const (
+	StatusPass Status = "pass"
+	StatusFail Status = "fail"
+	StatusSkip Status = "skip"
+	StatusInfo Status = "info"
+)
+
+const (
+	// DefaultKVMPath is the default KVM device path.
+	DefaultKVMPath = "/dev/kvm"
+	// DefaultWSLConfPath is the default WSL2 configuration path.
+	DefaultWSLConfPath = "/etc/wsl.conf"
+	// DefaultDockerDaemonJSONPath is the default Docker daemon configuration path.
+	DefaultDockerDaemonJSONPath = "/etc/docker/daemon.json"
+	// DefaultKataRuntimeType is the required containerd shim for Kata Containers 4.4.
+	DefaultKataRuntimeType = "io.containerd.kata-rs.v2"
+	// DefaultKeepaliveTaskName is the Windows scheduled task registered by windows/install-tasks.ps1.
+	DefaultKeepaliveTaskName = "ci-runner keepalive"
+)
+
+// DefaultKataConfigPaths lists standard locations for the Kata Dragonball TOML config.
+var DefaultKataConfigPaths = []string{
+	"/etc/kata-containers/configuration-dragonball.toml",
+	"/usr/share/defaults/kata-containers/configuration-dragonball.toml",
+	"/opt/kata/share/defaults/kata-containers/configuration-dragonball.toml",
+}
+
+// CheckResult describes one host readiness check.
+type CheckResult struct {
+	Name        string `json:"name"`
+	Status      Status `json:"status"`
+	Detail      string `json:"detail"`
+	Remediation string `json:"remediation,omitempty"`
+}
+
+// Report aggregates all readiness checks.
+type Report struct {
+	OK     bool          `json:"ok"`
+	Checks []CheckResult `json:"checks"`
+}
+
+// FS abstracts filesystem inspection and permission probing for unit tests.
+type FS interface {
+	ReadFile(path string) ([]byte, error)
+	Stat(path string) (os.FileInfo, error)
+	OpenRW(path string) error
+}
+
+// CommandRunner executes an external command and returns its combined output.
+type CommandRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+// Options configures host readiness inspection.
+type Options struct {
+	FS                   FS
+	RunCmd               CommandRunner
+	IsWSL                func() bool
+	KVMPath              string
+	WSLConfPath          string
+	DockerDaemonJSONPath string
+	KataConfigPaths      []string
+	KeepaliveTaskName    string
+}
+
+type osFS struct{}
+
+func (osFS) ReadFile(path string) ([]byte, error) {
+	return os.ReadFile(path)
+}
+
+func (osFS) Stat(path string) (os.FileInfo, error) {
+	return os.Stat(path)
+}
+
+func (osFS) OpenRW(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func defaultCommandRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+func defaultIsWSL(fsys FS) bool {
+	if strings.TrimSpace(os.Getenv("WSL_DISTRO_NAME")) != "" ||
+		strings.TrimSpace(os.Getenv("WSL_INTEROP")) != "" {
+		return true
+	}
+	data, err := fsys.ReadFile("/proc/version")
+	if err != nil {
+		return false
+	}
+	lower := strings.ToLower(string(data))
+	return strings.Contains(lower, "microsoft") || strings.Contains(lower, "wsl")
+}
+
+// Run executes all WSL2 Kata 4.4 host readiness checks and returns a Report.
+func Run(ctx context.Context, opts Options) Report {
+	fsys := opts.FS
+	if fsys == nil {
+		fsys = osFS{}
+	}
+	runCmd := opts.RunCmd
+	if runCmd == nil {
+		runCmd = defaultCommandRunner
+	}
+	isWSL := opts.IsWSL
+	if isWSL == nil {
+		isWSL = func() bool { return defaultIsWSL(fsys) }
+	}
+	kvmPath := strings.TrimSpace(opts.KVMPath)
+	if kvmPath == "" {
+		kvmPath = DefaultKVMPath
+	}
+	wslConfPath := strings.TrimSpace(opts.WSLConfPath)
+	if wslConfPath == "" {
+		wslConfPath = DefaultWSLConfPath
+	}
+	daemonJSONPath := strings.TrimSpace(opts.DockerDaemonJSONPath)
+	if daemonJSONPath == "" {
+		daemonJSONPath = DefaultDockerDaemonJSONPath
+	}
+	kataPaths := opts.KataConfigPaths
+	if len(kataPaths) == 0 {
+		kataPaths = DefaultKataConfigPaths
+	}
+	keepaliveTask := strings.TrimSpace(opts.KeepaliveTaskName)
+	if keepaliveTask == "" {
+		keepaliveTask = DefaultKeepaliveTaskName
+	}
+
+	checks := []CheckResult{
+		checkKVM(fsys, kvmPath),
+		checkWSLSystemd(fsys, wslConfPath),
+		checkDockerKataRuntime(fsys, daemonJSONPath),
+		checkKataDragonballConfig(fsys, kataPaths),
+		checkFirewallPrereqs(ctx, fsys, runCmd, daemonJSONPath),
+		checkWindowsKeepaliveTask(ctx, isWSL(), runCmd, keepaliveTask),
+	}
+
+	return BuildReport(checks)
+}
+
+// BuildReport computes OK from a slice of CheckResult items.
+func BuildReport(checks []CheckResult) Report {
+	ok := true
+	for _, c := range checks {
+		if c.Status == StatusFail {
+			ok = false
+			break
+		}
+	}
+	return Report{
+		OK:     ok,
+		Checks: checks,
+	}
+}
+
+// FormatReport writes a human-readable summary of a readiness report.
+func FormatReport(w io.Writer, r Report) {
+	for _, c := range r.Checks {
+		tag := strings.ToUpper(string(c.Status))
+		_, _ = fmt.Fprintf(w, "[%s] %s: %s\n", tag, c.Name, c.Detail)
+		if c.Remediation != "" && c.Status != StatusPass {
+			_, _ = fmt.Fprintf(w, "       remediation: %s\n", c.Remediation)
+		}
+	}
+	if r.OK {
+		_, _ = fmt.Fprintln(w, "overall: READY")
+	} else {
+		_, _ = fmt.Fprintln(w, "overall: NOT READY")
+	}
+}
+
+func checkKVM(fsys FS, path string) CheckResult {
+	const name = "kvm"
+	info, err := fsys.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return CheckResult{
+				Name:        name,
+				Status:      StatusFail,
+				Detail:      fmt.Sprintf("%s not found", path),
+				Remediation: "Enable nestedVirtualization=true in %USERPROFILE%\\.wslconfig and run 'wsl --shutdown'.",
+			}
+		}
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("stat %s: %v", path, err),
+			Remediation: "Verify KVM device permissions and nested virtualization support in WSL2.",
+		}
+	}
+	if info.IsDir() {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("%s is a directory, not a KVM device", path),
+			Remediation: "Ensure /dev/kvm is exposed by the WSL2 kernel.",
+		}
+	}
+	if err := fsys.OpenRW(path); err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("%s is not readable and writable: %v", path, err),
+			Remediation: "Add your user to the kvm group (sudo usermod -aG kvm $USER) and set /dev/kvm to 0660 root:kvm.",
+		}
+	}
+	return CheckResult{
+		Name:   name,
+		Status: StatusPass,
+		Detail: fmt.Sprintf("%s exists and is readable/writable", path),
+	}
+}
+
+func checkWSLSystemd(fsys FS, path string) CheckResult {
+	const name = "wsl_systemd"
+	data, err := fsys.ReadFile(path)
+	if err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("read %s: %v", path, err),
+			Remediation: "Create /etc/wsl.conf with '[boot]\\nsystemd=true' and run 'wsl --shutdown'.",
+		}
+	}
+	if hasWSLBootSystemd(string(data)) {
+		return CheckResult{
+			Name:   name,
+			Status: StatusPass,
+			Detail: fmt.Sprintf("%s enables systemd=true under [boot]", path),
+		}
+	}
+	return CheckResult{
+		Name:        name,
+		Status:      StatusFail,
+		Detail:      fmt.Sprintf("%s does not set systemd=true under [boot]", path),
+		Remediation: "Add '[boot]\\nsystemd=true' to /etc/wsl.conf and run 'wsl --shutdown'.",
+	}
+}
+
+func hasWSLBootSystemd(content string) bool {
+	section := ""
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			continue
+		}
+		if section != "boot" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = stripInlineComment(v)
+		if strings.EqualFold(strings.TrimSpace(k), "systemd") &&
+			strings.EqualFold(strings.TrimSpace(v), "true") {
+			return true
+		}
+	}
+	return false
+}
+
+type dockerDaemonConfig struct {
+	FirewallBackend string `json:"firewall-backend"`
+	Runtimes        map[string]struct {
+		RuntimeType string `json:"runtimeType"`
+		Path        string `json:"path"`
+	} `json:"runtimes"`
+}
+
+func checkDockerKataRuntime(fsys FS, path string) CheckResult {
+	const name = "docker_kata_runtime"
+	data, err := fsys.ReadFile(path)
+	if err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("read %s: %v", path, err),
+			Remediation: "Configure /etc/docker/daemon.json with runtimeType \"io.containerd.kata-rs.v2\" and restart dockerd.",
+		}
+	}
+	var cfg dockerDaemonConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("parse %s: %v", path, err),
+			Remediation: "Fix JSON syntax in /etc/docker/daemon.json and add runtimeType \"io.containerd.kata-rs.v2\".",
+		}
+	}
+	for rtName, rt := range cfg.Runtimes {
+		if strings.TrimSpace(rt.RuntimeType) == DefaultKataRuntimeType ||
+			strings.TrimSpace(rtName) == DefaultKataRuntimeType {
+			return CheckResult{
+				Name:   name,
+				Status: StatusPass,
+				Detail: fmt.Sprintf("%s registers %s (runtime %q)", path, DefaultKataRuntimeType, rtName),
+			}
+		}
+	}
+	return CheckResult{
+		Name:        name,
+		Status:      StatusFail,
+		Detail:      fmt.Sprintf("%s is missing runtime entry %s", path, DefaultKataRuntimeType),
+		Remediation: "Add '\"runtimes\": {\"kata\": {\"runtimeType\": \"io.containerd.kata-rs.v2\"}}' to /etc/docker/daemon.json and restart dockerd.",
+	}
+}
+
+func checkKataDragonballConfig(fsys FS, paths []string) CheckResult {
+	const name = "kata_dragonball_config"
+	var foundPath string
+	var data []byte
+	for _, p := range paths {
+		b, err := fsys.ReadFile(p)
+		if err == nil {
+			foundPath = p
+			data = b
+			break
+		}
+	}
+	if foundPath == "" {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("Kata Dragonball TOML config not found (checked %s)", strings.Join(paths, ", ")),
+			Remediation: "Install Kata Containers 4.4 (Dragonball) and set default_maxmemory = 0 and default_maxvcpus = 0 under [hypervisor.dragonball].",
+		}
+	}
+
+	maxMem, hasMem, maxVCPUs, hasVCPUs := parseKataDragonballLimits(string(data))
+	var problems []string
+	if !hasMem || maxMem != "0" {
+		if !hasMem {
+			problems = append(problems, "default_maxmemory is missing")
+		} else {
+			problems = append(problems, fmt.Sprintf("default_maxmemory=%s (want 0)", maxMem))
+		}
+	}
+	if !hasVCPUs || maxVCPUs != "0" {
+		if !hasVCPUs {
+			problems = append(problems, "default_maxvcpus is missing")
+		} else {
+			problems = append(problems, fmt.Sprintf("default_maxvcpus=%s (want 0)", maxVCPUs))
+		}
+	}
+	if len(problems) > 0 {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("%s: %s", foundPath, strings.Join(problems, "; ")),
+			Remediation: fmt.Sprintf("Set 'default_maxmemory = 0' and 'default_maxvcpus = 0' under [hypervisor.dragonball] in %s.", foundPath),
+		}
+	}
+	return CheckResult{
+		Name:   name,
+		Status: StatusPass,
+		Detail: fmt.Sprintf("%s sets default_maxmemory = 0 and default_maxvcpus = 0", foundPath),
+	}
+}
+
+func parseKataDragonballLimits(content string) (maxMem string, hasMem bool, maxVCPUs string, hasVCPUs bool) {
+	section := ""
+	hasAnySection := false
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(stripInlineComment(rawLine))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			hasAnySection = true
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			continue
+		}
+		if hasAnySection && section != "hypervisor.dragonball" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		switch key {
+		case "default_maxmemory":
+			maxMem = val
+			hasMem = true
+		case "default_maxvcpus":
+			maxVCPUs = val
+			hasVCPUs = true
+		}
+	}
+	return maxMem, hasMem, maxVCPUs, hasVCPUs
+}
+
+func checkFirewallPrereqs(ctx context.Context, fsys FS, runCmd CommandRunner, daemonJSONPath string) CheckResult {
+	const name = "firewall_prereqs"
+	prereqs := network.FirewallPrereqs{
+		DockerFirewallBackend: detectDockerFirewallBackend(ctx, fsys, runCmd, daemonJSONPath),
+		UFWActive:             isSystemdUnitActive(ctx, runCmd, "ufw"),
+		FirewalldActive:       isSystemdUnitActive(ctx, runCmd, "firewalld"),
+		HasXTPhysdev:          hasXTPhysdevSupport(ctx, fsys, runCmd),
+	}
+	if err := network.ValidateFirewallPrereqs(prereqs); err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      err.Error(),
+			Remediation: "Use Docker iptables firewall-backend, disable ufw/firewalld, ensure xt_physdev is available, and install ci-gate-firewall.service.",
+		}
+	}
+	return CheckResult{
+		Name:   name,
+		Status: StatusPass,
+		Detail: "Docker firewall backend, ufw/firewalld state, and xt_physdev prerequisites passed",
+	}
+}
+
+func detectDockerFirewallBackend(ctx context.Context, fsys FS, runCmd CommandRunner, daemonJSONPath string) string {
+	out, err := runCmd(ctx, "docker", "info", "--format", "{{.FirewallBackend.Driver}}")
+	if err == nil {
+		driver := strings.TrimSpace(string(out))
+		if driver != "" && driver != "<no value>" {
+			return driver
+		}
+	}
+	data, err := fsys.ReadFile(daemonJSONPath)
+	if err == nil {
+		var cfg dockerDaemonConfig
+		if json.Unmarshal(data, &cfg) == nil && strings.TrimSpace(cfg.FirewallBackend) != "" {
+			return strings.TrimSpace(cfg.FirewallBackend)
+		}
+	}
+	return "iptables"
+}
+
+func isSystemdUnitActive(ctx context.Context, runCmd CommandRunner, unit string) bool {
+	out, err := runCmd(ctx, "systemctl", "is-active", unit)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(out)), "active")
+}
+
+func hasXTPhysdevSupport(ctx context.Context, fsys FS, runCmd CommandRunner) bool {
+	if _, err := fsys.Stat("/sys/module/xt_physdev"); err == nil {
+		return true
+	}
+	if data, err := fsys.ReadFile("/proc/modules"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "xt_physdev ") || strings.TrimSpace(line) == "xt_physdev" {
+				return true
+			}
+		}
+	}
+	if _, err := runCmd(ctx, "modprobe", "--dry-run", "xt_physdev"); err == nil {
+		return true
+	}
+	return false
+}
+
+func checkWindowsKeepaliveTask(ctx context.Context, isWSL bool, runCmd CommandRunner, taskName string) CheckResult {
+	const name = "windows_keepalive_task"
+	remediation := fmt.Sprintf("Run windows/install-tasks.ps1 from PowerShell to register the %q scheduled task.", taskName)
+	if !isWSL {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusSkip,
+			Detail:      "non-WSL environment detected; skipping Windows keepalive scheduled task check",
+			Remediation: remediation,
+		}
+	}
+	out, err := runCmd(ctx, "schtasks.exe", "/Query", "/TN", taskName)
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("scheduled task %q not found or unreadable: %s", taskName, detail),
+			Remediation: remediation,
+		}
+	}
+	return CheckResult{
+		Name:   name,
+		Status: StatusPass,
+		Detail: fmt.Sprintf("Windows scheduled task %q is registered", taskName),
+	}
+}
+
+func stripInlineComment(s string) string {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#', ';':
+			if !inSingle && !inDouble {
+				return s[:i]
+			}
+		}
+	}
+	return s
+}

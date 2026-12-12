@@ -282,7 +282,7 @@ func (s *Server) newUnixHandler() http.Handler {
 
 func (s *Server) serveRoutes(w http.ResponseWriter, r *http.Request, requireBearer bool) {
 	switch r.URL.Path {
-	case "/v2/healthz":
+	case "/v2/health", "/v2/healthz":
 		if r.Method != http.MethodGet {
 			writeMethodNotAllowed(w, http.MethodGet)
 			return

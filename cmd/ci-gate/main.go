@@ -24,6 +24,7 @@ import (
 	"github.com/hanzhad/docker-ci-gate/internal/daemon"
 	"github.com/hanzhad/docker-ci-gate/internal/forge"
 	"github.com/hanzhad/docker-ci-gate/internal/mcp"
+	"github.com/hanzhad/docker-ci-gate/internal/setup"
 )
 
 var (
@@ -39,6 +40,7 @@ type cliDeps struct {
 	defaultGitHubURL  string
 	httpTimeout       time.Duration
 	tmpfsChecker      auth.TmpfsChecker
+	setupChecker      func(context.Context) setup.Report
 }
 
 func defaultCLIDeps() cliDeps {
@@ -115,6 +117,20 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 		}
 		return 0
 
+	case "setup":
+		if err := runSetupCmd(rest, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-gate setup: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "doctor":
+		if err := runDoctorCmd(rest, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-gate doctor: %v\n", err)
+			return 1
+		}
+		return 0
+
 	case "mcp":
 		if err := runMCPCmd(rest, stdin, stdout, stderr, deps); err != nil {
 			fmt.Fprintf(stderr, "ci-gate mcp: %v\n", err)
@@ -145,6 +161,8 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  status        Show current gate status")
 	_, _ = fmt.Fprintln(w, "  pause         Pause spawning new runner containers")
 	_, _ = fmt.Fprintln(w, "  resume        Resume spawning runner containers")
+	_, _ = fmt.Fprintln(w, "  setup         Check WSL2 Kata 4.4 host readiness and print remediation")
+	_, _ = fmt.Fprintln(w, "  doctor        Check host readiness, config, and Control API /v2/health")
 	_, _ = fmt.Fprintln(w, "  mcp           Run the stdio MCP server (ci_status, ci_doctor, ci_job_logs)")
 	_, _ = fmt.Fprintln(w, "  version       Print version and commit information")
 	_, _ = fmt.Fprintln(w, "  _sock-proxy   Bridge stdin/stdout to the Control API Unix socket")
@@ -562,6 +580,140 @@ func runResumeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 		return err
 	}
 	_, _ = fmt.Fprintln(stdout, "resumed")
+	return nil
+}
+
+func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var asJSON bool
+	fs.BoolVar(&asJSON, "json", false, "Print readiness report as JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	ctx := context.Background()
+	var report setup.Report
+	if deps.setupChecker != nil {
+		report = deps.setupChecker(ctx)
+	} else {
+		report = setup.Run(ctx, setup.Options{})
+	}
+
+	if err := writeSetupReport(stdout, report, asJSON); err != nil {
+		return err
+	}
+	if !report.OK {
+		return errors.New("host readiness checks failed")
+	}
+	return nil
+}
+
+func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var asJSON bool
+	var configPath string
+	var tFlags controlTransportFlags
+	fs.BoolVar(&asJSON, "json", false, "Print doctor report as JSON")
+	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
+	registerTransportFlags(fs, &tFlags)
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	ctx := context.Background()
+	effectiveDeps := deps
+	var checks []setup.CheckResult
+
+	if strings.TrimSpace(configPath) != "" {
+		cfg, err := config.Load(configPath)
+		if err != nil {
+			checks = append(checks, setup.CheckResult{
+				Name:        "config",
+				Status:      setup.StatusFail,
+				Detail:      fmt.Sprintf("load %s: %v", configPath, err),
+				Remediation: "Fix configuration errors in the config.yaml file passed to --config.",
+			})
+		} else {
+			checks = append(checks, setup.CheckResult{
+				Name:   "config",
+				Status: setup.StatusPass,
+				Detail: fmt.Sprintf("loaded %s (%d repos)", configPath, len(cfg.Repos)),
+			})
+			if strings.TrimSpace(cfg.ControlSocket) != "" {
+				effectiveDeps.defaultSocketPath = strings.TrimSpace(cfg.ControlSocket)
+			}
+			if strings.TrimSpace(cfg.ControlAddr) != "" {
+				effectiveDeps.defaultTCPAddr = strings.TrimSpace(cfg.ControlAddr)
+			}
+			if strings.TrimSpace(cfg.Paths.APITokenFile) != "" {
+				effectiveDeps.defaultTokenFile = strings.TrimSpace(cfg.Paths.APITokenFile)
+			}
+		}
+	}
+
+	var hostReport setup.Report
+	if deps.setupChecker != nil {
+		hostReport = deps.setupChecker(ctx)
+	} else {
+		hostReport = setup.Run(ctx, setup.Options{})
+	}
+	checks = append(checks, hostReport.Checks...)
+
+	client, err := resolveControlClient(tFlags, effectiveDeps)
+	if err != nil {
+		checks = append(checks, setup.CheckResult{
+			Name:        "control_api",
+			Status:      setup.StatusFail,
+			Detail:      fmt.Sprintf("resolve control client: %v", err),
+			Remediation: "Start the ci-gate daemon (docker compose up -d) or pass --socket/--addr.",
+		})
+	} else if _, err := client.do(ctx, http.MethodGet, "/v2/health"); err != nil {
+		checks = append(checks, setup.CheckResult{
+			Name:        "control_api",
+			Status:      setup.StatusFail,
+			Detail:      fmt.Sprintf("GET /v2/health failed: %v", err),
+			Remediation: "Start the ci-gate daemon (docker compose up -d) and verify Control API socket/port.",
+		})
+	} else {
+		checks = append(checks, setup.CheckResult{
+			Name:   "control_api",
+			Status: setup.StatusPass,
+			Detail: "Control API /v2/health is reachable",
+		})
+	}
+
+	report := setup.BuildReport(checks)
+	if err := writeSetupReport(stdout, report, asJSON); err != nil {
+		return err
+	}
+	if !report.OK {
+		return errors.New("doctor checks failed")
+	}
+	return nil
+}
+
+func writeSetupReport(w io.Writer, report setup.Report, asJSON bool) error {
+	if asJSON {
+		b, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode report: %w", err)
+		}
+		_, _ = fmt.Fprintln(w, string(b))
+		return nil
+	}
+	setup.FormatReport(w, report)
 	return nil
 }
 
