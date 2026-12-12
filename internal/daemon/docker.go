@@ -163,6 +163,10 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		return nil, errors.New("jitconfig must not be empty")
 	}
 
+	if strings.TrimSpace(spec.IPv4) != "" && strings.TrimSpace(spec.Network) == "" {
+		return nil, errors.New("pod IPv4 requires a user-defined Network")
+	}
+
 	image := strings.TrimSpace(spec.Image)
 	if image == "" {
 		image = c.Image

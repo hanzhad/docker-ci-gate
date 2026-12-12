@@ -245,6 +245,14 @@ func TestCLIDockerClientBuildRunArgsAndListPodsFiltering(t *testing.T) {
 	if err := cli.RunPod(context.Background(), spec); err != nil {
 		t.Fatalf("RunPod() error = %v", err)
 	}
+	if _, err := cli.BuildRunArgs(RunPodSpec{
+		Name:      "pod-bad-ip",
+		Repo:      "org/app",
+		JITConfig: "tok",
+		IPv4:      "10.249.0.3",
+	}); err == nil {
+		t.Fatalf("BuildRunArgs must fail when IPv4 is set without Network")
+	}
 	runCmd := recorded[0]
 	if slices.Contains(runCmd, "--rm") {
 		t.Fatalf("RunPod unexpectedly passed --rm: %v", runCmd)
