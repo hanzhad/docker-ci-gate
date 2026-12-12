@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/hanzhad/docker-ci-gate/internal/config"
 )
 
 const (
@@ -20,9 +21,7 @@ const (
 )
 
 var (
-	ownerNameRe = regexp.MustCompile(`^[a-z0-9-]+$`)
-
-	// ErrInvalidOwner indicates an owner name failed ^[a-z0-9-]+$ validation.
+	// ErrInvalidOwner indicates an owner name failed GitHub owner syntax validation.
 	ErrInvalidOwner = errors.New("invalid owner name")
 	// ErrNotTmpfs indicates a PAT directory is not backed by tmpfs.
 	ErrNotTmpfs = errors.New("path is not backed by tmpfs")
@@ -82,11 +81,11 @@ func NewPATStore(patDir string, opts ...PATStoreOption) *PATStore {
 	return s
 }
 
-// NormalizeOwner lowercases owner and validates it against ^[a-z0-9-]+$.
+// NormalizeOwner validates owner against GitHub owner syntax and returns its lowercase key.
 func NormalizeOwner(owner string) (string, error) {
-	norm := strings.ToLower(owner)
-	if norm == "" || !ownerNameRe.MatchString(norm) {
-		return "", fmt.Errorf("%w: must match ^[a-z0-9-]+$", ErrInvalidOwner)
+	norm, err := config.NormalizeOwner(owner)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidOwner, err)
 	}
 	return norm, nil
 }

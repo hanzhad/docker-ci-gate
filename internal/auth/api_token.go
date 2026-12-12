@@ -123,11 +123,42 @@ func LoadOrCreateAPIToken(path string) (APIToken, error) {
 		buf[i] = 0
 	}
 
-	if err := writeFileAtomic0600(parent, cleanPath, []byte(token)); err != nil {
+	if err := writeFileExclusive0600(parent, cleanPath, []byte(token)); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return LoadAPIToken(cleanPath)
+		}
 		return APIToken{}, fmt.Errorf("write api token %q: %w", cleanPath, err)
 	}
 
 	return APIToken{value: token}, nil
+}
+
+func writeFileExclusive0600(dir, targetPath string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpName)
+	}()
+
+	if err := tmp.Chmod(patFileMode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Link(tmpName, targetPath)
 }
 
 func ensureParentDir0700(parent string) error {

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -29,6 +30,8 @@ func TestPATStoreNormalizeOwnerValidation(t *testing.T) {
 		{"Octo-Cat-1", "octo-cat-1"},
 		{"a", "a"},
 		{"123", "123"},
+		{"a--b", "a--b"},
+		{"Acme", "acme"},
 	}
 	for _, tc := range valid {
 		got, err := NormalizeOwner(tc.in)
@@ -45,6 +48,8 @@ func TestPATStoreNormalizeOwnerValidation(t *testing.T) {
 		" ",
 		".",
 		"..",
+		"-a",
+		"a-",
 		"a/b",
 		"../a",
 		"octo_cat",
@@ -254,6 +259,52 @@ func TestAPITokenLoadCreateVerifyAndRedaction(t *testing.T) {
 	}
 	if loaded.VerifyBearer(created.Value()) {
 		t.Fatal("VerifyBearer accepted header without Bearer prefix")
+	}
+}
+
+func TestLoadOrCreateAPITokenConcurrent(t *testing.T) {
+	const workers = 32
+	tokenPath := filepath.Join(t.TempDir(), "state", "api.token")
+
+	start := make(chan struct{})
+	type result struct {
+		val string
+		err error
+	}
+	results := make([]result, workers)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			tok, err := LoadOrCreateAPIToken(tokenPath)
+			results[idx] = result{val: tok.Value(), err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	diskBytes, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) failed: %v", tokenPath, err)
+	}
+	loaded, err := LoadAPIToken(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadAPIToken(%q) failed: %v", tokenPath, err)
+	}
+	if string(diskBytes) != loaded.Value() {
+		t.Fatalf("on-disk bytes %q != LoadAPIToken().Value() %q", string(diskBytes), loaded.Value())
+	}
+
+	for i, res := range results {
+		if res.err != nil {
+			t.Fatalf("worker %d LoadOrCreateAPIToken error = %v", i, res.err)
+		}
+		if res.val != loaded.Value() {
+			t.Fatalf("worker %d returned %q != persisted %q", i, res.val, loaded.Value())
+		}
 	}
 }
 
