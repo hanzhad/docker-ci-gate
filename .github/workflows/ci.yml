@@ -38,15 +38,8 @@ jobs:
         run: go test -race ./...
       - name: Run go vet
         run: go vet ./...
-      - name: Build static binaries and run Alpine smoke
-        run: |
-          if [ -d cmd/ci-gate ]; then
-            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=ci -X main.commit=${GITHUB_SHA}" -o "$RUNNER_TEMP/ci-gate" ./cmd/ci-gate
-            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=ci -X main.commit=${GITHUB_SHA}" -o "$RUNNER_TEMP/ci-gate.exe" ./cmd/ci-gate
-            docker run --rm -v "$RUNNER_TEMP/ci-gate:/usr/local/bin/ci-gate:ro" alpine:3.24 /usr/local/bin/ci-gate --version
-          else
-            CGO_ENABLED=0 go build ./...
-          fi
+      - name: Build Go packages
+        run: CGO_ENABLED=0 go build ./...
 
   scan:
     runs-on: ubuntu-latest

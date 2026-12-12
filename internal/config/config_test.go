@@ -173,6 +173,99 @@ paths:
 	}
 }
 
+func TestParseStrictYAMLAndEmptyDocuments(t *testing.T) {
+	t.Run("rejects unknown top-level key", func(t *testing.T) {
+		if _, err := Parse([]byte("memory_floor_mb: 4096\n")); err == nil {
+			t.Fatal("Parse(memory_floor_mb) succeeded, want unknown-field error")
+		}
+	})
+
+	t.Run("rejects unknown nested key", func(t *testing.T) {
+		if _, err := Parse([]byte("slots:\n  big:\n    unknown: 1\n")); err == nil {
+			t.Fatal("Parse(slots.big.unknown) succeeded, want unknown-field error")
+		}
+	})
+
+	t.Run("rejects trailing multi-document YAML", func(t *testing.T) {
+		if _, err := Parse([]byte("host_tag: a\n---\nhost_tag: b\n")); err == nil {
+			t.Fatal("Parse(multi-doc) succeeded, want error")
+		}
+	})
+
+	t.Run("empty and comment-only YAML keep defaults", func(t *testing.T) {
+		want := DefaultConfig()
+		for _, raw := range []string{"", "   \n\n", "# comment only\n# second line\n"} {
+			got, err := Parse([]byte(raw))
+			if err != nil {
+				t.Fatalf("Parse(%q) error = %v", raw, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("Parse(%q) != DefaultConfig()", raw)
+			}
+		}
+	})
+}
+
+func TestOwnerAndRepoHelpers(t *testing.T) {
+	ownerCases := []struct {
+		in      string
+		wantOK  bool
+		wantKey string
+	}{
+		{"a--b", true, "a--b"},
+		{"-a", false, ""},
+		{"a_b", false, ""},
+		{"", false, ""},
+		{"Acme", true, "acme"},
+		{"a", true, "a"},
+		{"a-", false, ""},
+	}
+	for _, tc := range ownerCases {
+		if got := ValidOwner(tc.in); got != tc.wantOK {
+			t.Errorf("ValidOwner(%q) = %v, want %v", tc.in, got, tc.wantOK)
+		}
+		key, err := NormalizeOwner(tc.in)
+		if (err == nil) != tc.wantOK {
+			t.Errorf("NormalizeOwner(%q) err = %v, wantOK = %v", tc.in, err, tc.wantOK)
+		}
+		if err == nil && key != tc.wantKey {
+			t.Errorf("NormalizeOwner(%q) = %q, want %q", tc.in, key, tc.wantKey)
+		}
+	}
+
+	repoCases := []struct {
+		full      string
+		wantOK    bool
+		wantOwner string
+		wantRepo  string
+		wantKey   string
+	}{
+		{"-a/r", false, "", "", ""},
+		{"a_b/r", false, "", "", ""},
+		{"a--b/r", true, "a--b", "r", "a--b"},
+		{"a/b.", true, "a", "b.", "a"},
+		{"a/..", false, "", "", ""},
+		{"a/.", false, "", "", ""},
+		{"a/.git", true, "a", ".git", "a"},
+		{"", false, "", "", ""},
+		{"Acme/App", true, "Acme", "App", "acme"},
+		{"a/b/c", false, "", "", ""},
+	}
+	for _, tc := range repoCases {
+		if got := ValidOwnerRepo(tc.full); got != tc.wantOK {
+			t.Errorf("ValidOwnerRepo(%q) = %v, want %v", tc.full, got, tc.wantOK)
+		}
+		owner, repo, key, err := ParseOwnerRepo(tc.full)
+		if (err == nil) != tc.wantOK {
+			t.Errorf("ParseOwnerRepo(%q) err = %v, wantOK = %v", tc.full, err, tc.wantOK)
+		}
+		if err == nil && (owner != tc.wantOwner || repo != tc.wantRepo || key != tc.wantKey) {
+			t.Errorf("ParseOwnerRepo(%q) = (%q, %q, %q), want (%q, %q, %q)",
+				tc.full, owner, repo, key, tc.wantOwner, tc.wantRepo, tc.wantKey)
+		}
+	}
+}
+
 func TestNodeLabelsAndResolveLabel(t *testing.T) {
 	cfg := DefaultConfig()
 	// With mega.count == 0, mega and local-docker-mega must be omitted.

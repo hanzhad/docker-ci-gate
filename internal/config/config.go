@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -166,8 +168,20 @@ func Parse(data []byte) (Config, error) {
 	defaultPaths := cfg.Paths
 	defaultSock := cfg.ControlSocket
 
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("parse config yaml: %w", err)
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		if !errors.Is(err, io.EOF) {
+			return Config{}, fmt.Errorf("parse config yaml: %w", err)
+		}
+	} else {
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			if err == nil {
+				return Config{}, errors.New("parse config yaml: unexpected trailing YAML document")
+			}
+			return Config{}, fmt.Errorf("parse config yaml: %w", err)
+		}
 	}
 
 	syncDerivedPaths(&cfg, defaultPaths, defaultSock)
@@ -369,7 +383,7 @@ func (c Config) Validate() error {
 	}
 
 	for _, full := range c.Repos {
-		if !validOwnerRepo(full) {
+		if !ValidOwnerRepo(full) {
 			errs = append(errs, fmt.Errorf("invalid repo %q: expected owner/repo", full))
 		}
 	}
@@ -387,16 +401,33 @@ func (c Config) Validate() error {
 	return errors.Join(errs...)
 }
 
-func validOwnerRepo(full string) bool {
+// ValidOwner reports whether owner matches GitHub owner syntax.
+func ValidOwner(owner string) bool {
+	return ownerRe.MatchString(owner)
+}
+
+// NormalizeOwner validates owner against ValidOwner and returns its lowercase key.
+func NormalizeOwner(owner string) (string, error) {
+	if !ValidOwner(owner) {
+		return "", fmt.Errorf("invalid owner %q", owner)
+	}
+	return strings.ToLower(owner), nil
+}
+
+// ParseOwnerRepo validates full as "owner/repo" and returns owner, repo, and lowercase ownerKey.
+func ParseOwnerRepo(full string) (owner, repo, ownerKey string, err error) {
 	if strings.Count(full, "/") != 1 {
-		return false
+		return "", "", "", fmt.Errorf("invalid repo %q: expected owner/repo", full)
 	}
 	owner, repo, ok := strings.Cut(full, "/")
-	if !ok || owner == "" || repo == "" {
-		return false
+	if !ok || !ValidOwner(owner) || repo == "" || repo == "." || repo == ".." || !repoRe.MatchString(repo) {
+		return "", "", "", fmt.Errorf("invalid repo %q: expected owner/repo", full)
 	}
-	if repo == "." || repo == ".." {
-		return false
-	}
-	return ownerRe.MatchString(owner) && repoRe.MatchString(repo)
+	return owner, repo, strings.ToLower(owner), nil
+}
+
+// ValidOwnerRepo reports whether full is a valid "owner/repo" slug.
+func ValidOwnerRepo(full string) bool {
+	_, _, _, err := ParseOwnerRepo(full)
+	return err == nil
 }
