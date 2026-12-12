@@ -5,3 +5,7 @@ __pycache__/
 .local/
 .devcontainer/agent.env
 .devcontainer/.env
+/ci-gate
+/ci-gate.exe
+*.exe
+coverage.out
