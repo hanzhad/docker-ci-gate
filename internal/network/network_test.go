@@ -137,6 +137,25 @@ func TestManagerReconcilesExistingSubnetAndRetainsFailedRollbackIndex(t *testing
 	if pn2.Index == 0 {
 		t.Fatalf("index 0 must not be reused after failed rollback rm; got %+v", pn2)
 	}
+
+	// 3. Exhausting all overlap retries must return an allocation error and NEVER issue network connect.
+	var exhaustedCmds []string
+	exhaustMgr := NewManager(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		line := strings.Join(args, " ")
+		exhaustedCmds = append(exhaustedCmds, line)
+		if strings.Contains(line, "network create") {
+			return []byte("Pool overlaps with other one on this address space"), errors.New("exit 1")
+		}
+		return nil, nil
+	})
+	if _, err := exhaustMgr.CreatePodNet(context.Background(), "eeeeeeee", "ci-egress"); err == nil || !strings.Contains(err.Error(), "allocate") {
+		t.Fatalf("expected allocation error on exhausted overlap retries, got %v", err)
+	}
+	for _, cmd := range exhaustedCmds {
+		if strings.Contains(cmd, "network connect") {
+			t.Fatalf("network connect must never run when network create did not succeed: %v", exhaustedCmds)
+		}
+	}
 }
 
 func TestFirewallPrereqsAndScriptRules(t *testing.T) {

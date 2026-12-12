@@ -191,11 +191,13 @@ func (m *Manager) CreatePodNet(ctx context.Context, hex8, egressContainer string
 
 	var pn PodNet
 	var idx uint16
+	created := false
+	var overlapIndices []uint16
 	for attempt := 0; attempt < 32; attempt++ {
 		var err error
 		idx, err = m.reserveNextIndex()
 		if err != nil {
-			return PodNet{}, err
+			break
 		}
 		pn, err = AllocateSubnet(idx, hex8)
 		if err != nil {
@@ -214,16 +216,23 @@ func (m *Manager) CreatePodNet(ctx context.Context, hex8, egressContainer string
 			pn.Name,
 		)
 		if err == nil {
+			created = true
 			break
 		}
 		if isOverlapErr(string(out), err) {
-			// Keep idx marked in use and try the next free /29 block.
+			overlapIndices = append(overlapIndices, idx)
 			continue
 		}
 		m.releaseIndex(idx, "")
+		for _, ov := range overlapIndices {
+			m.releaseIndex(ov, "")
+		}
 		return PodNet{}, fmt.Errorf("docker network create %s: %w (%s)", pn.Name, err, strings.TrimSpace(string(out)))
 	}
-	if pn.Name == "" {
+	if !created {
+		for _, ov := range overlapIndices {
+			m.releaseIndex(ov, "")
+		}
 		return PodNet{}, errors.New("failed to allocate non-overlapping /29 subnet")
 	}
 
