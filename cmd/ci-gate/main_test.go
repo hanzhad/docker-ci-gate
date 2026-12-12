@@ -86,15 +86,33 @@ func TestCLIVersionAndPhase1Boundaries(t *testing.T) {
 		}
 	}
 
-	for _, unsupported := range []string{"mcp", "setup", "unknown-cmd"} {
+	for _, unsupported := range []string{"setup", "unknown-cmd"} {
 		var stdout, stderr bytes.Buffer
 		code := runCLI([]string{unsupported}, strings.NewReader(""), &stdout, &stderr, defaultCLIDeps())
 		if code != 2 {
 			t.Fatalf("expected exit 2 for %q, got %d", unsupported, code)
 		}
-		if strings.Contains(stderr.String(), "mcp") && strings.Contains(stderr.String(), "  mcp") {
-			t.Fatalf("usage output must not advertise phase 4 subcommands")
-		}
+	}
+
+	// Verify mcp subcommand handles JSON-RPC initialize, tools/list, and ci_doctor error cause over stdio.
+	mcpInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ci_doctor","arguments":{}}}`,
+	}, "\n") + "\n"
+	missingDeps := defaultCLIDeps()
+	missingDeps.defaultSocketPath = filepath.Join(t.TempDir(), "missing.sock")
+	missingDeps.defaultTokenFile = filepath.Join(t.TempDir(), "missing.token")
+	var mcpOut, mcpErr bytes.Buffer
+	mcpCode := runCLI([]string{"mcp"}, strings.NewReader(mcpInput), &mcpOut, &mcpErr, missingDeps)
+	if mcpCode != 0 || !strings.Contains(mcpOut.String(), `"serverInfo"`) {
+		t.Fatalf("mcp initialize failed: code=%d out=%q err=%q", mcpCode, mcpOut.String(), mcpErr.String())
+	}
+	if !strings.Contains(mcpOut.String(), "Control API health") {
+		t.Fatalf("tools/list ci_doctor description must accurately describe Control API health check: %s", mcpOut.String())
+	}
+	if !strings.Contains(mcpOut.String(), `\"ok\":false`) || !strings.Contains(mcpOut.String(), `\"error\":`) {
+		t.Fatalf("ci_doctor must report ok:false with error cause when Control API is unavailable: %s", mcpOut.String())
 	}
 }
 

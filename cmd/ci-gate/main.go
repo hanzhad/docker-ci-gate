@@ -23,6 +23,7 @@ import (
 	"github.com/hanzhad/docker-ci-gate/internal/control"
 	"github.com/hanzhad/docker-ci-gate/internal/daemon"
 	"github.com/hanzhad/docker-ci-gate/internal/forge"
+	"github.com/hanzhad/docker-ci-gate/internal/mcp"
 )
 
 var (
@@ -114,6 +115,13 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 		}
 		return 0
 
+	case "mcp":
+		if err := runMCPCmd(rest, stdin, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-gate mcp: %v\n", err)
+			return 1
+		}
+		return 0
+
 	case "_sock-proxy":
 		if err := runSockProxyCmd(rest, stdin, stdout, stderr, deps); err != nil {
 			fmt.Fprintf(stderr, "ci-gate _sock-proxy: %v\n", err)
@@ -137,6 +145,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  status        Show current gate status")
 	_, _ = fmt.Fprintln(w, "  pause         Pause spawning new runner containers")
 	_, _ = fmt.Fprintln(w, "  resume        Resume spawning runner containers")
+	_, _ = fmt.Fprintln(w, "  mcp           Run the stdio MCP server (ci_status, ci_doctor, ci_job_logs)")
 	_, _ = fmt.Fprintln(w, "  version       Print version and commit information")
 	_, _ = fmt.Fprintln(w, "  _sock-proxy   Bridge stdin/stdout to the Control API Unix socket")
 }
@@ -614,4 +623,57 @@ func runSockProxy(sockPath string, stdin io.Reader, stdout io.Writer) error {
 	case <-timer.C:
 		return readErr
 	}
+}
+
+func runMCPCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var tFlags controlTransportFlags
+	registerTransportFlags(fs, &tFlags)
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	srv := &mcp.Server{
+		Version: version,
+		Handlers: mcp.Handlers{
+			FetchStatus: func(ctx context.Context) (json.RawMessage, error) {
+				client, err := resolveControlClient(tFlags, deps)
+				if err != nil {
+					return nil, err
+				}
+				body, err := client.do(ctx, http.MethodGet, "/v2/status")
+				if err != nil {
+					return nil, err
+				}
+				return json.RawMessage(body), nil
+			},
+			RunDoctor: func(ctx context.Context) (json.RawMessage, error) {
+				client, err := resolveControlClient(tFlags, deps)
+				if err != nil {
+					b, _ := json.Marshal(map[string]any{
+						"ok":          false,
+						"control_api": "error",
+						"error":       err.Error(),
+					})
+					return json.RawMessage(b), nil
+				}
+				if _, err := client.do(ctx, http.MethodGet, "/v2/health"); err != nil {
+					b, _ := json.Marshal(map[string]any{
+						"ok":          false,
+						"control_api": "unhealthy",
+						"error":       err.Error(),
+					})
+					return json.RawMessage(b), nil
+				}
+				return json.RawMessage(`{"ok":true,"control_api":"healthy"}`), nil
+			},
+		},
+	}
+	return srv.Serve(context.Background(), stdin, stdout)
 }
