@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hanzhad/docker-ci-gate/status.v2.schema.json",
+  "title": "ci-gate v2 status snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_at",
+    "paused",
+    "slots",
+    "label_aliases",
+    "pods",
+    "queue",
+    "budget",
+    "host",
+    "owners",
+    "registry_cache"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "paused": {
+      "type": "boolean"
+    },
+    "slots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["little", "big", "mega"],
+      "properties": {
+        "little": { "$ref": "#/$defs/slotClass" },
+        "big": { "$ref": "#/$defs/slotClass" },
+        "mega": { "$ref": "#/$defs/slotClass" }
+      }
+    },
+    "label_aliases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["little", "big", "mega"]
+      }
+    },
+    "pods": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pod_id",
+          "runner_id",
+          "runner_name",
+          "repo",
+          "slot_class",
+          "job_class",
+          "state",
+          "started_at"
+        ],
+        "properties": {
+          "pod_id": { "type": "string" },
+          "runner_id": { "type": "integer", "minimum": 0 },
+          "runner_name": { "type": "string" },
+          "repo": { "type": "string" },
+          "slot_class": { "type": "string", "enum": ["little", "big", "mega"] },
+          "job_class": { "type": "string", "enum": ["little", "big", "mega"] },
+          "job_id": { "type": "integer", "minimum": 0 },
+          "state": { "type": "string", "enum": ["booting", "idle", "busy", "draining", "stopping"] },
+          "started_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "queue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["little", "big", "mega", "draining_for_mega"],
+      "properties": {
+        "little": { "type": "integer", "minimum": 0 },
+        "big": { "type": "integer", "minimum": 0 },
+        "mega": { "type": "integer", "minimum": 0 },
+        "draining_for_mega": { "type": "boolean" }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["daily_limit", "used_today", "exhausted"],
+      "properties": {
+        "daily_limit": { "type": "integer", "minimum": 0 },
+        "used_today": { "type": "integer", "minimum": 0 },
+        "exhausted": { "type": "boolean" }
+      }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mem_available_mib", "memory_floor_mib", "loadavg_1m", "max_loadavg"],
+      "properties": {
+        "mem_available_mib": { "type": "integer", "minimum": 0 },
+        "memory_floor_mib": { "type": "integer", "minimum": 0 },
+        "loadavg_1m": { "type": "number", "minimum": 0 },
+        "max_loadavg": { "type": "number", "minimum": 0 }
+      }
+    },
+    "owners": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["authenticated", "rate_limit_remaining"],
+        "properties": {
+          "authenticated": { "type": "boolean" },
+          "rate_limit_remaining": { "type": "integer", "minimum": 0 },
+          "rate_limit_reset_at": { "type": "string", "format": "date-time" },
+          "circuit_open_until": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "registry_cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "size_bytes", "cap_gb"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "cap_gb": { "type": "integer", "minimum": 1 }
+      }
+    }
+  },
+  "$defs": {
+    "slotClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capacity", "used", "memory_mib", "max_busy_seconds"],
+      "properties": {
+        "capacity": { "type": "integer", "minimum": 0 },
+        "used": { "type": "integer", "minimum": 0 },
+        "memory_mib": { "type": "integer", "minimum": 256 },
+        "max_busy_seconds": { "type": "integer", "minimum": 60 }
+      }
+    }
+  }
+}

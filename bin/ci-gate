@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+BIN_DIR="${DATA_HOME}/ci-gate/bin"
+BIN_PATH="${CI_GATE_BIN:-${BIN_DIR}/ci-gate}"
+LOCK_DIR="${DATA_HOME}/ci-gate/.bin-install.lock"
+
+if [ -x "${BIN_PATH}" ]; then
+  exec "${BIN_PATH}" "$@"
+fi
+
+case "${1:-}" in
+  unlock)
+    printf 'ci-gate: binary missing at %s; refusing network fetch during unlock\n' "${BIN_PATH}" >&2
+    printf 'ci-gate: run "ci-gate --version" first to warm the local binary\n' >&2
+    exit 1
+    ;;
+esac
+
+if [ -z "${CI_GATE_DOWNLOAD_URL:-}" ]; then
+  printf 'ci-gate: binary missing at %s and CI_GATE_DOWNLOAD_URL is not set\n' "${BIN_PATH}" >&2
+  exit 1
+fi
+
+mkdir -p "${BIN_DIR}"
+if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
+  printf 'ci-gate: another installation holds %s\n' "${LOCK_DIR}" >&2
+  exit 1
+fi
+trap 'rmdir "${LOCK_DIR}" 2>/dev/null || true' EXIT INT TERM
+
+TMP_BIN="${BIN_PATH}.tmp.$$"
+printf 'ci-gate: downloading %s\n' "${CI_GATE_DOWNLOAD_URL}" >&2
+curl -fsSL "${CI_GATE_DOWNLOAD_URL}" -o "${TMP_BIN}" >&2
+chmod 0755 "${TMP_BIN}"
+mv -f "${TMP_BIN}" "${BIN_PATH}"
+rmdir "${LOCK_DIR}" 2>/dev/null || true
+trap - EXIT INT TERM
+
+exec "${BIN_PATH}" "$@"
