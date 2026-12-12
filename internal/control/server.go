@@ -69,6 +69,7 @@ type Server struct {
 
 	unixListener net.Listener
 	socketPath   string
+	socketInfo   os.FileInfo
 	unixServer   *http.Server
 
 	wg sync.WaitGroup
@@ -160,7 +161,7 @@ func (s *Server) Start() error {
 	}
 
 	if s.opts.SocketPath != "" {
-		ln, err := listenUnixSocket(s.opts.SocketPath, s.opts.SocketMode, s.opts.SocketGroup, s.opts.SocketGroupGID)
+		ln, sockInfo, err := listenUnixSocket(s.opts.SocketPath, s.opts.SocketMode, s.opts.SocketGroup, s.opts.SocketGroupGID)
 		if err != nil {
 			if s.tcpListener != nil {
 				_ = s.tcpListener.Close()
@@ -169,7 +170,8 @@ func (s *Server) Start() error {
 			return err
 		}
 		s.unixListener = ln
-		s.socketPath = s.opts.SocketPath
+		s.socketPath = filepath.Clean(s.opts.SocketPath)
+		s.socketInfo = sockInfo
 		s.unixServer = &http.Server{
 			Handler:           s.newUnixHandler(),
 			ReadHeaderTimeout: s.opts.ReadHeaderTimeout,
@@ -234,6 +236,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	tcpSrv := s.tcpServer
 	unixSrv := s.unixServer
 	sockPath := s.socketPath
+	sockInfo := s.socketInfo
 	s.mu.Unlock()
 
 	var errs []error
@@ -250,12 +253,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	s.wg.Wait()
 
-	if sockPath != "" {
-		if info, err := os.Lstat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			if rmErr := os.Remove(sockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("remove unix socket %q: %w", sockPath, rmErr))
-			}
-		}
+	if rmErr := removeOwnedSocket(sockPath, sockInfo); rmErr != nil {
+		errs = append(errs, rmErr)
 	}
 
 	return errors.Join(errs...)
@@ -381,40 +380,57 @@ func hasForbiddenBrowserHeaders(h http.Header) bool {
 	return false
 }
 
-func listenUnixSocket(sockPath string, mode os.FileMode, groupName string, explicitGID *int) (net.Listener, error) {
+func listenUnixSocket(sockPath string, mode os.FileMode, groupName string, explicitGID *int) (net.Listener, os.FileInfo, error) {
 	cleanPath := filepath.Clean(sockPath)
 	parent := filepath.Dir(cleanPath)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return nil, fmt.Errorf("create socket parent dir %q: %w", parent, err)
+		return nil, nil, fmt.Errorf("create socket parent dir %q: %w", parent, err)
 	}
 
 	if info, err := os.Lstat(cleanPath); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("refusing to overwrite non-socket path %q", cleanPath)
+			return nil, nil, fmt.Errorf("refusing to overwrite non-socket path %q", cleanPath)
 		}
-		if rmErr := os.Remove(cleanPath); rmErr != nil {
-			return nil, fmt.Errorf("remove stale socket %q: %w", cleanPath, rmErr)
+		conn, dialErr := net.DialTimeout("unix", cleanPath, 200*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
+			return nil, nil, fmt.Errorf("unix socket %q is already in use", cleanPath)
+		}
+		if !isStaleUnixSocketErr(dialErr) && !errors.Is(dialErr, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("probe existing unix socket %q: %w", cleanPath, dialErr)
+		}
+		if rmErr := os.Remove(cleanPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("remove stale socket %q: %w", cleanPath, rmErr)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("stat socket %q: %w", cleanPath, err)
+		return nil, nil, fmt.Errorf("stat socket %q: %w", cleanPath, err)
 	}
 
 	ln, err := net.Listen("unix", cleanPath)
 	if err != nil {
-		return nil, fmt.Errorf("listen unix %q: %w", cleanPath, err)
+		return nil, nil, fmt.Errorf("listen unix %q: %w", cleanPath, err)
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+
+	sockInfo, statErr := os.Lstat(cleanPath)
+	if statErr != nil {
+		_ = ln.Close()
+		return nil, nil, fmt.Errorf("stat bound unix socket %q: %w", cleanPath, statErr)
 	}
 
 	if err := os.Chmod(cleanPath, mode); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(cleanPath)
-		return nil, fmt.Errorf("chmod unix socket %q: %w", cleanPath, err)
+		_ = removeOwnedSocket(cleanPath, sockInfo)
+		return nil, nil, fmt.Errorf("chmod unix socket %q: %w", cleanPath, err)
 	}
 
 	if explicitGID != nil {
 		if err := os.Chown(cleanPath, -1, *explicitGID); err != nil {
 			_ = ln.Close()
-			_ = os.Remove(cleanPath)
-			return nil, fmt.Errorf("chown unix socket %q to gid %d: %w", cleanPath, *explicitGID, err)
+			_ = removeOwnedSocket(cleanPath, sockInfo)
+			return nil, nil, fmt.Errorf("chown unix socket %q to gid %d: %w", cleanPath, *explicitGID, err)
 		}
 	} else if os.Geteuid() == 0 {
 		grp := strings.TrimSpace(groupName)
@@ -425,14 +441,34 @@ func listenUnixSocket(sockPath string, mode os.FileMode, groupName string, expli
 			if gid, convErr := strconv.Atoi(g.Gid); convErr == nil {
 				if chErr := os.Chown(cleanPath, -1, gid); chErr != nil {
 					_ = ln.Close()
-					_ = os.Remove(cleanPath)
-					return nil, fmt.Errorf("chown unix socket %q to group %q: %w", cleanPath, grp, chErr)
+					_ = removeOwnedSocket(cleanPath, sockInfo)
+					return nil, nil, fmt.Errorf("chown unix socket %q to group %q: %w", cleanPath, grp, chErr)
 				}
 			}
 		}
 	}
 
-	return ln, nil
+	return ln, sockInfo, nil
+}
+
+func removeOwnedSocket(sockPath string, owned os.FileInfo) error {
+	if sockPath == "" || owned == nil {
+		return nil
+	}
+	info, err := os.Lstat(sockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat unix socket %q: %w", sockPath, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 || !os.SameFile(owned, info) {
+		return nil
+	}
+	if rmErr := os.Remove(sockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return fmt.Errorf("remove unix socket %q: %w", sockPath, rmErr)
+	}
+	return nil
 }
 
 func writeUnauthorized(w http.ResponseWriter) {

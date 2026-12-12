@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -762,5 +763,157 @@ func TestControlAndSchemaHaveNoExcludedTermsOrPATLeak(t *testing.T) {
 		if strings.Contains(string(serverSrc), patSym) {
 			t.Fatalf("internal/control/server.go must not reference %s", patSym)
 		}
+	}
+}
+
+func TestUnixSocketRejectsLiveServerAndCleansStaleSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test requires unix")
+	}
+	sockPath := filepath.Join(t.TempDir(), "api.sock")
+	ctrl := &stubController{snapshot: daemon.StatusSnapshot{Schema: daemon.StatusSchemaVersion}}
+
+	srvA, err := NewServer(ctrl, Options{SocketPath: sockPath, SocketMode: 0o600})
+	if err != nil {
+		t.Fatalf("NewServer(A): %v", err)
+	}
+	if err := srvA.Start(); err != nil {
+		t.Fatalf("srvA.Start(): %v", err)
+	}
+
+	srvB, err := NewServer(ctrl, Options{SocketPath: sockPath, SocketMode: 0o600})
+	if err != nil {
+		_ = srvA.Shutdown(context.Background())
+		t.Fatalf("NewServer(B): %v", err)
+	}
+	if err := srvB.Start(); err == nil {
+		_ = srvB.Shutdown(context.Background())
+		_ = srvA.Shutdown(context.Background())
+		t.Fatal("expected srvB.Start() to fail while srvA is listening on the socket")
+	}
+
+	unixClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	resp, err := unixClient.Get("http://unix/v2/healthz")
+	if err != nil {
+		_ = srvA.Shutdown(context.Background())
+		t.Fatalf("srvA GET /v2/healthz failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = srvA.Shutdown(context.Background())
+		t.Fatalf("srvA GET /v2/healthz status = %d, want 200", resp.StatusCode)
+	}
+
+	if err := srvA.Shutdown(context.Background()); err != nil {
+		t.Fatalf("srvA.Shutdown(): %v", err)
+	}
+	if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected socket %q removed after srvA.Shutdown, got err=%v", sockPath, err)
+	}
+
+	// Create a stale socket file left behind by a crashed process.
+	staleLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen stale: %v", err)
+	}
+	if ul, ok := staleLn.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	_ = staleLn.Close()
+
+	srvC, err := NewServer(ctrl, Options{SocketPath: sockPath, SocketMode: 0o600})
+	if err != nil {
+		t.Fatalf("NewServer(C): %v", err)
+	}
+	if err := srvC.Start(); err != nil {
+		t.Fatalf("srvC.Start() over stale socket failed: %v", err)
+	}
+	resp, err = unixClient.Get("http://unix/v2/healthz")
+	if err != nil {
+		_ = srvC.Shutdown(context.Background())
+		t.Fatalf("srvC GET /v2/healthz failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = srvC.Shutdown(context.Background())
+		t.Fatalf("srvC GET /v2/healthz status = %d, want 200", resp.StatusCode)
+	}
+	if err := srvC.Shutdown(context.Background()); err != nil {
+		t.Fatalf("srvC.Shutdown(): %v", err)
+	}
+}
+
+func TestUnixSocketShutdownDoesNotRemoveReplacedSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test requires unix")
+	}
+	sockPath := filepath.Join(t.TempDir(), "api.sock")
+	ctrl := &stubController{snapshot: daemon.StatusSnapshot{Schema: daemon.StatusSchemaVersion}}
+
+	srvA, err := NewServer(ctrl, Options{SocketPath: sockPath, SocketMode: 0o600})
+	if err != nil {
+		t.Fatalf("NewServer(A): %v", err)
+	}
+	if err := srvA.Start(); err != nil {
+		t.Fatalf("srvA.Start(): %v", err)
+	}
+
+	// Simulate an external replacement of the socket path while srvA is still running.
+	if err := os.Remove(sockPath); err != nil {
+		_ = srvA.Shutdown(context.Background())
+		t.Fatalf("os.Remove(sockPath): %v", err)
+	}
+
+	srvB, err := NewServer(ctrl, Options{SocketPath: sockPath, SocketMode: 0o600})
+	if err != nil {
+		_ = srvA.Shutdown(context.Background())
+		t.Fatalf("NewServer(B): %v", err)
+	}
+	if err := srvB.Start(); err != nil {
+		_ = srvA.Shutdown(context.Background())
+		t.Fatalf("srvB.Start(): %v", err)
+	}
+
+	if err := srvA.Shutdown(context.Background()); err != nil {
+		_ = srvB.Shutdown(context.Background())
+		t.Fatalf("srvA.Shutdown(): %v", err)
+	}
+
+	if _, err := os.Lstat(sockPath); err != nil {
+		_ = srvB.Shutdown(context.Background())
+		t.Fatalf("expected srvB socket %q to remain after srvA.Shutdown, got err=%v", sockPath, err)
+	}
+
+	unixClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	resp, err := unixClient.Get("http://unix/v2/healthz")
+	if err != nil {
+		_ = srvB.Shutdown(context.Background())
+		t.Fatalf("srvB GET /v2/healthz failed after srvA.Shutdown: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = srvB.Shutdown(context.Background())
+		t.Fatalf("srvB GET /v2/healthz status = %d, want 200", resp.StatusCode)
+	}
+
+	if err := srvB.Shutdown(context.Background()); err != nil {
+		t.Fatalf("srvB.Shutdown(): %v", err)
+	}
+	if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected socket %q removed after srvB.Shutdown, got err=%v", sockPath, err)
 	}
 }
