@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hanzhad/docker-ci-gate/blob/v2/status.v2.schema.json",
+  "title": "ci-gate status --json (v2)",
+  "description": "Schema v2 for GET /v2/status and `ci-gate status --json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "ts",
+    "locked",
+    "paused",
+    "commit",
+    "version",
+    "owner_tokens",
+    "slots",
+    "pods",
+    "queue",
+    "non_local_queued",
+    "rate_limit",
+    "draining",
+    "memory_available_mb",
+    "memory_floor_mb",
+    "load",
+    "load_ceiling",
+    "waiting",
+    "repos"
+  ],
+  "properties": {
+    "schema": {
+      "const": 2
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "locked": {
+      "type": "boolean"
+    },
+    "paused": {
+      "type": "boolean"
+    },
+    "commit": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    },
+    "owner_tokens": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/owner_token"
+      }
+    },
+    "slots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["little", "big", "mega"],
+      "properties": {
+        "little": { "$ref": "#/$defs/slot_status" },
+        "big": { "$ref": "#/$defs/slot_status" },
+        "mega": { "$ref": "#/$defs/slot_status" }
+      }
+    },
+    "pods": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/pod_status"
+      }
+    },
+    "queue": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/queue_item"
+      }
+    },
+    "non_local_queued": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "rate_limit": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z0-9-]+$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/rate_limit_state"
+      }
+    },
+    "draining": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/drain_state" }
+      ]
+    },
+    "memory_available_mb": {
+      "type": ["integer", "null"]
+    },
+    "memory_floor_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "load": {
+      "type": ["number", "null"]
+    },
+    "load_ceiling": {
+      "type": "number"
+    },
+    "waiting": {
+      "type": ["string", "null"]
+    },
+    "repos": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/repo_status"
+      }
+    }
+  },
+  "$defs": {
+    "slot_status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "used", "cpus", "memory_mib", "max_busy_seconds"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "used": { "type": "integer", "minimum": 0 },
+        "cpus": { "type": "integer", "minimum": 0 },
+        "memory_mib": { "type": "integer", "minimum": 0 },
+        "max_busy_seconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "owner_token": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner", "expires"],
+      "properties": {
+        "owner": { "type": "string", "minLength": 1 },
+        "expires": { "type": ["string", "null"] }
+      }
+    },
+    "pod_status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "repo",
+        "slot_class",
+        "job_class",
+        "busy",
+        "busy_seconds",
+        "max_busy_seconds",
+        "created_at"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "repo": { "type": "string", "minLength": 1 },
+        "slot_class": { "type": "string", "enum": ["little", "big", "mega"] },
+        "job_class": { "type": "string", "enum": ["little", "big", "mega"] },
+        "busy": { "type": "boolean" },
+        "busy_seconds": { "type": "integer", "minimum": 0 },
+        "max_busy_seconds": { "type": "integer", "minimum": 0 },
+        "created_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "queue_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "class", "since", "run_id", "job_id", "name", "branch"],
+      "properties": {
+        "repo": { "type": "string", "minLength": 1 },
+        "class": { "type": "string", "enum": ["little", "big", "mega"] },
+        "since": { "type": "string", "format": "date-time" },
+        "run_id": { "type": "integer" },
+        "job_id": { "type": "integer" },
+        "name": { "type": ["string", "null"] },
+        "branch": { "type": ["string", "null"] }
+      }
+    },
+    "rate_limit_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["remaining", "limit", "reset_at", "throttled"],
+      "properties": {
+        "remaining": { "type": ["integer", "null"] },
+        "limit": { "type": ["integer", "null"] },
+        "reset_at": { "type": ["string", "null"], "format": "date-time" },
+        "throttled": { "type": "boolean" }
+      }
+    },
+    "drain_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "ref", "since", "seconds", "overdue"],
+      "properties": {
+        "repo": { "type": "string", "minLength": 1 },
+        "ref": { "type": "string", "minLength": 1 },
+        "since": { "type": "string", "format": "date-time" },
+        "seconds": { "type": "integer", "minimum": 0 },
+        "overdue": { "type": "boolean" }
+      }
+    },
+    "repo_status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "private", "poll_ok"],
+      "properties": {
+        "repo": { "type": "string", "minLength": 1 },
+        "private": { "type": "boolean" },
+        "poll_ok": { "type": "boolean" }
+      }
+    }
+  }
+}

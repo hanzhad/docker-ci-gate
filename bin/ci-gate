@@ -1,0 +1,31 @@
+#!/usr/bin/env sh
+# POSIX launcher for the ci-gate Go binary.
+# Writes launcher diagnostics strictly to stderr and executes the local binary
+# without performing any network operations.
+set -eu
+
+resolve_bin() {
+    if [ -n "${CI_GATE_BIN:-}" ]; then
+        printf '%s\n' "$CI_GATE_BIN"
+        return 0
+    fi
+    if [ -n "${XDG_DATA_HOME:-}" ]; then
+        printf '%s\n' "$XDG_DATA_HOME/ci-gate/bin/ci-gate"
+        return 0
+    fi
+    if [ -n "${HOME:-}" ]; then
+        printf '%s\n' "$HOME/.local/share/ci-gate/bin/ci-gate"
+        return 0
+    fi
+    printf 'ci-gate: cannot locate binary: set CI_GATE_BIN, XDG_DATA_HOME, or HOME\n' >&2
+    return 1
+}
+
+bin=$(resolve_bin)
+
+if [ ! -e "$bin" ] || [ -d "$bin" ] || [ ! -x "$bin" ]; then
+    printf 'ci-gate: executable binary not found at %s\n' "$bin" >&2
+    exit 127
+fi
+
+exec "$bin" "$@"
