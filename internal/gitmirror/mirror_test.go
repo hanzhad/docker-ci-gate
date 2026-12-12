@@ -84,7 +84,8 @@ func TestSyncAndOneWayExportSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	scratchDir := filepath.Join(tmp, "scratch", "pod-1")
+	scratchRoot := filepath.Join(tmp, "scratch")
+	scratchDir := filepath.Join(scratchRoot, "pod-1")
 	seedDir, err := m.ExportSeed(ctx, "acme", "app", scratchDir)
 	if err != nil {
 		t.Fatalf("ExportSeed failed: %v", err)
@@ -101,7 +102,7 @@ func TestSyncAndOneWayExportSeed(t *testing.T) {
 		t.Fatalf("unexpected cloned README.md: %q err=%v", string(content), err)
 	}
 
-	if err := CleanupScratch(scratchDir); err != nil {
+	if err := CleanupScratch(scratchRoot, scratchDir); err != nil {
 		t.Fatalf("CleanupScratch failed: %v", err)
 	}
 	if _, err := os.Stat(scratchDir); !os.IsNotExist(err) {
@@ -109,14 +110,42 @@ func TestSyncAndOneWayExportSeed(t *testing.T) {
 	}
 }
 
-func TestValidateRepoSlugRejectsTraversal(t *testing.T) {
+func TestValidateRepoSlugAndCleanupScratchContainment(t *testing.T) {
 	if err := ValidateRepoSlug("..", "app"); err == nil {
 		t.Fatalf("expected error for .. owner")
 	}
 	if err := ValidateRepoSlug("acme", "a/b"); err == nil {
 		t.Fatalf("expected error for slash in repo")
 	}
-	if err := CleanupScratch("/"); err == nil {
-		t.Fatalf("expected error when attempting to clean root")
+
+	base := t.TempDir()
+	scratchRoot := filepath.Join(base, "scratch")
+	sibling := filepath.Join(base, "x")
+	if err := os.MkdirAll(scratchRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	badTargets := []string{
+		"..",
+		"../x",
+		"/tmp",
+		scratchRoot,
+		filepath.Join(scratchRoot, "..", "x"),
+		"",
+		"   ",
+	}
+	for _, target := range badTargets {
+		if err := CleanupScratch(scratchRoot, target); err == nil {
+			t.Fatalf("expected CleanupScratch(%q, %q) to fail", scratchRoot, target)
+		}
+	}
+	if _, err := os.Stat(scratchRoot); err != nil {
+		t.Fatalf("scratchRoot must remain intact: %v", err)
+	}
+	if _, err := os.Stat(sibling); err != nil {
+		t.Fatalf("sibling directory must remain intact: %v", err)
 	}
 }

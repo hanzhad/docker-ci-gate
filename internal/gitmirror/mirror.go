@@ -261,13 +261,38 @@ func (m *Mirror) ExportSeed(ctx context.Context, owner, repo, podScratchDir stri
 	return seedDir, nil
 }
 
-// CleanupScratch removes a per-pod scratch directory after pod exit.
-func CleanupScratch(podScratchDir string) error {
-	cleaned := filepath.Clean(strings.TrimSpace(podScratchDir))
-	if cleaned == "" || cleaned == "." || cleaned == string(filepath.Separator) {
-		return fmt.Errorf("refusing to remove unsafe scratch path %q", podScratchDir)
+// CleanupScratch removes podScratchDir only if it is proven to be a strict
+// subdirectory inside scratchRoot (and not a symlink or scratchRoot itself).
+func CleanupScratch(scratchRoot, podScratchDir string) error {
+	if strings.TrimSpace(scratchRoot) == "" || strings.TrimSpace(podScratchDir) == "" {
+		return fmt.Errorf("scratchRoot and podScratchDir must not be empty")
 	}
-	return os.RemoveAll(cleaned)
+	absRoot, err := filepath.Abs(strings.TrimSpace(scratchRoot))
+	if err != nil {
+		return fmt.Errorf("resolve scratchRoot: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = resolved
+	}
+	absTarget, err := filepath.Abs(strings.TrimSpace(podScratchDir))
+	if err != nil {
+		return fmt.Errorf("resolve podScratchDir: %w", err)
+	}
+	if info, err := os.Lstat(absTarget); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink scratch path %q", podScratchDir)
+	}
+	if resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(absTarget)); err == nil {
+		absTarget = filepath.Join(resolvedParent, filepath.Base(absTarget))
+	}
+
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return fmt.Errorf("compare scratch paths: %w", err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("refusing to remove path %q outside scratch root %q", podScratchDir, scratchRoot)
+	}
+	return os.RemoveAll(absTarget)
 }
 
 func copyTreeNoLocks(ctx context.Context, srcRoot, dstRoot string) error {
