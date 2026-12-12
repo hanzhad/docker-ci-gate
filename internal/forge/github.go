@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/docker-ci-gate/internal/auth"
+	"github.com/hanzhad/docker-ci-gate/internal/config"
 )
 
 const (
@@ -40,11 +40,6 @@ const (
 
 	maxResponseBodyBytes = 16 << 20
 	maxErrorBodyBytes    = 64 * 1024
-)
-
-var (
-	repoOwnerRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
-	repoNameRe  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
 // Compile-time check that GitHubAdapter implements Client.
@@ -889,17 +884,11 @@ func computePauseUntil(now time.Time, resetAt *time.Time, retryAfter time.Durati
 }
 
 func parseRepo(repo string) (owner, name, ownerKey string, err error) {
-	if strings.Count(repo, "/") != 1 {
+	owner, name, ownerKey, err = config.ParseOwnerRepo(repo)
+	if err != nil {
 		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidRepo, repo)
 	}
-	owner, name, ok := strings.Cut(repo, "/")
-	if !ok || owner == "" || name == "" || name == "." || name == ".." {
-		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidRepo, repo)
-	}
-	if !repoOwnerRe.MatchString(owner) || !repoNameRe.MatchString(name) {
-		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidRepo, repo)
-	}
-	return owner, name, strings.ToLower(owner), nil
+	return owner, name, ownerKey, nil
 }
 
 func (a *GitHubAdapter) endpointURL(apiPathWithQuery string) string {

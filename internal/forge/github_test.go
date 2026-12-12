@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/docker-ci-gate/internal/auth"
+	"github.com/hanzhad/docker-ci-gate/internal/config"
 )
 
 type stubTokenProvider struct {
@@ -793,5 +794,83 @@ func TestHalfOpenSingleProbeAndMinPauseClamp(t *testing.T) {
 	}
 	if adapter.RateLimits()["acme"].Throttled {
 		t.Fatal("expected Throttled=false after HalfOpen probe succeeded")
+	}
+}
+
+func TestCrossPackageOwnerValidationAgreement(t *testing.T) {
+	cases := []struct {
+		owner   string
+		wantOK  bool
+		wantKey string
+	}{
+		{"a--b", true, "a--b"},
+		{"-a", false, ""},
+		{"a_b", false, ""},
+		{"", false, ""},
+		{"Acme", true, "acme"},
+	}
+
+	for _, tc := range cases {
+		cfgOK := config.ValidOwner(tc.owner)
+		authKey, authErr := auth.NormalizeOwner(tc.owner)
+		authOK := authErr == nil
+		_, _, forgeKey, forgeErr := parseRepo(tc.owner + "/r")
+		forgeOK := forgeErr == nil
+
+		if cfgOK != tc.wantOK || authOK != tc.wantOK || forgeOK != tc.wantOK {
+			t.Fatalf("owner %q agreement mismatch: config=%v auth=%v(%v) forge=%v(%v), want %v",
+				tc.owner, cfgOK, authOK, authErr, forgeOK, forgeErr, tc.wantOK)
+		}
+		if tc.wantOK {
+			if authKey != tc.wantKey || forgeKey != tc.wantKey {
+				t.Fatalf("owner %q key mismatch: auth=%q forge=%q, want %q",
+					tc.owner, authKey, forgeKey, tc.wantKey)
+			}
+		} else {
+			if !errors.Is(authErr, auth.ErrInvalidOwner) {
+				t.Fatalf("auth.NormalizeOwner(%q) err = %v, want ErrInvalidOwner", tc.owner, authErr)
+			}
+			if !errors.Is(forgeErr, ErrInvalidRepo) {
+				t.Fatalf("parseRepo(%q) err = %v, want ErrInvalidRepo", tc.owner+"/r", forgeErr)
+			}
+		}
+	}
+}
+
+func TestCrossPackageOwnerRepoValidationAgreement(t *testing.T) {
+	cases := []struct {
+		full      string
+		wantOK    bool
+		wantOwner string
+		wantRepo  string
+		wantKey   string
+	}{
+		{"-a/r", false, "", "", ""},
+		{"a_b/r", false, "", "", ""},
+		{"a--b/r", true, "a--b", "r", "a--b"},
+		{"a/b.", true, "a", "b.", "a"},
+		{"a/..", false, "", "", ""},
+		{"a/.git", true, "a", ".git", "a"},
+		{"", false, "", "", ""},
+		{"Acme/App", true, "Acme", "App", "acme"},
+	}
+
+	for _, tc := range cases {
+		cfgOK := config.ValidOwnerRepo(tc.full)
+		owner, repo, key, forgeErr := parseRepo(tc.full)
+		forgeOK := forgeErr == nil
+
+		if cfgOK != tc.wantOK || forgeOK != tc.wantOK {
+			t.Fatalf("repo %q agreement mismatch: config=%v forge=%v(%v), want %v",
+				tc.full, cfgOK, forgeOK, forgeErr, tc.wantOK)
+		}
+		if tc.wantOK {
+			if owner != tc.wantOwner || repo != tc.wantRepo || key != tc.wantKey {
+				t.Fatalf("parseRepo(%q) = (%q, %q, %q), want (%q, %q, %q)",
+					tc.full, owner, repo, key, tc.wantOwner, tc.wantRepo, tc.wantKey)
+			}
+		} else if !errors.Is(forgeErr, ErrInvalidRepo) {
+			t.Fatalf("parseRepo(%q) err = %v, want ErrInvalidRepo", tc.full, forgeErr)
+		}
 	}
 }
