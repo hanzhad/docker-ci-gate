@@ -3,7 +3,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, v2]
   workflow_dispatch:
 
 concurrency:
@@ -26,6 +26,27 @@ jobs:
         run: bash tests/test-ci-runner-cli-status.sh
       - name: Run gate scheduler tests
         run: bash tests/test-ci-runner-gate-scheduler.sh
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Run Go race tests
+        run: go test -race ./...
+      - name: Run go vet
+        run: go vet ./...
+      - name: Build static binaries and run Alpine smoke
+        run: |
+          if [ -d cmd/ci-gate ]; then
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=ci -X main.commit=${GITHUB_SHA}" -o "$RUNNER_TEMP/ci-gate" ./cmd/ci-gate
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=ci -X main.commit=${GITHUB_SHA}" -o "$RUNNER_TEMP/ci-gate.exe" ./cmd/ci-gate
+            docker run --rm -v "$RUNNER_TEMP/ci-gate:/usr/local/bin/ci-gate:ro" alpine:3.24 /usr/local/bin/ci-gate --version
+          else
+            CGO_ENABLED=0 go build ./...
+          fi
 
   scan:
     runs-on: ubuntu-latest

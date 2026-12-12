@@ -1,0 +1,352 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDefaultConfigValues(t *testing.T) {
+	cfg := DefaultConfig()
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultConfig().Validate() error = %v", err)
+	}
+
+	if cfg.Slots.Little.Count != 2 || cfg.Slots.Little.CPUs != 4 || cfg.Slots.Little.MemoryMiB != 4096 || cfg.Slots.Little.MaxBusySeconds != 2700 {
+		t.Fatalf("unexpected little defaults: %+v", cfg.Slots.Little)
+	}
+	if cfg.Slots.Big.Count != 2 || cfg.Slots.Big.CPUs != 4 || cfg.Slots.Big.MemoryMiB != 8192 || cfg.Slots.Big.MaxBusySeconds != 2700 || cfg.Slots.Big.StealAfterSeconds != 30 {
+		t.Fatalf("unexpected big defaults: %+v", cfg.Slots.Big)
+	}
+
+	wantMegaCPUs := max(runtime.NumCPU()-2, 1)
+	if cfg.Slots.Mega.Count != 0 || cfg.Slots.Mega.CPUs != wantMegaCPUs || cfg.Slots.Mega.MemoryMiB != 16384 || cfg.Slots.Mega.MaxBusySeconds != 21600 {
+		t.Fatalf("unexpected mega defaults: %+v", cfg.Slots.Mega)
+	}
+
+	wantAliases := map[string]SlotClass{
+		"local-docker-light": SlotLittle,
+		"local-docker":       SlotBig,
+		"local-docker-mega":  SlotMega,
+	}
+	if !reflect.DeepEqual(cfg.LabelAliases, wantAliases) {
+		t.Fatalf("LabelAliases = %v, want %v", cfg.LabelAliases, wantAliases)
+	}
+
+	if cfg.MemoryFloorMiB != 2048 {
+		t.Fatalf("MemoryFloorMiB = %d, want 2048", cfg.MemoryFloorMiB)
+	}
+	if cfg.MaxLoadAvg != float64(runtime.NumCPU()) {
+		t.Fatalf("MaxLoadAvg = %v, want %v", cfg.MaxLoadAvg, float64(runtime.NumCPU()))
+	}
+	if cfg.PollIntervalSeconds != 20 || cfg.IdlePollIntervalSeconds != 30 {
+		t.Fatalf("poll intervals = (%d, %d), want (20, 30)", cfg.PollIntervalSeconds, cfg.IdlePollIntervalSeconds)
+	}
+	if cfg.BootGraceSeconds != 90 || cfg.ColdQuietTicks != 3 || cfg.MegaDrainWarnSeconds != 1800 || cfg.MaxBusySeconds != 2700 {
+		t.Fatalf("unexpected timing defaults: boot=%d cold=%d drain=%d busy=%d",
+			cfg.BootGraceSeconds, cfg.ColdQuietTicks, cfg.MegaDrainWarnSeconds, cfg.MaxBusySeconds)
+	}
+	if cfg.ControlAddr != "127.0.0.1:47291" || cfg.ControlSocket != "/run/gate/api.sock" {
+		t.Fatalf("control endpoints = (%q, %q)", cfg.ControlAddr, cfg.ControlSocket)
+	}
+}
+
+func TestResolvePathsXDGAndFallback(t *testing.T) {
+	t.Run("explicit XDG env vars", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgHome := filepath.Join(tmp, "xdg-cfg")
+		stateHome := filepath.Join(tmp, "xdg-state")
+		dataHome := filepath.Join(tmp, "xdg-data")
+		t.Setenv("XDG_CONFIG_HOME", cfgHome)
+		t.Setenv("XDG_STATE_HOME", stateHome)
+		t.Setenv("XDG_DATA_HOME", dataHome)
+
+		p := ResolvePaths()
+		if p.ConfigFile != filepath.Join(cfgHome, "ci-gate", "config.yaml") {
+			t.Fatalf("ConfigFile = %q", p.ConfigFile)
+		}
+		if p.StateDir != filepath.Join(stateHome, "ci-gate") {
+			t.Fatalf("StateDir = %q", p.StateDir)
+		}
+		if p.APITokenFile != filepath.Join(stateHome, "ci-gate", "api.token") {
+			t.Fatalf("APITokenFile = %q", p.APITokenFile)
+		}
+		if p.DataBinDir != filepath.Join(dataHome, "ci-gate", "bin", "ci-gate") {
+			t.Fatalf("DataBinDir = %q", p.DataBinDir)
+		}
+		if p.MachineLimitsDir != filepath.Join(cfgHome, "machine-limits") {
+			t.Fatalf("MachineLimitsDir = %q", p.MachineLimitsDir)
+		}
+		if p.RunDir != "/run/gate" || p.PATDir != "/run/gate/pat.d" || p.ControlSocket != "/run/gate/api.sock" || p.PauseFile != "/run/gate/paused" {
+			t.Fatalf("unexpected runtime paths: %+v", p)
+		}
+	})
+
+	t.Run("home fallbacks", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("XDG_STATE_HOME", "")
+		t.Setenv("XDG_DATA_HOME", "")
+
+		p := ResolvePaths()
+		if p.ConfigFile != filepath.Join(home, ".config", "ci-gate", "config.yaml") {
+			t.Fatalf("ConfigFile = %q", p.ConfigFile)
+		}
+		if p.StateDir != filepath.Join(home, ".local", "state", "ci-gate") {
+			t.Fatalf("StateDir = %q", p.StateDir)
+		}
+		if p.APITokenFile != filepath.Join(home, ".local", "state", "ci-gate", "api.token") {
+			t.Fatalf("APITokenFile = %q", p.APITokenFile)
+		}
+		if p.DataBinDir != filepath.Join(home, ".local", "share", "ci-gate", "bin", "ci-gate") {
+			t.Fatalf("DataBinDir = %q", p.DataBinDir)
+		}
+		if p.MachineLimitsDir != filepath.Join(home, ".config", "machine-limits") {
+			t.Fatalf("MachineLimitsDir = %q", p.MachineLimitsDir)
+		}
+	})
+}
+
+func TestParseAndLoadYAMLLayering(t *testing.T) {
+	yamlData := `
+host_tag: devbox
+repos:
+  - hanzhad/docker-ci-gate
+  - example-org/sample.repo
+slots:
+  big:
+    count: 3
+label_aliases:
+  custom-light: little
+paths:
+  machine_limits_dir: /etc/machine-limits
+  state_dir: /var/lib/ci-gate
+`
+	cfg, err := Parse([]byte(yamlData))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	if cfg.HostTag != "devbox" {
+		t.Fatalf("HostTag = %q, want devbox", cfg.HostTag)
+	}
+	if !slices.Equal(cfg.Repos, []string{"hanzhad/docker-ci-gate", "example-org/sample.repo"}) {
+		t.Fatalf("Repos = %v", cfg.Repos)
+	}
+	// Overridden field updates while omitted fields keep defaults.
+	if cfg.Slots.Big.Count != 3 || cfg.Slots.Big.MemoryMiB != 8192 || cfg.Slots.Big.StealAfterSeconds != 30 {
+		t.Fatalf("Slots.Big = %+v", cfg.Slots.Big)
+	}
+	if cfg.Slots.Little.Count != 2 || cfg.Slots.Mega.Count != 0 {
+		t.Fatalf("unexpected non-overridden slots: little=%+v mega=%+v", cfg.Slots.Little, cfg.Slots.Mega)
+	}
+	// Default aliases remain layered alongside custom alias.
+	if cfg.LabelAliases["local-docker"] != SlotBig || cfg.LabelAliases["custom-light"] != SlotLittle {
+		t.Fatalf("LabelAliases = %v", cfg.LabelAliases)
+	}
+	if cfg.Paths.MachineLimitsDir != "/etc/machine-limits" {
+		t.Fatalf("MachineLimitsDir = %q", cfg.Paths.MachineLimitsDir)
+	}
+	if cfg.Paths.APITokenFile != filepath.Join("/var/lib/ci-gate", "api.token") {
+		t.Fatalf("APITokenFile = %q, want derived from overridden state_dir", cfg.Paths.APITokenFile)
+	}
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(yamlData), 0o600); err != nil {
+		t.Fatalf("WriteFile error = %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if loaded.Paths.ConfigFile != cfgPath {
+		t.Fatalf("loaded.Paths.ConfigFile = %q, want %q", loaded.Paths.ConfigFile, cfgPath)
+	}
+}
+
+func TestNodeLabelsAndResolveLabel(t *testing.T) {
+	cfg := DefaultConfig()
+	// With mega.count == 0, mega and local-docker-mega must be omitted.
+	labels := cfg.NodeLabels()
+	wantNoMega := []string{"self-hosted", "Linux", "little", "big", "local-docker", "local-docker-light"}
+	if !slices.Equal(labels, wantNoMega) {
+		t.Fatalf("NodeLabels() without mega = %v, want %v", labels, wantNoMega)
+	}
+	if slices.Contains(labels, "mega") || slices.Contains(labels, "local-docker-mega") {
+		t.Fatalf("mega labels must be omitted when mega.count == 0: %v", labels)
+	}
+	for _, forbidden := range []string{"macOS"} {
+		if slices.Contains(labels, forbidden) {
+			t.Fatalf("forbidden label %q present in %v", forbidden, labels)
+		}
+	}
+
+	// Enabling mega adds mega and its alias.
+	cfg.Slots.Mega.Count = 1
+	labelsWithMega := cfg.NodeLabels()
+	wantWithMega := []string{"self-hosted", "Linux", "little", "big", "mega", "local-docker", "local-docker-light", "local-docker-mega"}
+	if !slices.Equal(labelsWithMega, wantWithMega) {
+		t.Fatalf("NodeLabels() with mega = %v, want %v", labelsWithMega, wantWithMega)
+	}
+
+	// Exact-case ResolveLabel checks.
+	cases := []struct {
+		label  string
+		want   SlotClass
+		wantOK bool
+	}{
+		{"little", SlotLittle, true},
+		{"big", SlotBig, true},
+		{"mega", SlotMega, true},
+		{"local-docker-light", SlotLittle, true},
+		{"local-docker", SlotBig, true},
+		{"local-docker-mega", SlotMega, true},
+		{"Big", "", false},
+		{"LOCAL-DOCKER", "", false},
+		{"unknown", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := cfg.ResolveLabel(tc.label)
+		if got != tc.want || ok != tc.wantOK {
+			t.Fatalf("ResolveLabel(%q) = (%q, %v), want (%q, %v)", tc.label, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestMaxBusyFor(t *testing.T) {
+	cfg := DefaultConfig()
+	if got := cfg.MaxBusyFor(SlotLittle); got != 2700*time.Second {
+		t.Fatalf("MaxBusyFor(little) = %v, want 2700s", got)
+	}
+	if got := cfg.MaxBusyFor(SlotMega); got != 21600*time.Second {
+		t.Fatalf("MaxBusyFor(mega) = %v, want 21600s", got)
+	}
+
+	cfg.Slots.Little.MaxBusySeconds = 0
+	cfg.MaxBusySeconds = 1234
+	if got := cfg.MaxBusyFor(SlotLittle); got != 1234*time.Second {
+		t.Fatalf("MaxBusyFor(little fallback) = %v, want 1234s", got)
+	}
+	if got := cfg.MaxBusyFor(SlotClass("other")); got != 1234*time.Second {
+		t.Fatalf("MaxBusyFor(unknown fallback) = %v, want 1234s", got)
+	}
+}
+
+func TestValidateRejectsInvalidConfigs(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{
+			name:   "big count zero",
+			mutate: func(c *Config) { c.Slots.Big.Count = 0 },
+		},
+		{
+			name:   "negative little count",
+			mutate: func(c *Config) { c.Slots.Little.Count = -1 },
+		},
+		{
+			name:   "negative mega count",
+			mutate: func(c *Config) { c.Slots.Mega.Count = -2 },
+		},
+		{
+			name:   "enabled slot non-positive memory",
+			mutate: func(c *Config) { c.Slots.Little.MemoryMiB = 0 },
+		},
+		{
+			name:   "enabled slot non-positive max_busy_seconds",
+			mutate: func(c *Config) { c.Slots.Big.MaxBusySeconds = 0 },
+		},
+		{
+			name:   "negative memory floor",
+			mutate: func(c *Config) { c.MemoryFloorMiB = -1 },
+		},
+		{
+			name:   "negative steal_after_seconds",
+			mutate: func(c *Config) { c.Slots.Big.StealAfterSeconds = -1 },
+		},
+		{
+			name:   "negative boot_grace_seconds",
+			mutate: func(c *Config) { c.BootGraceSeconds = -1 },
+		},
+		{
+			name:   "negative mega_drain_warn_seconds",
+			mutate: func(c *Config) { c.MegaDrainWarnSeconds = -1 },
+		},
+		{
+			name:   "invalid repo missing slash",
+			mutate: func(c *Config) { c.Repos = []string{"noslash"} },
+		},
+		{
+			name:   "invalid repo extra slash",
+			mutate: func(c *Config) { c.Repos = []string{"a/b/c"} },
+		},
+		{
+			name:   "invalid repo dot",
+			mutate: func(c *Config) { c.Repos = []string{"owner/.."} },
+		},
+		{
+			name:   "unknown alias target",
+			mutate: func(c *Config) { c.LabelAliases["weird"] = SlotClass("huge") },
+		},
+		{
+			name:   "empty alias key",
+			mutate: func(c *Config) { c.LabelAliases[""] = SlotBig },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected Validate() error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// Disabled mega slot with zero memory/max_busy is valid.
+	cfg := DefaultConfig()
+	cfg.Slots.Mega.Count = 0
+	cfg.Slots.Mega.MemoryMiB = 0
+	cfg.Slots.Mega.MaxBusySeconds = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("disabled mega slot should not require memory/max_busy, got %v", err)
+	}
+
+	// MaxLoadAvg <= 0 disables load check and is valid.
+	cfg.MaxLoadAvg = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("MaxLoadAvg == 0 should be valid, got %v", err)
+	}
+	cfg.MaxLoadAvg = -1
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("MaxLoadAvg < 0 should be valid, got %v", err)
+	}
+}
+
+func TestConfigPackageHasNoExcludedTerms(t *testing.T) {
+	files := []string{"config.go", "config_test.go"}
+	excluded := []string{"bud" + "get", "daily_" + "jobs", "Bud" + "getConfig", "Bud" + "getState"}
+	for _, name := range files {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error = %v", name, err)
+		}
+		text := string(data)
+		for _, term := range excluded {
+			if strings.Contains(text, term) {
+				t.Fatalf("%s unexpectedly contains excluded term %q", name, term)
+			}
+		}
+	}
+}
