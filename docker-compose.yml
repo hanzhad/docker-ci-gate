@@ -6,8 +6,11 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:47291:47291"
+    # Set DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) when host docker GID differs from 999.
+    group_add:
+      - "${DOCKER_GID:-999}"
     tmpfs:
-      - /run/gate:rw,noexec,nosuid,nodev,mode=0755
+      - /run/gate:rw,noexec,nosuid,nodev,mode=0755,uid=65532,gid=65532
     environment:
       XDG_CONFIG_HOME: /etc
       XDG_STATE_HOME: /var/lib
