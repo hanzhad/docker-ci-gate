@@ -1,0 +1,372 @@
+package daemon
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+)
+
+const (
+	// Container labels attached to every spawned ci-gate runner pod.
+	LabelRunnerID  = "ci-gate.runner-id"
+	LabelSlotClass = "ci-gate.slot-class"
+	LabelJobClass  = "ci-gate.job-class"
+	LabelRepo      = "ci-gate.repo"
+	LabelJobID     = "ci-gate.job-id"
+
+	// DefaultStopTimeoutSeconds is the SIGTERM grace window before SIGKILL.
+	DefaultStopTimeoutSeconds = 30
+	// DefaultRunnerImage is the default Docker image for spawned runner containers.
+	DefaultRunnerImage = "ci-runner:latest"
+)
+
+// RunPodSpec describes the container configuration for one spawned runner pod.
+type RunPodSpec struct {
+	Name        string
+	Image       string
+	JITConfig   string
+	Repo        string
+	JobID       int64
+	RunnerID    string
+	SlotClass   config.SlotClass
+	JobClass    config.SlotClass
+	CPUs        int
+	MemoryMiB   int
+	AutoRemove  bool
+	StopTimeout int
+}
+
+// DockerClient defines the container lifecycle operations required by the daemon.
+type DockerClient interface {
+	ListPods(ctx context.Context) ([]scheduler.PodState, error)
+	RunPod(ctx context.Context, spec RunPodSpec) error
+	StopPod(ctx context.Context, podName string) error
+	ForceRemovePod(ctx context.Context, podName string) error
+}
+
+// CommandRunner executes an external command and returns combined stdout/stderr output.
+type CommandRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+// CLIDockerClient implements DockerClient via the docker CLI.
+type CLIDockerClient struct {
+	Image       string
+	StopTimeout int
+	runCmd      CommandRunner
+}
+
+// CLIDockerOption configures a CLIDockerClient.
+type CLIDockerOption func(*CLIDockerClient)
+
+// WithDockerImage overrides the Docker image used for newly spawned runners.
+func WithDockerImage(image string) CLIDockerOption {
+	return func(c *CLIDockerClient) {
+		if strings.TrimSpace(image) != "" {
+			c.Image = strings.TrimSpace(image)
+		}
+	}
+}
+
+// WithStopTimeout overrides the container stop timeout in seconds.
+func WithStopTimeout(seconds int) CLIDockerOption {
+	return func(c *CLIDockerClient) {
+		if seconds > 0 {
+			c.StopTimeout = seconds
+		}
+	}
+}
+
+// WithCommandRunner overrides command execution (intended for unit tests).
+func WithCommandRunner(fn CommandRunner) CLIDockerOption {
+	return func(c *CLIDockerClient) {
+		if fn != nil {
+			c.runCmd = fn
+		}
+	}
+}
+
+// NewCLIDockerClient constructs a CLIDockerClient with Phase 1 defaults.
+func NewCLIDockerClient(opts ...CLIDockerOption) *CLIDockerClient {
+	c := &CLIDockerClient{
+		Image:       DefaultRunnerImage,
+		StopTimeout: DefaultStopTimeoutSeconds,
+		runCmd:      defaultCommandRunner,
+	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	if c.StopTimeout <= 0 {
+		c.StopTimeout = DefaultStopTimeoutSeconds
+	}
+	if strings.TrimSpace(c.Image) == "" {
+		c.Image = DefaultRunnerImage
+	}
+	if c.runCmd == nil {
+		c.runCmd = defaultCommandRunner
+	}
+	return c
+}
+
+func defaultCommandRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	return cmd.CombinedOutput()
+}
+
+// BuildRunArgs constructs docker run CLI arguments enforcing AutoRemove=false,
+// StopTimeout=30, CI_CPUS, and all five ci-gate container labels.
+func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
+	if strings.TrimSpace(spec.Name) == "" {
+		return nil, errors.New("pod name must not be empty")
+	}
+	if strings.TrimSpace(spec.Repo) == "" {
+		return nil, errors.New("pod repo must not be empty")
+	}
+	if strings.TrimSpace(spec.JITConfig) == "" {
+		return nil, errors.New("jitconfig must not be empty")
+	}
+
+	image := strings.TrimSpace(spec.Image)
+	if image == "" {
+		image = c.Image
+	}
+	if image == "" {
+		image = DefaultRunnerImage
+	}
+
+	stopTimeout := spec.StopTimeout
+	if stopTimeout <= 0 {
+		stopTimeout = c.StopTimeout
+	}
+	if stopTimeout <= 0 {
+		stopTimeout = DefaultStopTimeoutSeconds
+	}
+
+	runnerID := strings.TrimSpace(spec.RunnerID)
+	if runnerID == "" {
+		runnerID = spec.Name
+	}
+
+	jobClass := spec.JobClass
+	if jobClass == "" {
+		jobClass = spec.SlotClass
+	}
+
+	slug := repoSlug(spec.Repo)
+
+	args := []string{
+		"run",
+		"--detach",
+		"--init",
+		"--name", spec.Name,
+		"--stop-timeout", strconv.Itoa(stopTimeout),
+	}
+	if spec.CPUs > 0 {
+		args = append(args, "--cpus", strconv.Itoa(spec.CPUs))
+	}
+	if spec.MemoryMiB > 0 {
+		args = append(args, "--memory", fmt.Sprintf("%dm", spec.MemoryMiB))
+	}
+
+	args = append(args,
+		"--label", fmt.Sprintf("%s=%s", LabelRunnerID, runnerID),
+		"--label", fmt.Sprintf("%s=%s", LabelSlotClass, spec.SlotClass),
+		"--label", fmt.Sprintf("%s=%s", LabelJobClass, jobClass),
+		"--label", fmt.Sprintf("%s=%s", LabelRepo, spec.Repo),
+		"--label", fmt.Sprintf("%s=%d", LabelJobID, spec.JobID),
+		"--env", fmt.Sprintf("JITCONFIG=%s", spec.JITConfig),
+		"--env", fmt.Sprintf("CI_CPUS=%d", spec.CPUs),
+		"--env", fmt.Sprintf("CI_REPO=%s", spec.Repo),
+		"--volume", "ci-runner-seed:/opt/seed:ro",
+		"--volume", fmt.Sprintf("ci-runner-git-%s:/var/cache/ci-runner/git", slug),
+		"--volume", fmt.Sprintf("ci-runner-npm-%s:/home/runner/.npm", slug),
+		"--volume", fmt.Sprintf("ci-runner-cache-%s:/home/runner/.cache", slug),
+		"--volume", fmt.Sprintf("ci-runner-pnpm-%s:/home/runner/.local/share/pnpm", slug),
+		"--add-host", "host.docker.internal:host-gateway",
+		image,
+	)
+	return args, nil
+}
+
+// RunPod starts a runner container with AutoRemove disabled.
+func (c *CLIDockerClient) RunPod(ctx context.Context, spec RunPodSpec) error {
+	spec.AutoRemove = false
+	args, err := c.BuildRunArgs(spec)
+	if err != nil {
+		return err
+	}
+	out, err := c.runCmd(ctx, "docker", args...)
+	if err != nil {
+		return fmt.Errorf("docker run %q: %w (%s)", spec.Name, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ListPods lists currently running ci-gate containers, excluding exited containers.
+func (c *CLIDockerClient) ListPods(ctx context.Context) ([]scheduler.PodState, error) {
+	args := []string{
+		"ps",
+		"--no-trunc",
+		"--filter", "status=running",
+		"--filter", fmt.Sprintf("label=%s", LabelSlotClass),
+		"--format", "{{json .}}",
+	}
+	out, err := c.runCmd(ctx, "docker", args...)
+	if err != nil {
+		return nil, fmt.Errorf("docker ps: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return parseDockerPSLines(out)
+}
+
+// StopPod sends SIGTERM with the configured StopTimeout (30s) and removes the stopped container.
+func (c *CLIDockerClient) StopPod(ctx context.Context, podName string) error {
+	if strings.TrimSpace(podName) == "" {
+		return errors.New("pod name must not be empty")
+	}
+	stopTimeout := c.StopTimeout
+	if stopTimeout <= 0 {
+		stopTimeout = DefaultStopTimeoutSeconds
+	}
+	out, err := c.runCmd(ctx, "docker", "stop", "--time", strconv.Itoa(stopTimeout), podName)
+	if err != nil && !isNoSuchContainer(string(out), err) {
+		return fmt.Errorf("docker stop %q: %w (%s)", podName, err, strings.TrimSpace(string(out)))
+	}
+
+	rmOut, rmErr := c.runCmd(ctx, "docker", "rm", "--force", podName)
+	if rmErr != nil && !isNoSuchContainer(string(rmOut), rmErr) {
+		return fmt.Errorf("docker rm %q: %w (%s)", podName, rmErr, strings.TrimSpace(string(rmOut)))
+	}
+	return nil
+}
+
+// ForceRemovePod forcefully removes a hung runner container.
+func (c *CLIDockerClient) ForceRemovePod(ctx context.Context, podName string) error {
+	if strings.TrimSpace(podName) == "" {
+		return errors.New("pod name must not be empty")
+	}
+	out, err := c.runCmd(ctx, "docker", "rm", "--force", podName)
+	if err != nil && !isNoSuchContainer(string(out), err) {
+		return fmt.Errorf("docker rm -f %q: %w (%s)", podName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+type dockerPSLine struct {
+	Names     string `json:"Names"`
+	State     string `json:"State"`
+	Status    string `json:"Status"`
+	CreatedAt string `json:"CreatedAt"`
+	Labels    string `json:"Labels"`
+}
+
+func parseDockerPSLines(raw []byte) ([]scheduler.PodState, error) {
+	pods := make([]scheduler.PodState, 0)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var item dockerPSLine
+		if err := json.Unmarshal([]byte(line), &item); err != nil {
+			return nil, fmt.Errorf("parse docker ps json line: %w", err)
+		}
+		if !isRunningState(item.State, item.Status) {
+			continue
+		}
+
+		labels := parseDockerLabels(item.Labels)
+		name := strings.TrimPrefix(strings.Split(item.Names, ",")[0], "/")
+		if name == "" {
+			continue
+		}
+
+		runnerName := labels[LabelRunnerID]
+		if runnerName == "" {
+			runnerName = name
+		}
+
+		jobID, _ := strconv.ParseInt(labels[LabelJobID], 10, 64)
+		slotClass := config.SlotClass(labels[LabelSlotClass])
+		jobClass := config.SlotClass(labels[LabelJobClass])
+		if jobClass == "" {
+			jobClass = slotClass
+		}
+
+		createdAt := parseDockerTime(item.CreatedAt)
+
+		pods = append(pods, scheduler.PodState{
+			Name:       name,
+			Repo:       labels[LabelRepo],
+			RunnerName: runnerName,
+			JobID:      jobID,
+			SlotClass:  slotClass,
+			JobClass:   jobClass,
+			CreatedAt:  createdAt,
+		})
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan docker ps output: %w", err)
+	}
+	return pods, nil
+}
+
+func isRunningState(state, status string) bool {
+	if strings.TrimSpace(state) != "" {
+		return strings.EqualFold(strings.TrimSpace(state), "running")
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(status)), "up ")
+}
+
+func parseDockerLabels(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return out
+}
+
+func parseDockerTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	layouts := []string{
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05 -0700 -0700",
+		"2006-01-02 15:04:05 +0000 UTC",
+		time.RFC3339Nano,
+		time.RFC3339,
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func isNoSuchContainer(output string, err error) bool {
+	msg := strings.ToLower(output + " " + err.Error())
+	return strings.Contains(msg, "no such container") || strings.Contains(msg, "is not running")
+}
+
+func repoSlug(repo string) string {
+	return strings.ReplaceAll(strings.TrimSpace(repo), "/", "-")
+}

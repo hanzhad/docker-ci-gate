@@ -1,0 +1,677 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/docker-ci-gate/internal/auth"
+	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/docker-ci-gate/internal/forge"
+	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+)
+
+type fakeForge struct {
+	mu           sync.Mutex
+	privateErr   map[string]error
+	runs         map[string][]forge.WorkflowRun
+	jobs         map[int64][]forge.WorkflowJob
+	runners      map[string][]forge.Runner
+	rateLimits   map[string]forge.RateLimitState
+	jitErr       error
+	jitValue     string
+	jitCalls     []jitCall
+	deleteResult forge.DeleteResult
+	deleteErr    error
+	deleteCalls  []deleteCall
+	onListRuns   func()
+}
+
+type jitCall struct {
+	repo       string
+	runnerName string
+	labels     []string
+}
+
+type deleteCall struct {
+	repo     string
+	runnerID int64
+}
+
+func newFakeForge() *fakeForge {
+	return &fakeForge{
+		privateErr:   make(map[string]error),
+		runs:         make(map[string][]forge.WorkflowRun),
+		jobs:         make(map[int64][]forge.WorkflowJob),
+		runners:      make(map[string][]forge.Runner),
+		rateLimits:   make(map[string]forge.RateLimitState),
+		jitValue:     "encoded-jit-token",
+		deleteResult: forge.Deleted,
+	}
+}
+
+func (f *fakeForge) CheckPrivate(_ context.Context, repo string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.privateErr[repo]
+}
+
+func (f *fakeForge) ListQueuedRuns(_ context.Context, repo string) ([]forge.WorkflowRun, error) {
+	f.mu.Lock()
+	cb := f.onListRuns
+	runs := slices.Clone(f.runs[repo])
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return runs, nil
+}
+
+func (f *fakeForge) ListRunJobs(_ context.Context, _ string, runID int64) ([]forge.WorkflowJob, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.jobs[runID]), nil
+}
+
+func (f *fakeForge) CreateJITConfig(_ context.Context, repo, runnerName string, labels []string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.jitCalls = append(f.jitCalls, jitCall{repo: repo, runnerName: runnerName, labels: slices.Clone(labels)})
+	if f.jitErr != nil {
+		return "", f.jitErr
+	}
+	return f.jitValue, nil
+}
+
+func (f *fakeForge) ListRunners(_ context.Context, repo string) ([]forge.Runner, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.runners[repo]), nil
+}
+
+func (f *fakeForge) DeleteRunner(_ context.Context, repo string, runnerID int64) (forge.DeleteResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteCalls = append(f.deleteCalls, deleteCall{repo: repo, runnerID: runnerID})
+	return f.deleteResult, f.deleteErr
+}
+
+func (f *fakeForge) RateLimits() map[string]forge.RateLimitState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]forge.RateLimitState, len(f.rateLimits))
+	for k, v := range f.rateLimits {
+		out[k] = v
+	}
+	return out
+}
+
+type fakeDocker struct {
+	mu           sync.Mutex
+	pods         []scheduler.PodState
+	listErr      error
+	runErr       error
+	stopErr      error
+	forceErr     error
+	runCalls     []RunPodSpec
+	stopCalls    []string
+	forceCalls   []string
+	actionsOrder []string
+}
+
+func (d *fakeDocker) ListPods(_ context.Context) ([]scheduler.PodState, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.listErr != nil {
+		return nil, d.listErr
+	}
+	return slices.Clone(d.pods), nil
+}
+
+func (d *fakeDocker) RunPod(_ context.Context, spec RunPodSpec) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.actionsOrder = append(d.actionsOrder, "run:"+spec.Name)
+	d.runCalls = append(d.runCalls, spec)
+	if d.runErr != nil {
+		return d.runErr
+	}
+	return nil
+}
+
+func (d *fakeDocker) StopPod(_ context.Context, podName string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.actionsOrder = append(d.actionsOrder, "stop:"+podName)
+	d.stopCalls = append(d.stopCalls, podName)
+	return d.stopErr
+}
+
+func (d *fakeDocker) ForceRemovePod(_ context.Context, podName string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.actionsOrder = append(d.actionsOrder, "force:"+podName)
+	d.forceCalls = append(d.forceCalls, podName)
+	return d.forceErr
+}
+
+type fakeTokens struct {
+	owners []auth.OwnerTokenMeta
+	err    error
+}
+
+func (t fakeTokens) GetToken(owner string) (string, error) {
+	return "token-" + owner, nil
+}
+
+func (t fakeTokens) ListOwners() ([]auth.OwnerTokenMeta, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	return slices.Clone(t.owners), nil
+}
+
+func daemonTestConfig(t *testing.T) config.Config {
+	t.Helper()
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.HostTag = "box"
+	cfg.Repos = []string{"org/app"}
+	cfg.Paths.PauseFile = filepath.Join(tmp, "paused")
+	cfg.Paths.MachineLimitsDir = filepath.Join(tmp, "limits")
+	cfg.Slots.Little = config.SlotSpec{Count: 1, CPUs: 2, MemoryMiB: 2048, MaxBusySeconds: 600}
+	cfg.Slots.Big = config.SlotSpec{Count: 2, CPUs: 4, MemoryMiB: 4096, MaxBusySeconds: 900, StealAfterSeconds: 30}
+	cfg.BootGraceSeconds = 90
+	cfg.ColdQuietTicks = 2
+	return cfg
+}
+
+func TestCLIDockerClientBuildRunArgsAndListPodsFiltering(t *testing.T) {
+	var recorded [][]string
+	cli := NewCLIDockerClient(WithCommandRunner(func(_ context.Context, name string, args ...string) ([]byte, error) {
+		recorded = append(recorded, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "ps" {
+			lines := strings.Join([]string{
+				`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-gate.runner-id=pod-running,ci-gate.slot-class=big,ci-gate.job-class=little,ci-gate.repo=org/app,ci-gate.job-id=42"}`,
+				`{"Names":"/pod-exited","State":"exited","Status":"Exited (0) 5 seconds ago","CreatedAt":"2026-12-12 09:50:00 +0000 UTC","Labels":"ci-gate.runner-id=pod-exited,ci-gate.slot-class=big,ci-gate.job-class=big,ci-gate.repo=org/app,ci-gate.job-id=41"}`,
+			}, "\n")
+			return []byte(lines), nil
+		}
+		return nil, nil
+	}))
+
+	spec := RunPodSpec{
+		Name:       "box-org-app-00000001",
+		JITConfig:  "jit-xyz",
+		Repo:       "org/app",
+		JobID:      42,
+		RunnerID:   "box-org-app-00000001",
+		SlotClass:  config.SlotBig,
+		JobClass:   config.SlotLittle,
+		CPUs:       4,
+		MemoryMiB:  2048,
+		AutoRemove: true, // RunPod must force AutoRemove: false (never emit --rm).
+	}
+	if err := cli.RunPod(context.Background(), spec); err != nil {
+		t.Fatalf("RunPod() error = %v", err)
+	}
+	runCmd := recorded[0]
+	if slices.Contains(runCmd, "--rm") {
+		t.Fatalf("RunPod unexpectedly passed --rm: %v", runCmd)
+	}
+	joined := strings.Join(runCmd, " ")
+	for _, want := range []string{
+		"--stop-timeout 30",
+		"CI_CPUS=4",
+		"ci-gate.runner-id=box-org-app-00000001",
+		"ci-gate.slot-class=big",
+		"ci-gate.job-class=little",
+		"ci-gate.repo=org/app",
+		"ci-gate.job-id=42",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("RunPod args missing %q: %v", want, runCmd)
+		}
+	}
+
+	pods, err := cli.ListPods(context.Background())
+	if err != nil {
+		t.Fatalf("ListPods() error = %v", err)
+	}
+	if len(pods) != 1 || pods[0].Name != "pod-running" || pods[0].JobID != 42 || pods[0].JobClass != config.SlotLittle {
+		t.Fatalf("ListPods() = %+v, want only pod-running", pods)
+	}
+
+	if err := cli.StopPod(context.Background(), "pod-running"); err != nil {
+		t.Fatalf("StopPod() error = %v", err)
+	}
+	if !slices.Equal(recorded[2], []string{"docker", "stop", "--time", "30", "pod-running"}) {
+		t.Fatalf("StopPod stop command = %v", recorded[2])
+	}
+	if !slices.Equal(recorded[3], []string{"docker", "rm", "--force", "pod-running"}) {
+		t.Fatalf("StopPod rm command = %v", recorded[3])
+	}
+}
+
+func TestSysInfoReaderLimitsAndLogOnce(t *testing.T) {
+	tmp := t.TempDir()
+	limitsDir := filepath.Join(tmp, "machine-limits")
+	if err := os.MkdirAll(limitsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(limitsDir, "memory-floor-mb"), []byte("3072\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(limitsDir, "load-ceiling"), []byte("6.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	memPath := filepath.Join(tmp, "meminfo")
+	loadPath := filepath.Join(tmp, "loadavg")
+	if err := os.WriteFile(memPath, []byte("MemTotal:       16384000 kB\nMemAvailable:   10485760 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(loadPath, []byte("2.25 1.90 1.50 2/300 1234\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := daemonTestConfig(t)
+	cfg.Paths.MachineLimitsDir = limitsDir
+
+	logs := 0
+	reader := NewSysInfoReader(cfg, func(string, ...any) { logs++ })
+	reader.MemInfoPath = memPath
+	reader.LoadAvgPath = loadPath
+
+	m := reader.Read(cfg)
+	if m.MemoryFloorMB != 3072 || m.LoadCeiling != 6.5 {
+		t.Fatalf("limits = (%d, %v), want (3072, 6.5)", m.MemoryFloorMB, m.LoadCeiling)
+	}
+	if m.MemoryAvailMB == nil || *m.MemoryAvailMB != 10240 {
+		t.Fatalf("MemoryAvailMB = %v, want 10240", m.MemoryAvailMB)
+	}
+	if m.LoadAvg1m == nil || *m.LoadAvg1m != 2.25 {
+		t.Fatalf("LoadAvg1m = %v, want 2.25", m.LoadAvg1m)
+	}
+	if logs != 0 {
+		t.Fatalf("expected 0 warnings, got %d", logs)
+	}
+
+	// Missing procfs + corrupt limit files must log once each and never crash.
+	reader.MemInfoPath = filepath.Join(tmp, "missing-meminfo")
+	reader.LoadAvgPath = filepath.Join(tmp, "missing-loadavg")
+	if err := os.WriteFile(filepath.Join(limitsDir, "memory-floor-mb"), []byte("not-an-int"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m1 := reader.Read(cfg)
+	m2 := reader.Read(cfg)
+	if m1.MemoryAvailMB != nil || m1.LoadAvg1m != nil || m1.MemoryFloorMB != cfg.MemoryFloorMiB {
+		t.Fatalf("unexpected fallback metrics: %+v", m1)
+	}
+	if m2.MemoryAvailMB != nil || logs != 3 {
+		t.Fatalf("expected exactly 3 one-time warnings across 2 reads, got %d", logs)
+	}
+}
+
+func TestPauseFilePersistence(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	d, err := NewDaemon(cfg, newFakeForge(), &fakeDocker{}, fakeTokens{})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	if d.Paused() {
+		t.Fatalf("expected initial Paused=false")
+	}
+
+	if err := d.Pause(); err != nil {
+		t.Fatalf("Pause() error = %v", err)
+	}
+	if !d.Paused() || !d.Snapshot().Paused {
+		t.Fatalf("expected Paused=true after Pause()")
+	}
+	info, err := os.Stat(cfg.Paths.PauseFile)
+	if err != nil {
+		t.Fatalf("PauseFile stat error = %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("PauseFile mode = %o, want 0600", info.Mode().Perm())
+	}
+
+	// Simulate restart: new Daemon reads existing PauseFile.
+	d2, err := NewDaemon(cfg, newFakeForge(), &fakeDocker{}, fakeTokens{})
+	if err != nil {
+		t.Fatalf("NewDaemon restart error = %v", err)
+	}
+	if !d2.Paused() || !d2.Snapshot().Paused {
+		t.Fatalf("expected Paused=true on restart when PauseFile exists")
+	}
+
+	if err := d2.Resume(); err != nil {
+		t.Fatalf("Resume() error = %v", err)
+	}
+	if d2.Paused() || d2.Snapshot().Paused {
+		t.Fatalf("expected Paused=false after Resume()")
+	}
+	if _, err := os.Stat(cfg.Paths.PauseFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected PauseFile removed, stat err = %v", err)
+	}
+}
+
+func TestSpawnRollbackOnCreateJITConfigAndRunPodFailure(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	fg := newFakeForge()
+	fg.runs["org/app"] = []forge.WorkflowRun{{ID: 10, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+	fg.jobs[10] = []forge.WorkflowJob{{
+		ID: 55, RunID: 10, Repo: "org/app", Name: "test", Status: "queued",
+		Labels: []string{"self-hosted", "Linux", "local-docker"}, CreatedAt: t0,
+	}}
+	dk := &fakeDocker{}
+	planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "abcd1234" }))
+	d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+		WithClock(func() time.Time { return t0 }),
+		WithPlanner(planner),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CreateJITConfig failure rolls back issued[55].
+	fg.jitErr = errors.New("jit failed")
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce error = %v", err)
+	}
+	if _, exists := planner.State.Issued[55]; exists {
+		t.Fatalf("expected Issued[55] rolled back on CreateJITConfig failure")
+	}
+	if len(dk.runCalls) != 0 {
+		t.Fatalf("expected RunPod not called when CreateJITConfig failed")
+	}
+
+	// 2. RunPod failure rolls back issued[55].
+	fg.jitErr = nil
+	dk.runErr = errors.New("docker daemon failed")
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce error = %v", err)
+	}
+	if _, exists := planner.State.Issued[55]; exists {
+		t.Fatalf("expected Issued[55] rolled back on RunPod failure")
+	}
+
+	// 3. Recovery on next tick succeeds and preserves verbatim JobLabels.
+	dk.runErr = nil
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce error = %v", err)
+	}
+	if _, exists := planner.State.Issued[55]; !exists {
+		t.Fatalf("expected Issued[55] retained after successful spawn")
+	}
+	if len(dk.runCalls) != 2 || len(fg.jitCalls) != 3 {
+		t.Fatalf("unexpected call counts: run=%d jit=%d", len(dk.runCalls), len(fg.jitCalls))
+	}
+	if !slices.Equal(fg.jitCalls[2].labels, []string{"self-hosted", "Linux", "local-docker"}) {
+		t.Fatalf("verbatim labels not forwarded: %v", fg.jitCalls[2].labels)
+	}
+	if dk.runCalls[1].AutoRemove != false || dk.runCalls[1].StopTimeout != 30 {
+		t.Fatalf("unexpected RunPodSpec flags: %+v", dk.runCalls[1])
+	}
+}
+
+func TestAtomicColdQuietReapAndMaxBusyReap(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	cfg.BootGraceSeconds = 60
+	cfg.ColdQuietTicks = 1
+	cfg.Slots.Big.MaxBusySeconds = 120
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	now := t0.Add(120 * time.Second)
+
+	pod := scheduler.PodState{
+		Name: "box-org-app-11111111", RunnerName: "box-org-app-11111111",
+		Repo: "org/app", JobID: 71, SlotClass: config.SlotBig, JobClass: config.SlotBig, CreatedAt: t0,
+	}
+
+	fg := newFakeForge()
+	fg.runners["org/app"] = []forge.Runner{{ID: 888, Name: pod.RunnerName, Busy: false}}
+	dk := &fakeDocker{pods: []scheduler.PodState{pod}}
+	planner := scheduler.NewPlanner()
+	planner.State.Issued[71] = scheduler.IssuedEntry{RunnerName: pod.RunnerName, IssuedAt: t0, Repo: "org/app"}
+
+	d, err := NewDaemon(cfg, fg, dk, fakeTokens{},
+		WithClock(func() time.Time { return now }),
+		WithPlanner(planner),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 422 BusyConflict aborts StopPod and keeps Issued[71].
+	fg.deleteResult = forge.BusyConflict
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(dk.stopCalls) != 0 {
+		t.Fatalf("StopPod must not be called on 422 BusyConflict")
+	}
+	if _, ok := planner.State.Issued[71]; !ok {
+		t.Fatalf("Issued[71] must remain on 422 BusyConflict")
+	}
+
+	// 2. 204 Deleted proceeds to StopPod AFTER DeleteRunner and clears Issued[71].
+	fg.deleteResult = forge.Deleted
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fg.deleteCalls) != 2 || len(dk.stopCalls) != 1 {
+		t.Fatalf("expected StopPod after DeleteRunner, got delete=%d stop=%d", len(fg.deleteCalls), len(dk.stopCalls))
+	}
+	if _, ok := planner.State.Issued[71]; ok {
+		t.Fatalf("expected Issued[71] cleared after cold_quiet reap")
+	}
+
+	// 3. max_busy_seconds reap calls ForceRemovePod, best-effort DeleteRunner, and clears Issued.
+	busyPod := scheduler.PodState{
+		Name: "box-org-app-22222222", RunnerName: "box-org-app-22222222",
+		Repo: "org/app", JobID: 72, SlotClass: config.SlotBig, JobClass: config.SlotBig, CreatedAt: t0,
+	}
+	fg.runners["org/app"] = []forge.Runner{{ID: 999, Name: busyPod.RunnerName, Busy: true}}
+	dk.pods = []scheduler.PodState{busyPod}
+	planner.State.Issued[72] = scheduler.IssuedEntry{RunnerName: busyPod.RunnerName, IssuedAt: t0, Repo: "org/app"}
+	planner.State.BusySince[busyPod.RunnerName] = t0
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(dk.forceCalls, []string{busyPod.Name}) {
+		t.Fatalf("ForceRemovePod calls = %v, want [%s]", dk.forceCalls, busyPod.Name)
+	}
+	if _, ok := planner.State.Issued[72]; ok {
+		t.Fatalf("expected Issued[72] cleared after max_busy_seconds reap")
+	}
+}
+
+func TestPollIntervalSwitchingAndCircuitBreakerClamp(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	cfg.Repos = []string{"org-a/r1", "org-b/r2"}
+	cfg.PollIntervalSeconds = 20
+	cfg.IdlePollIntervalSeconds = 30
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	fg := newFakeForge()
+	d, err := NewDaemon(cfg, fg, &fakeDocker{}, fakeTokens{}, WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := d.NextPollInterval(0, 0, now); got != 30*time.Second {
+		t.Fatalf("idle poll = %v, want 30s", got)
+	}
+	if got := d.NextPollInterval(1, 0, now); got != 20*time.Second {
+		t.Fatalf("active pod poll = %v, want 20s", got)
+	}
+	if got := d.NextPollInterval(0, 2, now); got != 20*time.Second {
+		t.Fatalf("queued poll = %v, want 20s", got)
+	}
+
+	// Only one owner throttled -> do not clamp.
+	r1 := now.Add(90 * time.Second)
+	fg.rateLimits["org-a"] = forge.RateLimitState{Throttled: true, ResetAt: &r1}
+	if got := d.NextPollInterval(0, 0, now); got != 30*time.Second {
+		t.Fatalf("partial open breaker poll = %v, want 30s", got)
+	}
+
+	// Both owners throttled -> clamp to earliest reset (90s), capped at DefaultMaxBreakerPause (300s).
+	r2 := now.Add(150 * time.Second)
+	fg.rateLimits["org-b"] = forge.RateLimitState{Throttled: true, ResetAt: &r2}
+	if got := d.NextPollInterval(0, 0, now); got != 90*time.Second {
+		t.Fatalf("all open breaker poll = %v, want 90s", got)
+	}
+
+	r1Far := now.Add(900 * time.Second)
+	r2Far := now.Add(900 * time.Second)
+	fg.rateLimits["org-a"] = forge.RateLimitState{Throttled: true, ResetAt: &r1Far}
+	fg.rateLimits["org-b"] = forge.RateLimitState{Throttled: true, ResetAt: &r2Far}
+	if got := d.NextPollInterval(0, 0, now); got != forge.DefaultMaxBreakerPause {
+		t.Fatalf("far open breaker poll = %v, want %v", got, forge.DefaultMaxBreakerPause)
+	}
+}
+
+func TestStatusSnapshotJSONShapeAndConcurrentAccess(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	fg := newFakeForge()
+	fg.privateErr["org/app"] = forge.ErrRepoNotPrivate
+	dk := &fakeDocker{}
+	d, err := NewDaemon(cfg, fg, dk, fakeTokens{err: os.ErrNotExist},
+		WithClock(func() time.Time { return t0 }),
+		WithBuildInfo("2.0.0", "abc1234"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := json.Marshal(d.Snapshot())
+	if err != nil {
+		t.Fatalf("json.Marshal(Snapshot) error = %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("json.Unmarshal error = %v", err)
+	}
+
+	if doc["schema"] != float64(2) {
+		t.Fatalf("schema = %v, want 2", doc["schema"])
+	}
+	if doc["locked"] != true {
+		t.Fatalf("locked = %v, want true", doc["locked"])
+	}
+	for _, arrayField := range []string{"owner_tokens", "pods", "queue", "repos"} {
+		v, ok := doc[arrayField]
+		if !ok || v == nil || reflect.ValueOf(v).Kind() != reflect.Slice {
+			t.Fatalf("%s must be non-null JSON array, got %#v", arrayField, v)
+		}
+	}
+	rl, ok := doc["rate_limit"].(map[string]any)
+	if !ok || rl == nil {
+		t.Fatalf("rate_limit must be non-null JSON object, got %#v", doc["rate_limit"])
+	}
+	slots := doc["slots"].(map[string]any)
+	bigSlot := slots["big"].(map[string]any)
+	if bigSlot["max_busy_seconds"] != float64(cfg.Slots.Big.MaxBusySeconds) {
+		t.Fatalf("slots.big.max_busy_seconds = %v, want %d", bigSlot["max_busy_seconds"], cfg.Slots.Big.MaxBusySeconds)
+	}
+
+	// Concurrent RunOnce + Pause/Resume + Snapshot stress check under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if id%2 == 0 {
+					_, _ = d.RunOnce(context.Background())
+				} else {
+					_ = d.Pause()
+					_ = d.Snapshot()
+					_ = d.Resume()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestMidTickPauseAndResumePreservedInSnapshot(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	fg := newFakeForge()
+	dk := &fakeDocker{}
+
+	d, err := NewDaemon(cfg, fg, dk, fakeTokens{})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	// Pause mid-tick during forge polling: Snapshot().Paused must remain true after RunOnce finishes.
+	fg.onListRuns = func() {
+		if err := d.Pause(); err != nil {
+			t.Errorf("mid-tick Pause() error = %v", err)
+		}
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce (pause mid-tick) error = %v", err)
+	}
+	if !d.Paused() || !d.Snapshot().Paused {
+		t.Fatalf("expected Paused=true and Snapshot().Paused=true after mid-tick Pause(), got (%v, %v)", d.Paused(), d.Snapshot().Paused)
+	}
+
+	// Resume mid-tick during forge polling: Snapshot().Paused must remain false after RunOnce finishes.
+	fg.onListRuns = func() {
+		if err := d.Resume(); err != nil {
+			t.Errorf("mid-tick Resume() error = %v", err)
+		}
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce (resume mid-tick) error = %v", err)
+	}
+	if d.Paused() || d.Snapshot().Paused {
+		t.Fatalf("expected Paused=false and Snapshot().Paused=false after mid-tick Resume(), got (%v, %v)", d.Paused(), d.Snapshot().Paused)
+	}
+}
+
+func TestSchedulerAndDaemonHaveNoExcludedTerms(t *testing.T) {
+	paths := []string{
+		"docker.go",
+		"sysinfo.go",
+		"status.go",
+		"daemon.go",
+		"daemon_test.go",
+		filepath.Join("..", "scheduler", "planner.go"),
+		filepath.Join("..", "scheduler", "planner_test.go"),
+	}
+	excluded := []string{"bud" + "get", "daily_" + "jobs", "Bud" + "getConfig", "Bud" + "getState"}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error = %v", p, err)
+		}
+		lower := strings.ToLower(string(data))
+		for _, term := range excluded {
+			if strings.Contains(lower, strings.ToLower(term)) {
+				t.Fatalf("%s unexpectedly contains excluded term %q", p, term)
+			}
+		}
+	}
+}
