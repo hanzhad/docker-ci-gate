@@ -28,22 +28,36 @@ const (
 	DefaultStopTimeoutSeconds = 30
 	// DefaultRunnerImage is the default Docker image for spawned runner containers.
 	DefaultRunnerImage = "ci-runner:latest"
+	// DefaultKataRuntime is the containerd Kata 4.4+ Dragonball runtime name.
+	DefaultKataRuntime = "io.containerd.kata-rs.v2"
+	// DefaultSeedVolume is the read-only Docker volume seeded with Node and Playwright.
+	DefaultSeedVolume = "ci-runner-seed"
+	// DefaultEphemeralSizeGB is the sparse ext4 disk size allocated inside each Kata pod.
+	DefaultEphemeralSizeGB = 32
 )
 
-// RunPodSpec describes the container configuration for one spawned runner pod.
+// RunPodSpec describes the Kata micro-VM container configuration for one spawned runner pod.
 type RunPodSpec struct {
-	Name        string
-	Image       string
-	JITConfig   string
-	Repo        string
-	JobID       int64
-	RunnerID    string
-	SlotClass   config.SlotClass
-	JobClass    config.SlotClass
-	CPUs        int
-	MemoryMiB   int
-	AutoRemove  bool
-	StopTimeout int
+	Name            string
+	Image           string
+	Runtime         string
+	JITConfig       string
+	Repo            string
+	JobID           int64
+	RunnerID        string
+	SlotClass       config.SlotClass
+	JobClass        config.SlotClass
+	CPUs            int
+	MemoryMiB       int
+	AutoRemove      bool
+	StopTimeout     int
+	SeedVolume      string
+	ScratchDir      string
+	Network         string
+	IPv4            string
+	EgressProxy     string
+	RegistryMirror  string
+	EphemeralSizeGB int
 }
 
 // DockerClient defines the container lifecycle operations required by the daemon.
@@ -61,6 +75,7 @@ type CommandRunner func(ctx context.Context, name string, args ...string) ([]byt
 // CLIDockerClient implements DockerClient via the docker CLI.
 type CLIDockerClient struct {
 	Image       string
+	Runtime     string
 	StopTimeout int
 	runCmd      CommandRunner
 }
@@ -73,6 +88,15 @@ func WithDockerImage(image string) CLIDockerOption {
 	return func(c *CLIDockerClient) {
 		if strings.TrimSpace(image) != "" {
 			c.Image = strings.TrimSpace(image)
+		}
+	}
+}
+
+// WithRuntime overrides the OCI runtime (default: io.containerd.kata-rs.v2).
+func WithRuntime(runtime string) CLIDockerOption {
+	return func(c *CLIDockerClient) {
+		if strings.TrimSpace(runtime) != "" {
+			c.Runtime = strings.TrimSpace(runtime)
 		}
 	}
 }
@@ -95,10 +119,11 @@ func WithCommandRunner(fn CommandRunner) CLIDockerOption {
 	}
 }
 
-// NewCLIDockerClient constructs a CLIDockerClient with Phase 1 defaults.
+// NewCLIDockerClient constructs a CLIDockerClient with Kata 4.4 defaults.
 func NewCLIDockerClient(opts ...CLIDockerOption) *CLIDockerClient {
 	c := &CLIDockerClient{
 		Image:       DefaultRunnerImage,
+		Runtime:     DefaultKataRuntime,
 		StopTimeout: DefaultStopTimeoutSeconds,
 		runCmd:      defaultCommandRunner,
 	}
@@ -110,6 +135,9 @@ func NewCLIDockerClient(opts ...CLIDockerOption) *CLIDockerClient {
 	}
 	if strings.TrimSpace(c.Image) == "" {
 		c.Image = DefaultRunnerImage
+	}
+	if strings.TrimSpace(c.Runtime) == "" {
+		c.Runtime = DefaultKataRuntime
 	}
 	if c.runCmd == nil {
 		c.runCmd = defaultCommandRunner
@@ -133,6 +161,10 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 	}
 	if strings.TrimSpace(spec.JITConfig) == "" {
 		return nil, errors.New("jitconfig must not be empty")
+	}
+
+	if strings.TrimSpace(spec.IPv4) != "" && strings.TrimSpace(spec.Network) == "" {
+		return nil, errors.New("pod IPv4 requires a user-defined Network")
 	}
 
 	image := strings.TrimSpace(spec.Image)
@@ -161,20 +193,48 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		jobClass = spec.SlotClass
 	}
 
-	slug := repoSlug(spec.Repo)
+	runtimeName := strings.TrimSpace(spec.Runtime)
+	if runtimeName == "" {
+		runtimeName = c.Runtime
+	}
+	if runtimeName == "" {
+		runtimeName = DefaultKataRuntime
+	}
+
+	seedVolume := strings.TrimSpace(spec.SeedVolume)
+	if seedVolume == "" {
+		seedVolume = DefaultSeedVolume
+	}
+
+	ephemeralGB := spec.EphemeralSizeGB
+	if ephemeralGB <= 0 {
+		ephemeralGB = DefaultEphemeralSizeGB
+	}
 
 	args := []string{
 		"run",
 		"--detach",
-		"--init",
+		"--runtime", runtimeName,
 		"--name", spec.Name,
 		"--stop-timeout", strconv.Itoa(stopTimeout),
+		"--cap-add=ALL",
+		"--security-opt", "seccomp=unconfined",
+		"--security-opt", "apparmor=unconfined",
+		"--device-cgroup-rule", "b 7:* rwm",
+		"--device-cgroup-rule", "c 10:237 rwm",
+		"--sysctl", "net.ipv4.ip_forward=1",
 	}
 	if spec.CPUs > 0 {
 		args = append(args, "--cpus", strconv.Itoa(spec.CPUs))
 	}
 	if spec.MemoryMiB > 0 {
 		args = append(args, "--memory", fmt.Sprintf("%dm", spec.MemoryMiB))
+	}
+	if netName := strings.TrimSpace(spec.Network); netName != "" {
+		args = append(args, "--network", netName)
+	}
+	if ip := strings.TrimSpace(spec.IPv4); ip != "" {
+		args = append(args, "--ip", ip)
 	}
 
 	args = append(args,
@@ -186,14 +246,21 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		"--env", fmt.Sprintf("JITCONFIG=%s", spec.JITConfig),
 		"--env", fmt.Sprintf("CI_CPUS=%d", spec.CPUs),
 		"--env", fmt.Sprintf("CI_REPO=%s", spec.Repo),
-		"--volume", "ci-runner-seed:/opt/seed:ro",
-		"--volume", fmt.Sprintf("ci-runner-git-%s:/var/cache/ci-runner/git", slug),
-		"--volume", fmt.Sprintf("ci-runner-npm-%s:/home/runner/.npm", slug),
-		"--volume", fmt.Sprintf("ci-runner-cache-%s:/home/runner/.cache", slug),
-		"--volume", fmt.Sprintf("ci-runner-pnpm-%s:/home/runner/.local/share/pnpm", slug),
-		"--add-host", "host.docker.internal:host-gateway",
-		image,
+		"--env", fmt.Sprintf("EPHEMERAL_SIZE_GB=%d", ephemeralGB),
 	)
+	if proxy := strings.TrimSpace(spec.EgressProxy); proxy != "" {
+		args = append(args, "--env", fmt.Sprintf("CI_EGRESS_PROXY=%s", proxy))
+	}
+	if mirror := strings.TrimSpace(spec.RegistryMirror); mirror != "" {
+		args = append(args, "--env", fmt.Sprintf("CI_REGISTRY_MIRROR=%s", mirror))
+	}
+	args = append(args,
+		"--volume", fmt.Sprintf("%s:/mnt/seed:ro", seedVolume),
+	)
+	if scratch := strings.TrimSpace(spec.ScratchDir); scratch != "" {
+		args = append(args, "--volume", fmt.Sprintf("%s:/mnt/pod-scratch:rw", scratch))
+	}
+	args = append(args, image)
 	return args, nil
 }
 

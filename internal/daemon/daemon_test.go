@@ -245,13 +245,42 @@ func TestCLIDockerClientBuildRunArgsAndListPodsFiltering(t *testing.T) {
 	if err := cli.RunPod(context.Background(), spec); err != nil {
 		t.Fatalf("RunPod() error = %v", err)
 	}
+	if _, err := cli.BuildRunArgs(RunPodSpec{
+		Name:      "pod-bad-ip",
+		Repo:      "org/app",
+		JITConfig: "tok",
+		IPv4:      "10.249.0.3",
+	}); err == nil {
+		t.Fatalf("BuildRunArgs must fail when IPv4 is set without Network")
+	}
 	runCmd := recorded[0]
 	if slices.Contains(runCmd, "--rm") {
 		t.Fatalf("RunPod unexpectedly passed --rm: %v", runCmd)
 	}
+	for _, forbidden := range []string{
+		"--privileged",
+		"--init",
+		"host.docker.internal",
+		"ci-runner-npm-",
+		"ci-runner-cache-",
+		"ci-runner-pnpm-",
+		"ci-runner-git-",
+	} {
+		if strings.Contains(strings.Join(runCmd, " "), forbidden) {
+			t.Fatalf("RunPod unexpectedly contained forbidden v1/privileged arg %q: %v", forbidden, runCmd)
+		}
+	}
 	joined := strings.Join(runCmd, " ")
 	for _, want := range []string{
+		"--runtime io.containerd.kata-rs.v2",
 		"--stop-timeout 30",
+		"--cap-add=ALL",
+		"seccomp=unconfined",
+		"apparmor=unconfined",
+		"b 7:* rwm",
+		"c 10:237 rwm",
+		"net.ipv4.ip_forward=1",
+		"ci-runner-seed:/mnt/seed:ro",
 		"CI_CPUS=4",
 		"ci-gate.runner-id=box-org-app-00000001",
 		"ci-gate.slot-class=big",
