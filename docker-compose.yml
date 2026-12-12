@@ -1,0 +1,63 @@
+services:
+  ci-gate:
+    build:
+      context: .
+      dockerfile: images/ci-gate/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:47291:47291"
+    tmpfs:
+      - /run/gate:rw,noexec,nosuid,nodev,mode=0755
+    environment:
+      XDG_CONFIG_HOME: /etc
+      XDG_STATE_HOME: /var/lib
+      CI_RUNNER_IMAGE: ${CI_RUNNER_IMAGE:-ci-runner:v2}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${CI_GATE_CONFIG_DIR:-./config}:/etc/ci-gate:ro
+      - ci-gate-state:/var/lib/ci-gate
+    networks:
+      - ci-gate-ctrl
+    depends_on:
+      - ci-egress
+      - ci-registry
+
+  ci-egress:
+    build:
+      context: .
+      dockerfile: images/ci-egress/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    networks:
+      - ciegress0
+      - ci-gate-ctrl
+    depends_on:
+      - ci-registry
+
+  ci-registry:
+    image: registry:2
+    restart: unless-stopped
+    volumes:
+      - ./images/ci-registry/config.yml:/etc/docker/registry/config.yml:ro
+      - ci-registry-data:/var/lib/registry
+    networks:
+      - ci-gate-ctrl
+
+networks:
+  ci-gate-ctrl:
+    driver: bridge
+  ciegress0:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: ciegress0
+
+volumes:
+  ci-gate-state:
+  ci-registry-data:

@@ -24,6 +24,7 @@ import (
 	"github.com/hanzhad/docker-ci-gate/internal/control"
 	"github.com/hanzhad/docker-ci-gate/internal/daemon"
 	"github.com/hanzhad/docker-ci-gate/internal/forge"
+	"github.com/hanzhad/docker-ci-gate/internal/setup"
 )
 
 type cliTestController struct {
@@ -86,7 +87,7 @@ func TestCLIVersionAndPhase1Boundaries(t *testing.T) {
 		}
 	}
 
-	for _, unsupported := range []string{"setup", "unknown-cmd"} {
+	for _, unsupported := range []string{"unknown-cmd"} {
 		var stdout, stderr bytes.Buffer
 		code := runCLI([]string{unsupported}, strings.NewReader(""), &stdout, &stderr, defaultCLIDeps())
 		if code != 2 {
@@ -627,6 +628,112 @@ func TestCLIUnlockWaitEndToEndForwardsGitHubURL(t *testing.T) {
 	}
 	if strings.TrimSpace(string(expiryBytes)) != "2027-07-04" {
 		t.Fatalf("expiry = %q, want 2027-07-04", strings.TrimSpace(string(expiryBytes)))
+	}
+}
+
+func TestCLISetupAndDoctorCommands(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "api.sock")
+	ctrl := &cliTestController{snapshot: newCLITestSnapshot("doctor-ver")}
+	srv, err := control.NewServer(ctrl, control.Options{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	readyReport := setup.BuildReport([]setup.CheckResult{
+		{Name: "kvm", Status: setup.StatusPass, Detail: "/dev/kvm ready"},
+	})
+	failingReport := setup.BuildReport([]setup.CheckResult{
+		{Name: "kvm", Status: setup.StatusFail, Detail: "/dev/kvm missing", Remediation: "enable nestedVirtualization"},
+	})
+
+	// 1. ci-gate setup --json (ready -> exit 0)
+	deps := defaultCLIDeps()
+	deps.defaultSocketPath = sockPath
+	deps.setupChecker = func(context.Context) setup.Report { return readyReport }
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"setup", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("setup --json ready failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var got setup.Report
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode setup --json: %v (raw=%q)", err, stdout.String())
+	}
+	if !got.OK || len(got.Checks) != 1 {
+		t.Fatalf("unexpected setup report: %+v", got)
+	}
+
+	// 2. ci-gate setup (failing -> exit 1, prints remediation)
+	depsFail := deps
+	depsFail.setupChecker = func(context.Context) setup.Report { return failingReport }
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"setup"}, strings.NewReader(""), &stdout, &stderr, depsFail)
+	if code != 1 {
+		t.Fatalf("expected setup failing exit 1, got %d", code)
+	}
+	if !strings.Contains(stdout.String(), "remediation: enable nestedVirtualization") {
+		t.Fatalf("expected remediation in setup stdout, got %q", stdout.String())
+	}
+
+	// 3. ci-gate doctor --json with healthy Control API /v2/health and valid --config -> exit 0
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgYAML := "host_tag: test-host\nrepos:\n  - acme/demo\ncontrol_socket: " + sockPath + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "--json", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("doctor --json healthy failed: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	got = setup.Report{}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode doctor --json: %v", err)
+	}
+	if !got.OK {
+		t.Fatalf("expected doctor OK=true, got %+v", got)
+	}
+	hasConfig, hasControlAPI := false, false
+	for _, c := range got.Checks {
+		if c.Name == "config" && c.Status == setup.StatusPass {
+			hasConfig = true
+		}
+		if c.Name == "control_api" && c.Status == setup.StatusPass {
+			hasControlAPI = true
+		}
+	}
+	if !hasConfig || !hasControlAPI {
+		t.Fatalf("expected config and control_api pass checks, got %+v", got.Checks)
+	}
+
+	// 4. ci-gate doctor --json with unreachable Control API -> exit 1
+	depsUnreachable := deps
+	depsUnreachable.defaultSocketPath = filepath.Join(dir, "missing.sock")
+	depsUnreachable.defaultTokenFile = filepath.Join(dir, "missing.token")
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "--json"}, strings.NewReader(""), &stdout, &stderr, depsUnreachable)
+	if code != 1 {
+		t.Fatalf("expected doctor exit 1 when Control API is unreachable, got %d", code)
+	}
+	got = setup.Report{}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode doctor unreachable JSON: %v", err)
+	}
+	if got.OK {
+		t.Fatalf("expected doctor OK=false when Control API is unreachable")
 	}
 }
 
