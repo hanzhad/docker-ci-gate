@@ -49,6 +49,7 @@ type RunPodSpec struct {
 // DockerClient defines the container lifecycle operations required by the daemon.
 type DockerClient interface {
 	ListPods(ctx context.Context) ([]scheduler.PodState, error)
+	CleanupExitedPods(ctx context.Context) error
 	RunPod(ctx context.Context, spec RunPodSpec) error
 	StopPod(ctx context.Context, podName string) error
 	ForceRemovePod(ctx context.Context, podName string) error
@@ -259,6 +260,36 @@ func (c *CLIDockerClient) ForceRemovePod(ctx context.Context, podName string) er
 	return nil
 }
 
+// CleanupExitedPods removes stopped (exited or dead) ci-gate runner containers
+// along with their anonymous volumes.
+func (c *CLIDockerClient) CleanupExitedPods(ctx context.Context) error {
+	args := []string{
+		"ps",
+		"--all",
+		"--no-trunc",
+		"--filter", "status=exited",
+		"--filter", "status=dead",
+		"--filter", fmt.Sprintf("label=%s", LabelSlotClass),
+		"--format", "{{json .}}",
+	}
+	out, err := c.runCmd(ctx, "docker", args...)
+	if err != nil {
+		return fmt.Errorf("docker ps exited: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	names, err := parseStoppedContainerNames(out)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range names {
+		rmOut, rmErr := c.runCmd(ctx, "docker", "rm", "--volumes", name)
+		if rmErr != nil && !isNoSuchContainer(string(rmOut), rmErr) {
+			errs = append(errs, fmt.Errorf("docker rm --volumes %q: %w (%s)", name, rmErr, strings.TrimSpace(string(rmOut))))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 type dockerPSLine struct {
 	Names     string `json:"Names"`
 	State     string `json:"State"`
@@ -324,6 +355,42 @@ func isRunningState(state, status string) bool {
 		return strings.EqualFold(strings.TrimSpace(state), "running")
 	}
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(status)), "up ")
+}
+
+func isStoppedState(state, status string) bool {
+	s := strings.ToLower(strings.TrimSpace(state))
+	if s != "" {
+		return s == "exited" || s == "dead"
+	}
+	st := strings.ToLower(strings.TrimSpace(status))
+	return strings.HasPrefix(st, "exited") || strings.HasPrefix(st, "dead")
+}
+
+func parseStoppedContainerNames(raw []byte) ([]string, error) {
+	names := make([]string, 0)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var item dockerPSLine
+		if err := json.Unmarshal([]byte(line), &item); err != nil {
+			return nil, fmt.Errorf("parse docker ps json line: %w", err)
+		}
+		if !isStoppedState(item.State, item.Status) {
+			continue
+		}
+		name := strings.TrimPrefix(strings.Split(item.Names, ",")[0], "/")
+		if name == "" {
+			continue
+		}
+		names = append(names, name)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan docker ps output: %w", err)
+	}
+	return names, nil
 }
 
 func parseDockerLabels(raw string) map[string]string {

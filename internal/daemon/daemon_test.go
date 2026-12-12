@@ -125,9 +125,11 @@ type fakeDocker struct {
 	mu           sync.Mutex
 	pods         []scheduler.PodState
 	listErr      error
+	cleanupErr   error
 	runErr       error
 	stopErr      error
 	forceErr     error
+	cleanupCalls int
 	runCalls     []RunPodSpec
 	stopCalls    []string
 	forceCalls   []string
@@ -174,6 +176,13 @@ func (d *fakeDocker) ForceRemovePod(_ context.Context, podName string) error {
 	d.actionsOrder = append(d.actionsOrder, "force:"+podName)
 	d.forceCalls = append(d.forceCalls, podName)
 	return d.forceErr
+}
+
+func (d *fakeDocker) CleanupExitedPods(_ context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cleanupCalls++
+	return d.cleanupErr
 }
 
 type fakeTokens struct {
@@ -271,6 +280,61 @@ func TestCLIDockerClientBuildRunArgsAndListPodsFiltering(t *testing.T) {
 	}
 	if !slices.Equal(recorded[3], []string{"docker", "rm", "--force", "pod-running"}) {
 		t.Fatalf("StopPod rm command = %v", recorded[3])
+	}
+}
+
+func TestCLIDockerClientCleanupExitedPodsRemovesStoppedAndSkipsRunning(t *testing.T) {
+	var rmTargets []string
+	var psArgs [][]string
+	cli := NewCLIDockerClient(WithCommandRunner(func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "docker" || len(args) == 0 {
+			return nil, nil
+		}
+		if args[0] == "ps" {
+			psArgs = append(psArgs, append([]string{}, args...))
+			if slices.Contains(args, "--all") {
+				lines := strings.Join([]string{
+					`{"Names":"/pod-exited","State":"exited","Status":"Exited (0) 5 seconds ago","CreatedAt":"2026-12-12 09:50:00 +0000 UTC","Labels":"ci-gate.slot-class=little"}`,
+					`{"Names":"/pod-dead","State":"dead","Status":"Dead","CreatedAt":"2026-12-12 09:49:00 +0000 UTC","Labels":"ci-gate.slot-class=big"}`,
+					`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-gate.slot-class=little"}`,
+				}, "\n")
+				return []byte(lines), nil
+			}
+			return []byte(`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-gate.slot-class=little"}`), nil
+		}
+		if args[0] == "rm" {
+			target := args[len(args)-1]
+			rmTargets = append(rmTargets, strings.Join(args, " "))
+			if target == "pod-dead" {
+				return []byte("Error response from daemon: No such container: pod-dead"), errors.New("exit status 1")
+			}
+		}
+		return nil, nil
+	}))
+
+	cfg := daemonTestConfig(t)
+	fg := newFakeForge()
+	d, err := NewDaemon(cfg, fg, cli, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+
+	if len(psArgs) < 2 {
+		t.Fatalf("expected both ListPods and CleanupExitedPods docker ps calls, got %v", psArgs)
+	}
+	if !slices.Contains(rmTargets, "rm --volumes pod-exited") {
+		t.Fatalf("expected docker rm --volumes pod-exited, got %v", rmTargets)
+	}
+	if !slices.Contains(rmTargets, "rm --volumes pod-dead") {
+		t.Fatalf("expected docker rm --volumes pod-dead, got %v", rmTargets)
+	}
+	for _, cmd := range rmTargets {
+		if strings.Contains(cmd, "pod-running") {
+			t.Fatalf("running container must not be removed during exited sweep: %v", rmTargets)
+		}
 	}
 }
 

@@ -306,6 +306,10 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		return d.NextPollInterval(0, 0, now), err
 	}
 
+	if cleanErr := d.docker.CleanupExitedPods(ctx); cleanErr != nil {
+		d.logf("docker cleanup exited pods warning: %v", cleanErr)
+	}
+
 	repoSnapshots := make(map[string]scheduler.RepoSnapshot, len(d.cfg.Repos))
 	repoStatuses := make([]RepoStatus, 0, len(d.cfg.Repos))
 	runMeta := make(map[int64]forge.WorkflowRun)
