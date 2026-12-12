@@ -656,10 +656,20 @@ func runMCPCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cl
 			RunDoctor: func(ctx context.Context) (json.RawMessage, error) {
 				client, err := resolveControlClient(tFlags, deps)
 				if err != nil {
-					return json.RawMessage(`{"ok":false,"control_api":"unreachable"}`), nil
+					b, _ := json.Marshal(map[string]any{
+						"ok":          false,
+						"control_api": "error",
+						"error":       err.Error(),
+					})
+					return json.RawMessage(b), nil
 				}
 				if _, err := client.do(ctx, http.MethodGet, "/v2/health"); err != nil {
-					return json.RawMessage(`{"ok":false,"control_api":"unhealthy"}`), nil
+					b, _ := json.Marshal(map[string]any{
+						"ok":          false,
+						"control_api": "unhealthy",
+						"error":       err.Error(),
+					})
+					return json.RawMessage(b), nil
 				}
 				return json.RawMessage(`{"ok":true,"control_api":"healthy"}`), nil
 			},

@@ -111,7 +111,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 					},
 					{
 						"name":        "ci_doctor",
-						"description": "Run local WSL2 Kata and firewall readiness checks.",
+						"description": "Check ci-gate Control API health and return any connection or health error.",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
 					{
