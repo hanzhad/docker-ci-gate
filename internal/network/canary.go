@@ -2,7 +2,6 @@ package network
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -54,11 +53,17 @@ func RunCanaryChecks(ctx context.Context, cfg CanaryConfig) error {
 
 	// 1. Direct external connections must fail (no direct routing out of cipod-+).
 	for _, target := range cfg.DirectProbeTargets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		d := net.Dialer{Timeout: timeout}
 		conn, err := d.DialContext(ctx, "tcp", target)
 		if err == nil {
 			_ = conn.Close()
 			return fmt.Errorf("canary failed: direct connection to %s unexpectedly succeeded", target)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
 
@@ -125,16 +130,12 @@ func expectProxyDenied(ctx context.Context, client *http.Client, target string, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		// Proxy refusing CONNECT or closing connection also counts as denied.
-		if errors.Is(err, context.Canceled) {
-			return err
-		}
-		return nil
+		return fmt.Errorf("proxy did not return denial response: %w", err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusProxyAuthRequired || resp.StatusCode == http.StatusBadGateway {
 		return nil
 	}
-	return fmt.Errorf("expected proxy denial (403/502), got HTTP %d", resp.StatusCode)
+	return fmt.Errorf("expected proxy denial (403/407/502), got HTTP %d", resp.StatusCode)
 }

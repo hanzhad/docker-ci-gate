@@ -55,12 +55,11 @@ func TestManagerDisconnectBeforeRemoveAndRollback(t *testing.T) {
 	if err := mgr.RemovePodNet(context.Background(), pn.Name, "ci-egress"); err != nil {
 		t.Fatalf("RemovePodNet: %v", err)
 	}
-	if len(cmds) < 4 {
-		t.Fatalf("expected create, connect, disconnect, rm; got %v", cmds)
-	}
-	if !strings.Contains(cmds[2], "network disconnect --force cipod-11111111 ci-egress") ||
-		!strings.Contains(cmds[3], "network rm cipod-11111111") {
-		t.Fatalf("disconnect --force must run BEFORE network rm; got %v", cmds[2:4])
+	joinedInit := strings.Join(cmds, "\n")
+	discPos := strings.Index(joinedInit, "network disconnect --force cipod-11111111 ci-egress")
+	rmPos := strings.Index(joinedInit, "network rm cipod-11111111")
+	if discPos < 0 || rmPos < 0 || discPos > rmPos {
+		t.Fatalf("disconnect --force must run BEFORE network rm; got %v", cmds)
 	}
 
 	// SweepOrphans should remove cipod-22222222 and keep cipod-11111111.
@@ -87,8 +86,56 @@ func TestManagerDisconnectBeforeRemoveAndRollback(t *testing.T) {
 	if _, err := failMgr.CreatePodNet(context.Background(), "33333333", "ci-egress"); err == nil {
 		t.Fatalf("expected CreatePodNet to fail when connect fails")
 	}
-	if len(rollbackCmds) != 3 || !strings.Contains(rollbackCmds[2], "network rm cipod-33333333") {
+	if !strings.Contains(strings.Join(rollbackCmds, "\n"), "network rm cipod-33333333") {
 		t.Fatalf("expected rollback network rm, got %v", rollbackCmds)
+	}
+}
+
+func TestManagerReconcilesExistingSubnetAndRetainsFailedRollbackIndex(t *testing.T) {
+	// 1. Existing cipod-aaaaaaaa occupies 10.249.0.0/29 -> CreatePodNet must pick index 1 (10.249.0.8/29).
+	reconcileMgr := NewManager(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		line := strings.Join(args, " ")
+		switch {
+		case strings.Contains(line, "network ls"):
+			return []byte("cipod-aaaaaaaa\n"), nil
+		case strings.Contains(line, "network inspect"):
+			return []byte("cipod-aaaaaaaa 10.249.0.0/29\n"), nil
+		case strings.Contains(line, "network create") && strings.Contains(line, "10.249.0.0/29"):
+			return []byte("Error response from daemon: Pool overlaps with other one on this address space"), errors.New("exit 1")
+		default:
+			return nil, nil
+		}
+	})
+	pn, err := reconcileMgr.CreatePodNet(context.Background(), "bbbbbbbb", "ci-egress")
+	if err != nil {
+		t.Fatalf("CreatePodNet with existing subnet failed: %v", err)
+	}
+	if pn.Index != 1 || pn.Subnet != "10.249.0.8/29" {
+		t.Fatalf("expected index 1 (10.249.0.8/29), got %+v", pn)
+	}
+
+	// 2. Rollback network rm fails -> index 0 must NOT be reused by the next CreatePodNet.
+	var firstCall = true
+	leakMgr := NewManager(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		line := strings.Join(args, " ")
+		if firstCall && strings.Contains(line, "network connect") {
+			return []byte("connect failed"), errors.New("exit 1")
+		}
+		if firstCall && strings.Contains(line, "network rm") {
+			firstCall = false
+			return []byte("daemon busy"), errors.New("exit 1")
+		}
+		return nil, nil
+	})
+	if _, err := leakMgr.CreatePodNet(context.Background(), "cccccccc", "ci-egress"); err == nil {
+		t.Fatalf("expected first CreatePodNet to fail")
+	}
+	pn2, err := leakMgr.CreatePodNet(context.Background(), "dddddddd", "ci-egress")
+	if err != nil {
+		t.Fatalf("second CreatePodNet failed: %v", err)
+	}
+	if pn2.Index == 0 {
+		t.Fatalf("index 0 must not be reused after failed rollback rm; got %+v", pn2)
 	}
 }
 
@@ -157,5 +204,13 @@ func TestRunCanaryChecksVerifiesDenials(t *testing.T) {
 
 	if err := RunCanaryChecks(context.Background(), cfg); err != nil {
 		t.Fatalf("RunCanaryChecks failed: %v", err)
+	}
+
+	// Unreachable proxy must FAIL the canary (never falsely pass as "denied").
+	badCfg := DefaultCanaryConfig("http://"+closedAddr, "")
+	badCfg.DirectProbeTargets = nil
+	badCfg.DialTimeout = 500 * time.Millisecond
+	if err := RunCanaryChecks(context.Background(), badCfg); err == nil {
+		t.Fatalf("RunCanaryChecks must fail when proxy is unreachable")
 	}
 }
