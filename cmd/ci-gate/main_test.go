@@ -86,15 +86,19 @@ func TestCLIVersionAndPhase1Boundaries(t *testing.T) {
 		}
 	}
 
-	for _, unsupported := range []string{"mcp", "setup", "unknown-cmd"} {
+	for _, unsupported := range []string{"setup", "unknown-cmd"} {
 		var stdout, stderr bytes.Buffer
 		code := runCLI([]string{unsupported}, strings.NewReader(""), &stdout, &stderr, defaultCLIDeps())
 		if code != 2 {
 			t.Fatalf("expected exit 2 for %q, got %d", unsupported, code)
 		}
-		if strings.Contains(stderr.String(), "mcp") && strings.Contains(stderr.String(), "  mcp") {
-			t.Fatalf("usage output must not advertise phase 4 subcommands")
-		}
+	}
+
+	// Verify mcp subcommand handles JSON-RPC initialize over stdio.
+	var mcpOut, mcpErr bytes.Buffer
+	mcpCode := runCLI([]string{"mcp"}, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n"), &mcpOut, &mcpErr, defaultCLIDeps())
+	if mcpCode != 0 || !strings.Contains(mcpOut.String(), `"serverInfo"`) {
+		t.Fatalf("mcp initialize failed: code=%d out=%q err=%q", mcpCode, mcpOut.String(), mcpErr.String())
 	}
 }
 
