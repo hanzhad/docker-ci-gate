@@ -3,6 +3,7 @@
 package podinit
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -28,6 +29,13 @@ func ChownSocket(path string, uid, gid int) error {
 
 // PrepareKataFS unmounts maskedPaths/readonlyPaths and remounts /sys and /sys/fs/cgroup rw.
 func PrepareKataFS() error {
+	return prepareKataFSWith(syscall.Unmount, syscall.Mount)
+}
+
+func prepareKataFSWith(
+	unmount func(target string, flags int) error,
+	mount func(source, target, fstype string, flags uintptr, data string) error,
+) error {
 	unmountPaths := []string{
 		"/proc/sys",
 		"/proc/acpi",
@@ -39,10 +47,17 @@ func PrepareKataFS() error {
 		"/sys/firmware",
 	}
 	for _, p := range unmountPaths {
-		_ = syscall.Unmount(p, syscall.MNT_DETACH)
+		if err := unmount(p, syscall.MNT_DETACH); err != nil {
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EINVAL) {
+				continue
+			}
+			return fmt.Errorf("unmount %s: %w", p, err)
+		}
 	}
 	for _, rwPath := range []string{"/sys", "/sys/fs/cgroup"} {
-		_ = syscall.Mount("", rwPath, "", syscall.MS_REMOUNT, "")
+		if err := mount("", rwPath, "", syscall.MS_REMOUNT, ""); err != nil {
+			return fmt.Errorf("remount %s rw: %w", rwPath, err)
+		}
 	}
 	return nil
 }
@@ -137,21 +152,34 @@ func MountSeedOverlays(cfg PodConfig) error {
 // EvacuateCgroups moves current cgroup v2 processes into /sys/fs/cgroup/runner
 // and enables controllers in cgroup.subtree_control for inner dockerd.
 func EvacuateCgroups() error {
-	const root = "/sys/fs/cgroup"
+	return EvacuateCgroupsAt("/sys/fs/cgroup")
+}
+
+// EvacuateCgroupsAt moves processes in root/cgroup.procs into root/runner
+// and enables supported controllers in root/cgroup.subtree_control.
+func EvacuateCgroupsAt(root string) error {
 	runnerCG := filepath.Join(root, "runner")
 	if err := os.MkdirAll(runnerCG, 0o755); err != nil {
-		return nil
+		return fmt.Errorf("mkdir %s: %w", runnerCG, err)
 	}
 	procsRaw, err := os.ReadFile(filepath.Join(root, "cgroup.procs"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read %s/cgroup.procs: %w", root, err)
+	}
 	if err == nil {
 		for _, line := range strings.Fields(string(procsRaw)) {
 			if _, err := strconv.Atoi(line); err != nil {
 				continue
 			}
-			_ = os.WriteFile(filepath.Join(runnerCG, "cgroup.procs"), []byte(line+"\n"), 0o644)
+			if werr := os.WriteFile(filepath.Join(runnerCG, "cgroup.procs"), []byte(line+"\n"), 0o644); werr != nil && !errors.Is(werr, syscall.ESRCH) {
+				return fmt.Errorf("move pid %s to %s: %w", line, runnerCG, werr)
+			}
 		}
 	}
 	availRaw, err := os.ReadFile(filepath.Join(root, "cgroup.controllers"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read %s/cgroup.controllers: %w", root, err)
+	}
 	if err == nil {
 		var enable []string
 		for _, ctrl := range strings.Fields(string(availRaw)) {
@@ -161,7 +189,9 @@ func EvacuateCgroups() error {
 			}
 		}
 		if len(enable) > 0 {
-			_ = os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte(strings.Join(enable, " ")+"\n"), 0o644)
+			if werr := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte(strings.Join(enable, " ")+"\n"), 0o644); werr != nil {
+				return fmt.Errorf("enable cgroup controllers %v: %w", enable, werr)
+			}
 		}
 	}
 	return nil

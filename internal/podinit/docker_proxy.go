@@ -28,14 +28,13 @@ type LazyDockerProxy struct {
 	PingTimeout  time.Duration
 	StartDockerd DockerStarter
 
-	ln       net.Listener
-	mu       sync.Mutex
-	started  bool
-	startErr error
-	stopFn   func()
-	wg       sync.WaitGroup
-	ctx      context.Context
-	cancel   context.CancelFunc
+	ln     net.Listener
+	mu     sync.Mutex
+	ready  bool
+	stopFn func()
+	wg     sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // Start binds the public Unix socket under scoped umask(0177) and accepts L4 connections.
@@ -120,29 +119,32 @@ func (p *LazyDockerProxy) ensureDockerdReady() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.started {
-		return p.startErr
+	if p.ready {
+		return nil
 	}
-	p.started = true
 
 	internalDir := filepath.Dir(p.InternalSock)
 	if err := os.MkdirAll(internalDir, 0o700); err != nil {
-		p.startErr = fmt.Errorf("mkdir internal docker dir: %w", err)
-		return p.startErr
+		return fmt.Errorf("mkdir internal docker dir: %w", err)
 	}
-	_ = os.Chmod(internalDir, 0o700)
+	if err := os.Chmod(internalDir, 0o700); err != nil {
+		return fmt.Errorf("chmod internal docker dir: %w", err)
+	}
 
 	stopFn, err := p.StartDockerd(p.ctx, p.InternalSock)
 	if err != nil {
-		p.startErr = fmt.Errorf("start dockerd: %w", err)
-		return p.startErr
+		return fmt.Errorf("start dockerd: %w", err)
 	}
-	p.stopFn = stopFn
 
 	if err := waitForDockerPing(p.ctx, p.InternalSock, p.PingTimeout); err != nil {
-		p.startErr = fmt.Errorf("dockerd /_ping timeout: %w", err)
-		return p.startErr
+		if stopFn != nil {
+			stopFn()
+		}
+		return fmt.Errorf("dockerd /_ping timeout: %w", err)
 	}
+
+	p.stopFn = stopFn
+	p.ready = true
 	return nil
 }
 

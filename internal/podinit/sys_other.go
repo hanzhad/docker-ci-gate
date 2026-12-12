@@ -37,6 +37,11 @@ func EvacuateCgroups() error {
 	return errors.New("ci-pod-init requires Linux")
 }
 
+// EvacuateCgroupsAt is only supported on Linux micro-VMs.
+func EvacuateCgroupsAt(_ string) error {
+	return errors.New("ci-pod-init requires Linux")
+}
+
 // RunnerCredential returns nil on non-Linux hosts.
 func RunnerCredential(_, _ int) *syscall.SysProcAttr {
 	return nil
