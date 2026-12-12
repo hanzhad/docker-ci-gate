@@ -1,0 +1,617 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hanzhad/docker-ci-gate/internal/auth"
+	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/docker-ci-gate/internal/control"
+	"github.com/hanzhad/docker-ci-gate/internal/daemon"
+	"github.com/hanzhad/docker-ci-gate/internal/forge"
+)
+
+var (
+	version = "dev"
+	commit  = "unknown"
+)
+
+type cliDeps struct {
+	defaultSocketPath string
+	defaultTCPAddr    string
+	defaultTokenFile  string
+	defaultPATDir     string
+	defaultGitHubURL  string
+	httpTimeout       time.Duration
+	tmpfsChecker      auth.TmpfsChecker
+}
+
+func defaultCLIDeps() cliDeps {
+	paths := config.ResolvePaths()
+	return cliDeps{
+		defaultSocketPath: control.DefaultSocketPath,
+		defaultTCPAddr:    control.DefaultTCPAddr,
+		defaultTokenFile:  paths.APITokenFile,
+		defaultPATDir:     auth.DefaultPATDir,
+		defaultGitHubURL:  auth.DefaultGitHubAPIURL,
+		httpTimeout:       15 * time.Second,
+	}
+}
+
+func main() {
+	code := runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, defaultCLIDeps())
+	os.Exit(code)
+}
+
+func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	subcmd := args[0]
+	rest := args[1:]
+
+	switch subcmd {
+	case "--version", "-version", "version":
+		if len(rest) > 0 {
+			fmt.Fprintf(stderr, "version takes no arguments\n")
+			return 2
+		}
+		fmt.Fprintf(stdout, "ci-gate %s (%s)\n", version, commit)
+		return 0
+
+	case "--help", "-h", "help":
+		printUsage(stdout)
+		return 0
+
+	case "daemon":
+		if err := runDaemonCmd(rest, stderr); err != nil {
+			fmt.Fprintf(stderr, "ci-gate daemon: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "unlock":
+		if err := runUnlockCmd(rest, stdin, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-gate unlock: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "status":
+		if err := runStatusCmd(rest, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-gate status: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "pause":
+		if err := runPauseCmd(rest, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-gate pause: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "resume":
+		if err := runResumeCmd(rest, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-gate resume: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "_sock-proxy":
+		if err := runSockProxyCmd(rest, stdin, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-gate _sock-proxy: %v\n", err)
+			return 1
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(stderr, "unknown command %q\n", subcmd)
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "Usage: ci-gate <command> [flags]")
+	_, _ = fmt.Fprintln(w, "")
+	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  daemon        Run the ci-gate scheduler daemon and Control API")
+	_, _ = fmt.Fprintln(w, "  unlock        Read a GitHub PAT from stdin and unlock the gate")
+	_, _ = fmt.Fprintln(w, "  status        Show current gate status")
+	_, _ = fmt.Fprintln(w, "  pause         Pause spawning new runner containers")
+	_, _ = fmt.Fprintln(w, "  resume        Resume spawning runner containers")
+	_, _ = fmt.Fprintln(w, "  version       Print version and commit information")
+	_, _ = fmt.Fprintln(w, "  _sock-proxy   Bridge stdin/stdout to the Control API Unix socket")
+}
+
+func runDaemonCmd(args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var configPath string
+	var tcpAddr string
+	var socketPath string
+	var tokenFile string
+	var runnerImage string
+
+	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
+	fs.StringVar(&tcpAddr, "addr", "", "Override loopback TCP listen address")
+	fs.StringVar(&socketPath, "socket", "", "Override Unix socket path")
+	fs.StringVar(&tokenFile, "token-file", "", "Override api.token file path")
+	fs.StringVar(&runnerImage, "runner-image", os.Getenv("CI_RUNNER_IMAGE"), "Override runner Docker image")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(tcpAddr) != "" {
+		cfg.ControlAddr = strings.TrimSpace(tcpAddr)
+	}
+	if strings.TrimSpace(socketPath) != "" {
+		cfg.ControlSocket = strings.TrimSpace(socketPath)
+		cfg.Paths.ControlSocket = cfg.ControlSocket
+	}
+	if strings.TrimSpace(tokenFile) != "" {
+		cfg.Paths.APITokenFile = strings.TrimSpace(tokenFile)
+	}
+
+	apiToken, err := loadDaemonAPIToken(cfg.Paths.APITokenFile)
+	if err != nil {
+		return err
+	}
+
+	logger := log.New(stderr, "ci-gate: ", log.LstdFlags)
+	logf := func(format string, args ...any) {
+		logger.Printf(format, args...)
+	}
+
+	patStore := auth.NewPATStore(cfg.Paths.PATDir)
+	forgeClient := forge.NewGitHubAdapter(patStore)
+	dockerClient := daemon.NewCLIDockerClient(daemon.WithDockerImage(runnerImage))
+
+	d, err := daemon.NewDaemon(
+		cfg,
+		forgeClient,
+		dockerClient,
+		patStore,
+		daemon.WithBuildInfo(version, commit),
+		daemon.WithLogger(logf),
+		daemon.WithRunnerImage(runnerImage),
+	)
+	if err != nil {
+		return err
+	}
+
+	srv, err := control.NewServer(d, control.Options{
+		TCPAddr:    cfg.ControlAddr,
+		APIToken:   apiToken,
+		SocketPath: cfg.ControlSocket,
+		Logf:       logf,
+	})
+	if err != nil {
+		return err
+	}
+	if err := srv.Start(); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	runErr := d.Run(ctx)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutErr := srv.Shutdown(shutdownCtx)
+
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		return errors.Join(runErr, shutErr)
+	}
+	return shutErr
+}
+
+func loadDaemonAPIToken(path string) (auth.APIToken, error) {
+	tok, err := auth.LoadAPIToken(path)
+	if err == nil {
+		return tok, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return auth.LoadOrCreateAPIToken(path)
+	}
+	return auth.APIToken{}, err
+}
+
+func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("unlock", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var useStdin bool
+	var wait bool
+	var waitWorker bool
+	var owner string
+	var timeoutRaw string
+	var patDir string
+	var githubURL string
+
+	fs.BoolVar(&useStdin, "stdin", false, "Read PAT from stdin")
+	fs.BoolVar(&wait, "wait", false, "Wait for readiness and store PAT asynchronously")
+	fs.BoolVar(&waitWorker, "wait-worker", false, "Internal detached unlock worker")
+	fs.StringVar(&owner, "owner", "", "Target GitHub owner/org (defaults to GET /user login)")
+	fs.StringVar(&timeoutRaw, "timeout", auth.DefaultUnlockTimeout.String(), "Timeout for --wait retries")
+	fs.StringVar(&patDir, "pat-dir", deps.defaultPATDir, "PAT directory")
+	fs.StringVar(&githubURL, "github-url", deps.defaultGitHubURL, "GitHub REST API base URL")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return errors.New("PAT must be supplied via stdin, not as positional arguments")
+	}
+
+	timeout, err := parseDurationOrSeconds(timeoutRaw)
+	if err != nil {
+		return fmt.Errorf("invalid --timeout %q: %w", timeoutRaw, err)
+	}
+
+	client := &auth.UnlockClient{
+		PATDir:        patDir,
+		GitHubBaseURL: githubURL,
+		TmpfsChecker:  deps.tmpfsChecker,
+		LogWriter:     stderr,
+	}
+
+	opts := auth.UnlockOptions{
+		Owner:   owner,
+		Wait:    wait,
+		Timeout: timeout,
+		Stdin:   stdin,
+	}
+
+	ctx := context.Background()
+	if waitWorker {
+		return runUnlockWaitWorker(ctx, client, opts)
+	}
+
+	if err := client.Unlock(ctx, opts); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(stdout, "unlocked")
+	return nil
+}
+
+func parseDurationOrSeconds(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return auth.DefaultUnlockTimeout, nil
+	}
+	if d, err := time.ParseDuration(trimmed); err == nil {
+		if d <= 0 {
+			return 0, errors.New("duration must be positive")
+		}
+		return d, nil
+	}
+	secs, err := strconv.Atoi(trimmed)
+	if err != nil || secs <= 0 {
+		return 0, errors.New("expected positive duration or integer seconds")
+	}
+	return time.Duration(secs) * time.Second, nil
+}
+
+type controlTransportFlags struct {
+	socketPath string
+	tcpAddr    string
+	tokenFile  string
+}
+
+func registerTransportFlags(fs *flag.FlagSet, f *controlTransportFlags) {
+	fs.StringVar(&f.socketPath, "socket", "", "Control API Unix socket path")
+	fs.StringVar(&f.tcpAddr, "addr", "", "Control API loopback TCP address")
+	fs.StringVar(&f.tokenFile, "token-file", "", "Control API Bearer token file")
+}
+
+type resolvedControlClient struct {
+	httpClient *http.Client
+	baseURL    string
+	bearer     string
+	viaSocket  bool
+}
+
+func resolveControlClient(flags controlTransportFlags, deps cliDeps) (*resolvedControlClient, error) {
+	timeout := deps.httpTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+
+	sockFlag := strings.TrimSpace(flags.socketPath)
+	addrFlag := strings.TrimSpace(flags.tcpAddr)
+	tokenFile := strings.TrimSpace(flags.tokenFile)
+	if tokenFile == "" {
+		tokenFile = deps.defaultTokenFile
+	}
+
+	// Precedence: --socket -> --addr -> default socket if accessible -> default TCP with LoadAPIToken.
+	if sockFlag != "" {
+		return newUnixControlClient(sockFlag, timeout), nil
+	}
+	if addrFlag != "" {
+		return newTCPControlClient(addrFlag, tokenFile, timeout)
+	}
+	if deps.defaultSocketPath != "" && isUnixSocketAccessible(deps.defaultSocketPath) {
+		return newUnixControlClient(deps.defaultSocketPath, timeout), nil
+	}
+	return newTCPControlClient(deps.defaultTCPAddr, tokenFile, timeout)
+}
+
+func isUnixSocketAccessible(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func newUnixControlClient(sockPath string, timeout time.Duration) *resolvedControlClient {
+	return &resolvedControlClient{
+		viaSocket: true,
+		baseURL:   "http://localhost",
+		httpClient: &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+				},
+			},
+		},
+	}
+}
+
+func newTCPControlClient(addr, tokenFile string, timeout time.Duration) (*resolvedControlClient, error) {
+	tok, err := auth.LoadAPIToken(tokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("load api token %q: %w", tokenFile, err)
+	}
+	return &resolvedControlClient{
+		viaSocket: false,
+		baseURL:   "http://" + strings.TrimSpace(addr),
+		bearer:    tok.Value(),
+		httpClient: &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}, nil
+}
+
+func (c *resolvedControlClient) do(ctx context.Context, method, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearer)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errPayload struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &errPayload) == nil && errPayload.Error != "" {
+			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, errPayload.Error)
+		}
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return body, nil
+}
+
+func runStatusCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var asJSON bool
+	var tFlags controlTransportFlags
+	fs.BoolVar(&asJSON, "json", false, "Print status as schema v2 JSON")
+	registerTransportFlags(fs, &tFlags)
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	client, err := resolveControlClient(tFlags, deps)
+	if err != nil {
+		return err
+	}
+	body, err := client.do(context.Background(), http.MethodGet, "/v2/status")
+	if err != nil {
+		return err
+	}
+
+	if asJSON {
+		var formatted bytes.Buffer
+		if err := json.Indent(&formatted, bytes.TrimSpace(body), "", "  "); err == nil {
+			_, _ = fmt.Fprintln(stdout, formatted.String())
+		} else {
+			_, _ = fmt.Fprintln(stdout, string(bytes.TrimSpace(body)))
+		}
+		return nil
+	}
+
+	var snap daemon.StatusSnapshot
+	if err := json.Unmarshal(body, &snap); err != nil {
+		return fmt.Errorf("decode status response: %w", err)
+	}
+	printHumanStatus(stdout, snap)
+	return nil
+}
+
+func printHumanStatus(w io.Writer, snap daemon.StatusSnapshot) {
+	_, _ = fmt.Fprintf(w, "ci-gate %s (%s) schema=%d locked=%t paused=%t\n",
+		snap.Version, snap.Commit, snap.Schema, snap.Locked, snap.Paused)
+	_, _ = fmt.Fprintf(w, "slots: little=%d/%d big=%d/%d mega=%d/%d\n",
+		snap.Slots.Little.Used, snap.Slots.Little.Count,
+		snap.Slots.Big.Used, snap.Slots.Big.Count,
+		snap.Slots.Mega.Used, snap.Slots.Mega.Count)
+	_, _ = fmt.Fprintf(w, "pods=%d queue=%d non_local_queued=%d repos=%d\n",
+		len(snap.Pods), len(snap.Queue), snap.NonLocalQueued, len(snap.Repos))
+	if snap.Waiting != nil && *snap.Waiting != "" {
+		_, _ = fmt.Fprintf(w, "waiting: %s\n", *snap.Waiting)
+	}
+	if snap.Draining != nil {
+		_, _ = fmt.Fprintf(w, "draining: %s (%s) %ds overdue=%t\n",
+			snap.Draining.Repo, snap.Draining.Ref, snap.Draining.Seconds, snap.Draining.Overdue)
+	}
+}
+
+func runPauseCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("pause", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var tFlags controlTransportFlags
+	registerTransportFlags(fs, &tFlags)
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	client, err := resolveControlClient(tFlags, deps)
+	if err != nil {
+		return err
+	}
+	if _, err := client.do(context.Background(), http.MethodPost, "/v2/pause"); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(stdout, "paused")
+	return nil
+}
+
+func runResumeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var tFlags controlTransportFlags
+	registerTransportFlags(fs, &tFlags)
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	client, err := resolveControlClient(tFlags, deps)
+	if err != nil {
+		return err
+	}
+	if _, err := client.do(context.Background(), http.MethodPost, "/v2/resume"); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(stdout, "resumed")
+	return nil
+}
+
+func runSockProxyCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("_sock-proxy", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	defaultSock := strings.TrimSpace(os.Getenv("CI_GATE_SOCKET"))
+	if defaultSock == "" {
+		defaultSock = deps.defaultSocketPath
+	}
+
+	var sockPath string
+	fs.StringVar(&sockPath, "socket", defaultSock, "Control API Unix socket path")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if strings.TrimSpace(sockPath) == "" {
+		sockPath = deps.defaultSocketPath
+	}
+	return runSockProxy(sockPath, stdin, stdout)
+}
+
+func runSockProxy(sockPath string, stdin io.Reader, stdout io.Writer) error {
+	addr := &net.UnixAddr{Name: sockPath, Net: "unix"}
+	conn, err := net.DialUnix("unix", nil, addr)
+	if err != nil {
+		return fmt.Errorf("dial unix socket %q: %w", sockPath, err)
+	}
+	defer conn.Close()
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := io.Copy(conn, stdin)
+		cwErr := conn.CloseWrite()
+		if wErr != nil {
+			writeDone <- wErr
+			return
+		}
+		writeDone <- cwErr
+	}()
+
+	_, readErr := io.Copy(stdout, conn)
+	_ = conn.CloseRead()
+
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+
+	select {
+	case wErr := <-writeDone:
+		if readErr != nil {
+			return readErr
+		}
+		return wErr
+	case <-timer.C:
+		return readErr
+	}
+}
