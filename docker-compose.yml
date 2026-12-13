@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: images/ci-gate/Dockerfile
+    command: ["daemon", "--addr", "0.0.0.0:47291"]
     restart: unless-stopped
     ports:
       - "127.0.0.1:47291:47291"
@@ -15,10 +16,11 @@ services:
       XDG_CONFIG_HOME: /etc
       XDG_STATE_HOME: /var/lib
       CI_RUNNER_IMAGE: ${CI_RUNNER_IMAGE:-ci-runner:v2}
+      CI_EGRESS_CONTAINER: ci-egress
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${CI_GATE_CONFIG_DIR:-./config}:/etc/ci-gate:ro
-      - ci-gate-state:/var/lib/ci-gate
+      - ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate
     networks:
       - ci-gate-ctrl
     depends_on:
@@ -26,6 +28,7 @@ services:
       - ci-registry
 
   ci-egress:
+    container_name: ci-egress
     build:
       context: .
       dockerfile: images/ci-egress/Dockerfile
@@ -62,5 +65,4 @@ networks:
       com.docker.network.bridge.name: ciegress0
 
 volumes:
-  ci-gate-state:
   ci-registry-data:

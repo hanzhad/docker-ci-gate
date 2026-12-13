@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,6 +25,8 @@ import (
 	"github.com/hanzhad/docker-ci-gate/internal/daemon"
 	"github.com/hanzhad/docker-ci-gate/internal/forge"
 	"github.com/hanzhad/docker-ci-gate/internal/mcp"
+	"github.com/hanzhad/docker-ci-gate/internal/network"
+	"github.com/hanzhad/docker-ci-gate/internal/registry"
 	"github.com/hanzhad/docker-ci-gate/internal/setup"
 )
 
@@ -195,8 +198,10 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	allowNonLoopback := false
 	if strings.TrimSpace(tcpAddr) != "" {
 		cfg.ControlAddr = strings.TrimSpace(tcpAddr)
+		allowNonLoopback = true
 	}
 	if strings.TrimSpace(socketPath) != "" {
 		cfg.ControlSocket = strings.TrimSpace(socketPath)
@@ -220,24 +225,49 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	forgeClient := forge.NewGitHubAdapter(patStore)
 	dockerClient := daemon.NewCLIDockerClient(daemon.WithDockerImage(runnerImage))
 
+	podNetMgr := daemon.NewDockerPodNetworkManager(
+		network.NewManager(nil),
+		os.Getenv("CI_EGRESS_CONTAINER"),
+	)
+	gitSeedMgr := daemon.NewLocalGitSeedManager(
+		filepath.Join(cfg.Paths.StateDir, "mirrors"),
+		filepath.Join(cfg.Paths.StateDir, "scratch"),
+	)
+	opts := []daemon.Option{
+		daemon.WithBuildInfo(version, commit),
+		daemon.WithLogger(logf),
+		daemon.WithRunnerImage(runnerImage),
+		daemon.WithPodNetwork(podNetMgr),
+		daemon.WithGitSeed(gitSeedMgr),
+	}
+	if regCacheDir := strings.TrimSpace(os.Getenv("CI_REGISTRY_CACHE_DIR")); regCacheDir != "" {
+		capBytes := int64(registry.DefaultCacheCapGB) << 30
+		if rawGB := strings.TrimSpace(os.Getenv("CI_REGISTRY_CACHE_CAP_GB")); rawGB != "" {
+			if gb, parseErr := strconv.Atoi(rawGB); parseErr == nil && gb > 0 {
+				capBytes = int64(gb) << 30
+			}
+		}
+		regCapper := daemon.NewLocalRegistryCacheCapper(regCacheDir, capBytes, nil, logf)
+		opts = append(opts, daemon.WithRegistryCacheCap(regCapper, daemon.DefaultRegistryCapInterval))
+	}
+
 	d, err := daemon.NewDaemon(
 		cfg,
 		forgeClient,
 		dockerClient,
 		patStore,
-		daemon.WithBuildInfo(version, commit),
-		daemon.WithLogger(logf),
-		daemon.WithRunnerImage(runnerImage),
+		opts...,
 	)
 	if err != nil {
 		return err
 	}
 
 	srv, err := control.NewServer(d, control.Options{
-		TCPAddr:    cfg.ControlAddr,
-		APIToken:   apiToken,
-		SocketPath: cfg.ControlSocket,
-		Logf:       logf,
+		TCPAddr:             cfg.ControlAddr,
+		AllowNonLoopbackTCP: allowNonLoopback,
+		APIToken:            apiToken,
+		SocketPath:          cfg.ControlSocket,
+		Logf:                logf,
 	})
 	if err != nil {
 		return err
