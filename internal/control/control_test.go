@@ -441,6 +441,9 @@ func TestServerRejectsNonLoopbackTCPAddr(t *testing.T) {
 	if _, err := NewServer(ctrl, Options{TCPAddr: "0.0.0.0:47291", APIToken: tok}); err == nil {
 		t.Fatalf("expected error for non-loopback 0.0.0.0 TCPAddr")
 	}
+	if _, err := NewServer(ctrl, Options{TCPAddr: "0.0.0.0:47291", AllowNonLoopbackTCP: true, APIToken: tok}); err != nil {
+		t.Fatalf("expected AllowNonLoopbackTCP=true to accept 0.0.0.0:47291, got %v", err)
+	}
 	if _, err := NewServer(ctrl, Options{TCPAddr: "127.0.0.1:0"}); err == nil {
 		t.Fatalf("expected error when APIToken is missing for TCP server")
 	}

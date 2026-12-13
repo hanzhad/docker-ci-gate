@@ -76,6 +76,38 @@ func WithRunnerImage(image string) Option {
 	}
 }
 
+// WithPodNetwork configures per-pod /29 network allocation and orphan sweeping.
+func WithPodNetwork(mgr PodNetworkManager) Option {
+	return func(d *Daemon) {
+		if mgr != nil {
+			d.podNet = mgr
+		}
+	}
+}
+
+// WithGitSeed configures bare mirror syncing, one-way seed export, and scratch dir cleanup.
+func WithGitSeed(mgr GitSeedManager) Option {
+	return func(d *Daemon) {
+		if mgr != nil {
+			d.gitSeed = mgr
+		}
+	}
+}
+
+// WithRegistryCacheCap configures periodic pull-through registry cache cap enforcement.
+func WithRegistryCacheCap(capper RegistryCacheCapper, interval time.Duration) Option {
+	return func(d *Daemon) {
+		if capper != nil {
+			d.registryCache = capper
+			if interval > 0 {
+				d.registryCapInterval = interval
+			} else {
+				d.registryCapInterval = DefaultRegistryCapInterval
+			}
+		}
+	}
+}
+
 // Daemon coordinates forge polling, pure scheduling, container lifecycle,
 // pause persistence, and StatusSnapshot publication.
 type Daemon struct {
@@ -87,9 +119,14 @@ type Daemon struct {
 	sysinfo     *SysInfoReader
 	now         func() time.Time
 	logf        func(string, ...any)
-	version     string
-	commit      string
-	runnerImage string
+	version              string
+	commit               string
+	runnerImage          string
+	podNet               PodNetworkManager
+	gitSeed              GitSeedManager
+	registryCache        RegistryCacheCapper
+	registryCapInterval  time.Duration
+	lastRegistryCapCheck time.Time
 
 	tickMu sync.Mutex
 	mu     sync.RWMutex
@@ -120,9 +157,10 @@ func NewDaemon(
 		planner:     scheduler.NewPlanner(),
 		now:         time.Now,
 		logf:        func(string, ...any) {},
-		version:     "dev",
-		commit:      "unknown",
-		runnerImage: DefaultRunnerImage,
+		version:             "dev",
+		commit:              "unknown",
+		runnerImage:         DefaultRunnerImage,
+		registryCapInterval: DefaultRegistryCapInterval,
 	}
 	for _, opt := range opts {
 		opt(d)
@@ -232,6 +270,11 @@ func (d *Daemon) Snapshot() StatusSnapshot {
 
 // Run executes scheduling ticks until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
+	if d.podNet != nil {
+		if err := d.podNet.Reconcile(ctx); err != nil {
+			d.logf("pod network reconcile warning: %v", err)
+		}
+	}
 	for {
 		wait, _ := d.RunOnce(ctx)
 		if ctx.Err() != nil {
@@ -454,7 +497,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			break
 		}
 
-		runErr := d.docker.RunPod(ctx, RunPodSpec{
+		spec := RunPodSpec{
 			Name:        sp.RunnerName,
 			Image:       d.runnerImage,
 			JITConfig:   jit,
@@ -467,8 +510,59 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			MemoryMiB:   sp.MemoryMiB,
 			AutoRemove:  false,
 			StopTimeout: DefaultStopTimeoutSeconds,
-		})
+		}
+
+		var allocatedNet string
+		if d.podNet != nil {
+			netAlloc, netErr := d.podNet.Allocate(ctx, sp.RunnerName)
+			if netErr != nil {
+				d.planner.ClearIssued(sp.JobID)
+				d.logf("%s: allocate pod network for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, netErr)
+				continue
+			}
+			allocatedNet = netAlloc.Network
+			spec.Network = netAlloc.Network
+			spec.IPv4 = netAlloc.PodIP
+			spec.EgressProxy = netAlloc.EgressProxy
+			spec.RegistryMirror = netAlloc.RegistryMirror
+		}
+
+		preparedSeed := false
+		if d.gitSeed != nil {
+			owner, repoName, _ := strings.Cut(sp.Repo, "/")
+			var token string
+			if d.tokens != nil && owner != "" {
+				if tok, tokErr := d.tokens.GetToken(owner); tokErr == nil {
+					token = tok
+				}
+			}
+			scratchDir, seedErr := d.gitSeed.Prepare(ctx, sp.RunnerName, owner, repoName, token)
+			if seedErr != nil {
+				if allocatedNet != "" && d.podNet != nil {
+					if relErr := d.podNet.Release(ctx, allocatedNet); relErr != nil {
+						d.logf("%s: rollback pod network %s failed: %v", sp.Repo, allocatedNet, relErr)
+					}
+				}
+				d.planner.ClearIssued(sp.JobID)
+				d.logf("%s: prepare git seed for job %d failed (rolled back): %v", sp.Repo, sp.JobID, seedErr)
+				continue
+			}
+			preparedSeed = true
+			spec.ScratchDir = scratchDir
+		}
+
+		runErr := d.docker.RunPod(ctx, spec)
 		if runErr != nil {
+			if preparedSeed && d.gitSeed != nil {
+				if cleanErr := d.gitSeed.Cleanup(sp.RunnerName); cleanErr != nil {
+					d.logf("%s: rollback scratch dir for %s failed: %v", sp.Repo, sp.RunnerName, cleanErr)
+				}
+			}
+			if allocatedNet != "" && d.podNet != nil {
+				if relErr := d.podNet.Release(ctx, allocatedNet); relErr != nil {
+					d.logf("%s: rollback pod network %s failed: %v", sp.Repo, allocatedNet, relErr)
+				}
+			}
 			d.planner.ClearIssued(sp.JobID)
 			d.logf("%s: RunPod for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, runErr)
 			continue
@@ -493,6 +587,35 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		}
 	}
 	finalPods = append(finalPods, spawnedPods...)
+
+	if d.podNet != nil || d.gitSeed != nil {
+		activePodNames := make(map[string]bool, len(finalPods))
+		for _, pod := range finalPods {
+			if pod.Name != "" {
+				activePodNames[pod.Name] = true
+			}
+			if pod.RunnerName != "" {
+				activePodNames[pod.RunnerName] = true
+			}
+		}
+		if d.podNet != nil {
+			if sweepErr := d.podNet.SweepOrphans(ctx, activePodNames); sweepErr != nil {
+				d.logf("pod network orphan sweep warning: %v", sweepErr)
+			}
+		}
+		if d.gitSeed != nil {
+			if sweepErr := d.gitSeed.SweepOrphans(activePodNames); sweepErr != nil {
+				d.logf("pod scratch orphan sweep warning: %v", sweepErr)
+			}
+		}
+	}
+
+	if d.registryCache != nil && (d.lastRegistryCapCheck.IsZero() || now.Sub(d.lastRegistryCapCheck) >= d.registryCapInterval) {
+		d.lastRegistryCapCheck = now
+		if capErr := d.registryCache.Enforce(ctx); capErr != nil {
+			d.logf("registry cache cap enforcement warning: %v", capErr)
+		}
+	}
 
 	usedSlots := make(map[config.SlotClass]int, 3)
 	podStatuses := make([]PodStatus, 0, len(finalPods))

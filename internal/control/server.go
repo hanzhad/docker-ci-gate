@@ -39,8 +39,9 @@ type Controller interface {
 
 // Options configures the dual TCP + Unix socket Control API server.
 type Options struct {
-	TCPAddr           string
-	APIToken          auth.APIToken
+	TCPAddr             string
+	AllowNonLoopbackTCP bool
+	APIToken            auth.APIToken
 	SocketPath        string
 	SocketMode        os.FileMode
 	SocketGroup       string
@@ -88,7 +89,11 @@ func NewServer(ctrl Controller, opts Options) (*Server, error) {
 	}
 
 	if tcpAddr != "" {
-		if err := validateLoopbackTCPAddr(tcpAddr); err != nil {
+		if opts.AllowNonLoopbackTCP {
+			if _, _, err := net.SplitHostPort(tcpAddr); err != nil {
+				return nil, fmt.Errorf("invalid TCP control address %q: %w", tcpAddr, err)
+			}
+		} else if err := validateLoopbackTCPAddr(tcpAddr); err != nil {
 			return nil, err
 		}
 		if opts.APIToken.Value() == "" {
