@@ -467,6 +467,174 @@ func TestLinkNextValidationAndPaginationLimit(t *testing.T) {
 	}
 }
 
+func TestLinkNextRepositoriesIDPagination(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("accepts repositories numeric id across pages", func(t *testing.T) {
+		var srvURL string
+		var page2Path atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/acme/app/actions/runners":
+				w.Header().Set("Link", fmt.Sprintf(`<%s/repositories/123456789/actions/runners?per_page=100&page=2>; rel="next"`, srvURL))
+				_, _ = w.Write([]byte(`{"runners":[{"id":1,"name":"runner-1","status":"online","busy":false}]}`))
+			case "/repositories/123456789/actions/runners":
+				page2Path.Store(r.URL.Path)
+				_, _ = w.Write([]byte(`{"runners":[{"id":2,"name":"runner-2","status":"online","busy":true}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		adapter := NewGitHubAdapter(
+			newStubTokens(map[string]string{"acme": "tok-acme"}),
+			WithBaseURL(srv.URL),
+		)
+		runners, err := adapter.ListRunners(ctx, "acme/app")
+		if err != nil {
+			t.Fatalf("ListRunners failed: %v", err)
+		}
+		if len(runners) != 2 {
+			t.Fatalf("got %d runners, want 2", len(runners))
+		}
+		if got, _ := page2Path.Load().(string); got != "/repositories/123456789/actions/runners" {
+			t.Fatalf("page 2 path=%q, want /repositories/123456789/actions/runners", got)
+		}
+	})
+
+	t.Run("accepts repositories numeric id with custom base path", func(t *testing.T) {
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v3/repos/acme/app/actions/runners":
+				w.Header().Set("Link", fmt.Sprintf(`<%s/api/v3/repositories/987654/actions/runners?per_page=100&page=2>; rel="next"`, srvURL))
+				_, _ = w.Write([]byte(`{"runners":[{"id":1,"name":"runner-1","status":"online","busy":false}]}`))
+			case "/api/v3/repositories/987654/actions/runners":
+				_, _ = w.Write([]byte(`{"runners":[{"id":2,"name":"runner-2","status":"online","busy":false}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		adapter := NewGitHubAdapter(
+			newStubTokens(map[string]string{"acme": "tok-acme"}),
+			WithBaseURL(srv.URL+"/api/v3"),
+		)
+		runners, err := adapter.ListRunners(ctx, "acme/app")
+		if err != nil {
+			t.Fatalf("ListRunners with /api/v3 base path failed: %v", err)
+		}
+		if len(runners) != 2 {
+			t.Fatalf("got %d runners, want 2", len(runners))
+		}
+	})
+
+	t.Run("rejects invalid repositories next links", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			baseURL      string
+			expectedPath string
+			link         string
+		}{
+			{
+				name:         "non-numeric repo id",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://api.github.com/repositories/abc/actions/runners?page=2>; rel="next"`,
+			},
+			{
+				name:         "empty repo id",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://api.github.com/repositories//actions/runners?page=2>; rel="next"`,
+			},
+			{
+				name:         "negative repo id",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://api.github.com/repositories/-123/actions/runners?page=2>; rel="next"`,
+			},
+			{
+				name:         "mismatched suffix",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://api.github.com/repositories/123/actions/runs?page=2>; rel="next"`,
+			},
+			{
+				name:         "path traversal literal",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://api.github.com/repositories/123/../repos/x/y?page=2>; rel="next"`,
+			},
+			{
+				name:         "path traversal dotdot inside suffix",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://api.github.com/repositories/123/actions/../actions/runners?page=2>; rel="next"`,
+			},
+			{
+				name:         "encoded path traversal",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://api.github.com/repositories/123/%2e%2e/repos/x/y?page=2>; rel="next"`,
+			},
+			{
+				name:         "encoded slash smuggling",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://api.github.com/repositories/123/actions%2frunners?page=2>; rel="next"`,
+			},
+			{
+				name:         "missing base prefix",
+				baseURL:      "https://ghe.example.com/api/v3",
+				expectedPath: "/api/v3/repos/acme/app/actions/runners",
+				link:         `<https://ghe.example.com/repositories/123/actions/runners?page=2>; rel="next"`,
+			},
+			{
+				name:         "mismatched base prefix",
+				baseURL:      "https://ghe.example.com/api/v3",
+				expectedPath: "/api/v3/repos/acme/app/actions/runners",
+				link:         `<https://ghe.example.com/api/v4/repositories/123/actions/runners?page=2>; rel="next"`,
+			},
+			{
+				name:         "different host",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<https://evil.example.com/repositories/123/actions/runners?page=2>; rel="next"`,
+			},
+			{
+				name:         "different scheme",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         `<http://api.github.com/repositories/123/actions/runners?page=2>; rel="next"`,
+			},
+			{
+				name:         "userinfo rejected",
+				baseURL:      "https://api.github.com",
+				expectedPath: "/repos/acme/app/actions/runners",
+				link:         fmt.Sprintf(`<%s/repositories/123/actions/runners?page=2>; rel="next"`, "https://user@"+"api.github.com"),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				adapter := NewGitHubAdapter(
+					newStubTokens(map[string]string{"acme": "tok-acme"}),
+					WithBaseURL(tc.baseURL),
+				)
+				_, err := adapter.nextPageURL(tc.link, tc.expectedPath)
+				if !errors.Is(err, ErrInvalidNextLink) {
+					t.Fatalf("got err=%v, want %v", err, ErrInvalidNextLink)
+				}
+			})
+		}
+	})
+}
+
 func TestRedirectBlocked(t *testing.T) {
 	var targetHits atomic.Int32
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
