@@ -10,7 +10,6 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/ci-pod-
 
 FROM ubuntu:24.04
 
-ARG RUNNER_VERSION=2.336.0
 ARG RUNNER_UID=1001
 ARG RUNNER_GID=1001
 ARG TARGETARCH
@@ -125,6 +124,7 @@ RUN groupadd -g "${RUNNER_GID}" runner \
     && chmod 0644 /etc/gitconfig
 
 # GitHub Actions Runner installed under /home/runner/actions-runner.
+ARG RUNNER_VERSION=2.339.0
 RUN arch="${TARGETARCH:-amd64}"; \
     case "$arch" in \
       amd64) runner_arch=x64 ;; \
