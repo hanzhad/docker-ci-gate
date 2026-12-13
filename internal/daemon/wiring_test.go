@@ -533,7 +533,21 @@ func TestDockerComposeWiring(t *testing.T) {
 	if !foundStateBind {
 		t.Fatalf("ci-gate must bind mount ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate, got %v", gate.Volumes)
 	}
+	if gate.Environment["CI_GATE_STATE_DIR"] != "${CI_GATE_STATE_DIR:-/var/lib/ci-gate}" {
+		t.Fatalf("ci-gate CI_GATE_STATE_DIR = %q, want ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}", gate.Environment["CI_GATE_STATE_DIR"])
+	}
 	if !foundRegMount {
 		t.Fatalf("ci-gate must mount volume %q at CI_REGISTRY_CACHE_DIR %q, got %v", regVol, regCacheDir, gate.Volumes)
+	}
+}
+
+func TestLocalGitSeedManagerHostScratchRoot(t *testing.T) {
+	mgr := NewLocalGitSeedManager(filepath.Join(t.TempDir(), "mirrors"), "/var/lib/ci-gate/scratch")
+	if got := mgr.hostScratchPath("pod-1"); got != filepath.Join("/var/lib/ci-gate/scratch", "pod-1") {
+		t.Fatalf("default hostScratchPath = %q, want /var/lib/ci-gate/scratch/pod-1", got)
+	}
+	mgr.WithHostScratchRoot("/srv/ci/scratch")
+	if got := mgr.hostScratchPath("pod-1"); got != filepath.Join("/srv/ci/scratch", "pod-1") {
+		t.Fatalf("overridden hostScratchPath = %q, want /srv/ci/scratch/pod-1", got)
 	}
 }

@@ -233,6 +233,9 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		filepath.Join(cfg.Paths.StateDir, "mirrors"),
 		filepath.Join(cfg.Paths.StateDir, "scratch"),
 	)
+	if hostStateDir := strings.TrimSpace(os.Getenv("CI_GATE_STATE_DIR")); hostStateDir != "" {
+		gitSeedMgr.WithHostScratchRoot(filepath.Join(hostStateDir, "scratch"))
+	}
 	opts := []daemon.Option{
 		daemon.WithBuildInfo(version, commit),
 		daemon.WithLogger(logf),

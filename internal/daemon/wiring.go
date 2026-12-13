@@ -146,8 +146,9 @@ func isLowerHex(s string) bool {
 
 // LocalGitSeedManager adapts gitmirror.Mirror and per-pod scratch dirs to GitSeedManager.
 type LocalGitSeedManager struct {
-	mirror      *gitmirror.Mirror
-	scratchRoot string
+	mirror          *gitmirror.Mirror
+	scratchRoot     string
+	hostScratchRoot string
 }
 
 // NewLocalGitSeedManager constructs a GitSeedManager rooted at mirrorDir and scratchRoot.
@@ -156,6 +157,21 @@ func NewLocalGitSeedManager(mirrorDir, scratchRoot string) *LocalGitSeedManager 
 		mirror:      gitmirror.New(mirrorDir),
 		scratchRoot: scratchRoot,
 	}
+}
+
+// WithHostScratchRoot sets the host-side scratch root returned to Docker for bind mounts
+// when ci-gate runs inside a container whose state mount path differs from the host path.
+func (m *LocalGitSeedManager) WithHostScratchRoot(hostScratchRoot string) *LocalGitSeedManager {
+	m.hostScratchRoot = strings.TrimSpace(hostScratchRoot)
+	return m
+}
+
+func (m *LocalGitSeedManager) hostScratchPath(podName string) string {
+	root := strings.TrimSpace(m.hostScratchRoot)
+	if root == "" {
+		root = m.scratchRoot
+	}
+	return filepath.Join(root, podName)
 }
 
 // Prepare updates the bare mirror for owner/repo and exports a one-way git seed
@@ -182,7 +198,7 @@ func (m *LocalGitSeedManager) Prepare(ctx context.Context, podName, owner, repo,
 		_ = gitmirror.CleanupScratch(m.scratchRoot, podScratchDir)
 		return "", fmt.Errorf("export git seed %s/%s: %w", owner, repo, err)
 	}
-	return podScratchDir, nil
+	return m.hostScratchPath(podName), nil
 }
 
 // Cleanup removes the pod scratch directory for podName.
