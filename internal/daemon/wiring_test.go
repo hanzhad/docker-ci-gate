@@ -15,6 +15,7 @@ import (
 	"github.com/hanzhad/docker-ci-gate/internal/forge"
 	"github.com/hanzhad/docker-ci-gate/internal/network"
 	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+	"gopkg.in/yaml.v3"
 )
 
 type fakePodNetwork struct {
@@ -453,5 +454,86 @@ func TestDockerPodNetworkManagerAllocateReleaseAndSweep(t *testing.T) {
 	}
 	if !removedOrphan || !keptActive {
 		t.Fatalf("expected cipod-99999999 removed and cipod-11111111 kept; cmds=%v", cmds)
+	}
+}
+
+func TestDockerComposeWiring(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docker-compose.yml"))
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			ContainerName string            `yaml:"container_name"`
+			Command       []string          `yaml:"command"`
+			Environment   map[string]string `yaml:"environment"`
+			Volumes       []string          `yaml:"volumes"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal docker-compose.yml: %v", err)
+	}
+
+	gate, ok := doc.Services["ci-gate"]
+	if !ok {
+		t.Fatalf("missing ci-gate service")
+	}
+	egress, ok := doc.Services["ci-egress"]
+	if !ok {
+		t.Fatalf("missing ci-egress service")
+	}
+	reg, ok := doc.Services["ci-registry"]
+	if !ok {
+		t.Fatalf("missing ci-registry service")
+	}
+
+	wantCmd := []string{"daemon", "--addr", "0.0.0.0:47291"}
+	if len(gate.Command) != len(wantCmd) {
+		t.Fatalf("ci-gate command = %v, want %v", gate.Command, wantCmd)
+	}
+	for i := range wantCmd {
+		if gate.Command[i] != wantCmd[i] {
+			t.Fatalf("ci-gate command = %v, want %v", gate.Command, wantCmd)
+		}
+	}
+
+	if egress.ContainerName == "" || gate.Environment["CI_EGRESS_CONTAINER"] != egress.ContainerName {
+		t.Fatalf("CI_EGRESS_CONTAINER=%q does not match ci-egress container_name=%q",
+			gate.Environment["CI_EGRESS_CONTAINER"], egress.ContainerName)
+	}
+
+	regCacheDir := strings.TrimSpace(gate.Environment["CI_REGISTRY_CACHE_DIR"])
+	if regCacheDir == "" {
+		t.Fatalf("ci-gate must set CI_REGISTRY_CACHE_DIR")
+	}
+
+	regVol := ""
+	for _, v := range reg.Volumes {
+		src, dst, hasColon := strings.Cut(v, ":")
+		if hasColon && dst == "/var/lib/registry" {
+			regVol = src
+			break
+		}
+	}
+	if regVol == "" {
+		t.Fatalf("ci-registry must mount a volume at /var/lib/registry, got %v", reg.Volumes)
+	}
+
+	foundStateBind := false
+	foundRegMount := false
+	for _, v := range gate.Volumes {
+		if v == "${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate" {
+			foundStateBind = true
+		}
+		src, dst, hasColon := strings.Cut(v, ":")
+		if hasColon && src == regVol && dst == regCacheDir {
+			foundRegMount = true
+		}
+	}
+	if !foundStateBind {
+		t.Fatalf("ci-gate must bind mount ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate, got %v", gate.Volumes)
+	}
+	if !foundRegMount {
+		t.Fatalf("ci-gate must mount volume %q at CI_REGISTRY_CACHE_DIR %q, got %v", regVol, regCacheDir, gate.Volumes)
 	}
 }
