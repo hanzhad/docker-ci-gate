@@ -149,6 +149,7 @@ type LocalGitSeedManager struct {
 	mirror          *gitmirror.Mirror
 	scratchRoot     string
 	hostScratchRoot string
+	logf            func(string, ...any)
 }
 
 // NewLocalGitSeedManager constructs a GitSeedManager rooted at mirrorDir and scratchRoot.
@@ -166,6 +167,18 @@ func (m *LocalGitSeedManager) WithHostScratchRoot(hostScratchRoot string) *Local
 	return m
 }
 
+// WithLogger sets an optional logger callback for best-effort git-seed warnings.
+func (m *LocalGitSeedManager) WithLogger(logf func(string, ...any)) *LocalGitSeedManager {
+	m.logf = logf
+	return m
+}
+
+func (m *LocalGitSeedManager) warnf(format string, args ...any) {
+	if m.logf != nil {
+		m.logf(format, args...)
+	}
+}
+
 func (m *LocalGitSeedManager) hostScratchPath(podName string) string {
 	root := strings.TrimSpace(m.hostScratchRoot)
 	if root == "" {
@@ -174,8 +187,10 @@ func (m *LocalGitSeedManager) hostScratchPath(podName string) string {
 	return filepath.Join(root, podName)
 }
 
-// Prepare updates the bare mirror for owner/repo and exports a one-way git seed
-// inside a dedicated pod scratch directory.
+// Prepare creates a dedicated pod scratch directory and makes a best-effort
+// attempt to update the bare mirror for owner/repo and export a one-way git seed.
+// Mirror sync or export errors log a warning and still return the pod scratch path
+// so the pod spawns without a pre-populated seed.
 func (m *LocalGitSeedManager) Prepare(ctx context.Context, podName, owner, repo, token string) (string, error) {
 	if err := validatePodDirName(podName); err != nil {
 		return "", err
@@ -191,12 +206,13 @@ func (m *LocalGitSeedManager) Prepare(ctx context.Context, podName, owner, repo,
 		return "", fmt.Errorf("create pod scratch dir: %w", err)
 	}
 	if err := m.mirror.Sync(ctx, owner, repo, token); err != nil {
-		_ = gitmirror.CleanupScratch(m.scratchRoot, podScratchDir)
-		return "", fmt.Errorf("sync git mirror %s/%s: %w", owner, repo, err)
+		m.warnf("git-seed: mirror sync failed for %s/%s (pod=%s), continuing without seed: %v", owner, repo, podName, err)
+		return m.hostScratchPath(podName), nil
 	}
 	if _, err := m.mirror.ExportSeed(ctx, owner, repo, podScratchDir); err != nil {
-		_ = gitmirror.CleanupScratch(m.scratchRoot, podScratchDir)
-		return "", fmt.Errorf("export git seed %s/%s: %w", owner, repo, err)
+		_ = os.RemoveAll(filepath.Join(podScratchDir, "git-seed"))
+		m.warnf("git-seed: seed export failed for %s/%s (pod=%s), continuing without seed: %v", owner, repo, podName, err)
+		return m.hostScratchPath(podName), nil
 	}
 	return m.hostScratchPath(podName), nil
 }

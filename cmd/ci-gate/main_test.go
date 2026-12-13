@@ -421,6 +421,108 @@ func TestCLIUnlockStdinAndArgRejection(t *testing.T) {
 	}
 }
 
+type fakeCharDeviceInfo struct{}
+
+func (fakeCharDeviceInfo) Name() string       { return "tty" }
+func (fakeCharDeviceInfo) Size() int64        { return 0 }
+func (fakeCharDeviceInfo) Mode() os.FileMode  { return os.ModeCharDevice }
+func (fakeCharDeviceInfo) ModTime() time.Time { return time.Time{} }
+func (fakeCharDeviceInfo) IsDir() bool        { return false }
+func (fakeCharDeviceInfo) Sys() any           { return nil }
+
+type fakeTTYReader struct {
+	io.Reader
+}
+
+func (fakeTTYReader) Stat() (os.FileInfo, error) {
+	return fakeCharDeviceInfo{}, nil
+}
+
+func TestCLIUnlockInteractivePromptBehavior(t *testing.T) {
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"login":"PromptOrg"}`)
+	}))
+	defer gh.Close()
+
+	patDir := filepath.Join(t.TempDir(), "pat.d")
+	deps := cliDeps{
+		defaultPATDir:    patDir,
+		defaultGitHubURL: gh.URL,
+		tmpfsChecker:     func(string) error { return nil },
+	}
+
+	const wantPrompt = "Paste GitHub PAT, press Enter, then Ctrl+D: "
+
+	// 1. Interactive character device without --stdin prints prompt to stderr.
+	var stdout, stderr bytes.Buffer
+	code := runCLI(
+		[]string{"unlock", "--pat-dir", patDir, "--github-url", gh.URL},
+		fakeTTYReader{Reader: strings.NewReader("test-synthetic-token-value\n")},
+		&stdout,
+		&stderr,
+		deps,
+	)
+	if code != 0 {
+		t.Fatalf("interactive unlock failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), wantPrompt) {
+		t.Fatalf("expected interactive prompt on stderr, got %q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), wantPrompt) {
+		t.Fatalf("prompt must not be written to stdout, got %q", stdout.String())
+	}
+
+	// 2. --stdin suppresses prompt even when stdin is a character device.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI(
+		[]string{"unlock", "--stdin", "--pat-dir", patDir, "--github-url", gh.URL},
+		fakeTTYReader{Reader: strings.NewReader("test-synthetic-token-value\n")},
+		&stdout,
+		&stderr,
+		deps,
+	)
+	if code != 0 {
+		t.Fatalf("unlock --stdin failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), wantPrompt) {
+		t.Fatalf("unexpected prompt on stderr with --stdin: %q", stderr.String())
+	}
+
+	// 3. Pipe stdin without --stdin suppresses prompt.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+	if _, err := io.WriteString(pw, "test-synthetic-token-value\n"); err != nil {
+		_ = pw.Close()
+		t.Fatalf("write pipe: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close pipe writer: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI(
+		[]string{"unlock", "--pat-dir", patDir, "--github-url", gh.URL},
+		pr,
+		&stdout,
+		&stderr,
+		deps,
+	)
+	if code != 0 {
+		t.Fatalf("pipe unlock failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), wantPrompt) {
+		t.Fatalf("unexpected prompt on stderr for pipe stdin: %q", stderr.String())
+	}
+}
+
 func TestBinLauncherStderrOnlyAndOfflineUnlock(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell launcher test runs on Unix")
