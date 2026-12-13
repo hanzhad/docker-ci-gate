@@ -839,6 +839,78 @@ func TestCLISetupAndDoctorCommands(t *testing.T) {
 	}
 }
 
+func TestCLISetupFirewallFlags(t *testing.T) {
+	// 1. --print-firewall prints both firewall script and systemd unit without root.
+	deps := defaultCLIDeps()
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"setup", "--print-firewall"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("setup --print-firewall failed: code=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		setup.DefaultFirewallScriptPath,
+		setup.DefaultFirewallUnitPath,
+		"CI-GATE-INPUT",
+		"DOCKER-USER",
+		"[Unit]",
+		"ExecStart=/usr/local/sbin/ci-gate-firewall.sh",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("setup --print-firewall missing %q in output:\n%s", want, out)
+		}
+	}
+
+	// 2. --install-firewall delegates to installer and reports success.
+	called := false
+	depsInstall := defaultCLIDeps()
+	depsInstall.firewallInstaller = func(_ context.Context, _ setup.FirewallInstallOptions) error {
+		called = true
+		return nil
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"setup", "--install-firewall"}, strings.NewReader(""), &stdout, &stderr, depsInstall)
+	if code != 0 || !called {
+		t.Fatalf("setup --install-firewall failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), setup.DefaultFirewallUnitName) {
+		t.Fatalf("expected unit name in stdout, got %q", stdout.String())
+	}
+
+	// 3. --install-firewall propagates non-root error as exit 1.
+	depsNonRoot := defaultCLIDeps()
+	depsNonRoot.firewallInstaller = func(ctx context.Context, _ setup.FirewallInstallOptions) error {
+		return setup.InstallFirewall(ctx, setup.FirewallInstallOptions{
+			GOOS:    "linux",
+			GetEUID: func() int { return 1000 },
+		})
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"setup", "--install-firewall"}, strings.NewReader(""), &stdout, &stderr, depsNonRoot)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on non-root --install-firewall, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "root") {
+		t.Fatalf("expected root error in stderr, got %q", stderr.String())
+	}
+
+	// 4. Conflicting flags fail cleanly.
+	for _, args := range [][]string{
+		{"setup", "--print-firewall", "--install-firewall"},
+		{"setup", "--json", "--print-firewall"},
+		{"setup", "--json", "--install-firewall"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI(args, strings.NewReader(""), &stdout, &stderr, depsInstall)
+		if code != 1 {
+			t.Fatalf("expected exit 1 for conflicting flags %v, got %d", args, code)
+		}
+	}
+}
+
 func TestCLIAndLauncherHaveNoExcludedTerms(t *testing.T) {
 	excluded := []string{"bud" + "get", "daily_" + "jobs", "Bud" + "getConfig", "Bud" + "getState", "big_" + "cap"}
 	paths := []string{

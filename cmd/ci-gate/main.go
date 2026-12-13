@@ -44,6 +44,7 @@ type cliDeps struct {
 	httpTimeout       time.Duration
 	tmpfsChecker      auth.TmpfsChecker
 	setupChecker      func(context.Context) setup.Report
+	firewallInstaller func(context.Context, setup.FirewallInstallOptions) error
 }
 
 func defaultCLIDeps() cliDeps {
@@ -640,7 +641,11 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	fs.SetOutput(stderr)
 
 	var asJSON bool
+	var printFirewall bool
+	var installFirewall bool
 	fs.BoolVar(&asJSON, "json", false, "Print readiness report as JSON")
+	fs.BoolVar(&printFirewall, "print-firewall", false, "Print the firewall script and systemd unit to stdout")
+	fs.BoolVar(&installFirewall, "install-firewall", false, "Install and enable ci-gate-firewall.service (requires root)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -648,8 +653,30 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
+	if printFirewall && installFirewall {
+		return errors.New("--print-firewall and --install-firewall cannot be used together")
+	}
+	if asJSON && (printFirewall || installFirewall) {
+		return errors.New("--json cannot be combined with --print-firewall or --install-firewall")
+	}
+
+	if printFirewall {
+		return setup.PrintFirewall(stdout, setup.DefaultFirewallScriptPath)
+	}
 
 	ctx := context.Background()
+	if installFirewall {
+		installer := deps.firewallInstaller
+		if installer == nil {
+			installer = setup.InstallFirewall
+		}
+		if err := installer(ctx, setup.FirewallInstallOptions{}); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "installed %s and enabled %s\n", setup.DefaultFirewallScriptPath, setup.DefaultFirewallUnitName)
+		return nil
+	}
+
 	var report setup.Report
 	if deps.setupChecker != nil {
 		report = deps.setupChecker(ctx)
