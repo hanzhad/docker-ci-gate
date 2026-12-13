@@ -5,6 +5,7 @@ package podinit
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +14,13 @@ import (
 	"syscall"
 )
 
-const loopCtlGetFree = 0x4C82
+const (
+	loopCtlGetFree   = 0x4C82
+	loopControlPath  = "/dev/loop-control"
+	loopControlMajor = 10
+	loopControlMinor = 237
+	loopBlockMajor   = 7
+)
 
 // WithScopedUmask runs fn under a temporary process umask and restores the prior mask.
 func WithScopedUmask(mask int, fn func() error) error {
@@ -62,19 +69,79 @@ func prepareKataFSWith(
 	return nil
 }
 
+// mkdev encodes Linux major/minor device numbers into the kernel dev_t layout.
+func mkdev(major, minor uint32) uint64 {
+	dev := (uint64(major) & 0x00000fff) << 8
+	dev |= (uint64(major) & 0xfffff000) << 32
+	dev |= (uint64(minor) & 0x000000ff) << 0
+	dev |= (uint64(minor) & 0xffffff00) << 12
+	return dev
+}
+
+// ensureDeviceNode creates a character or block device node if path does not exist.
+func ensureDeviceNode(path string, mode uint32, major, minor uint32) error {
+	return ensureDeviceNodeWith(path, mode, major, minor, os.Stat, syscall.Mknod)
+}
+
+func ensureDeviceNodeWith(
+	path string,
+	mode uint32,
+	major, minor uint32,
+	statFn func(string) (os.FileInfo, error),
+	mknodFn func(string, uint32, int) error,
+) error {
+	_, err := statFn(path)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if err := mknodFn(path, mode, int(mkdev(major, minor))); err != nil && !errors.Is(err, syscall.EEXIST) {
+		return fmt.Errorf("mknod %s (%d:%d): %w", path, major, minor, err)
+	}
+	return nil
+}
+
 // AllocFreeLoopDevice queries /dev/loop-control via LOOP_CTL_GET_FREE and returns /dev/loop<N>.
+// It creates /dev/loop-control and /dev/loop<N> via mknod when missing.
 func AllocFreeLoopDevice() (string, error) {
-	f, err := os.OpenFile("/dev/loop-control", os.O_RDWR, 0)
+	return allocFreeLoopDeviceWith(ensureDeviceNode, loopCtlGetFreeIndex)
+}
+
+func allocFreeLoopDeviceWith(
+	ensureNode func(path string, mode uint32, major, minor uint32) error,
+	getFree func(controlPath string) (int, error),
+) (string, error) {
+	if err := ensureNode(loopControlPath, syscall.S_IFCHR|0o660, loopControlMajor, loopControlMinor); err != nil {
+		return "", err
+	}
+	idx, err := getFree(loopControlPath)
 	if err != nil {
-		return "", fmt.Errorf("open /dev/loop-control: %w", err)
+		return "", err
+	}
+	if idx < 0 || uint64(idx) > math.MaxUint32 {
+		return "", fmt.Errorf("LOOP_CTL_GET_FREE: invalid loop index %d", idx)
+	}
+	devPath := fmt.Sprintf("/dev/loop%d", idx)
+	if err := ensureNode(devPath, syscall.S_IFBLK|0o660, loopBlockMajor, uint32(idx)); err != nil {
+		return "", err
+	}
+	return devPath, nil
+}
+
+func loopCtlGetFreeIndex(controlPath string) (int, error) {
+	f, err := os.OpenFile(controlPath, os.O_RDWR, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open %s: %w", controlPath, err)
 	}
 	defer f.Close()
 
 	num, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), loopCtlGetFree, 0)
 	if errno != 0 {
-		return "", fmt.Errorf("LOOP_CTL_GET_FREE: %w", errno)
+		return -1, fmt.Errorf("LOOP_CTL_GET_FREE: %w", errno)
 	}
-	return fmt.Sprintf("/dev/loop%d", int(num)), nil
+	return int(num), nil
 }
 
 // SetupEphemeralExt4 creates a sparse ext4 image inside /mnt/pod-scratch, attaches it
