@@ -232,7 +232,7 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	gitSeedMgr := daemon.NewLocalGitSeedManager(
 		filepath.Join(cfg.Paths.StateDir, "mirrors"),
 		filepath.Join(cfg.Paths.StateDir, "scratch"),
-	)
+	).WithLogger(logf)
 	if hostStateDir := strings.TrimSpace(os.Getenv("CI_GATE_STATE_DIR")); hostStateDir != "" {
 		gitSeedMgr.WithHostScratchRoot(filepath.Join(hostStateDir, "scratch"))
 	}
@@ -356,11 +356,30 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 		return runUnlockWaitWorker(ctx, client, opts)
 	}
 
+	if !useStdin && isTerminalReader(stdin) {
+		_, _ = fmt.Fprint(stderr, "Paste GitHub PAT, press Enter, then Ctrl+D: ")
+	}
+
 	if err := client.Unlock(ctx, opts); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintln(stdout, "unlocked")
 	return nil
+}
+
+func isTerminalReader(r io.Reader) bool {
+	type statter interface {
+		Stat() (os.FileInfo, error)
+	}
+	f, ok := r.(statter)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func parseDurationOrSeconds(raw string) (time.Duration, error) {

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -549,5 +550,46 @@ func TestLocalGitSeedManagerHostScratchRoot(t *testing.T) {
 	mgr.WithHostScratchRoot("/srv/ci/scratch")
 	if got := mgr.hostScratchPath("pod-1"); got != filepath.Join("/srv/ci/scratch", "pod-1") {
 		t.Fatalf("overridden hostScratchPath = %q, want /srv/ci/scratch/pod-1", got)
+	}
+}
+
+func TestLocalGitSeedManagerPrepareFallbackOnMirrorFailure(t *testing.T) {
+	scratchRoot := t.TempDir()
+	mirrorRoot := filepath.Join(t.TempDir(), "mirrors")
+	var logs []string
+	mgr := NewLocalGitSeedManager(mirrorRoot, scratchRoot).
+		WithHostScratchRoot("/srv/ci/scratch").
+		WithLogger(func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		})
+	// Point git to a missing binary so Sync fails deterministically without network calls.
+	mgr.mirror.GitBin = filepath.Join(t.TempDir(), "missing-git")
+
+	gotPath, err := mgr.Prepare(context.Background(), "box-org-app-12345678", "org", "app", "test-pat")
+	if err != nil {
+		t.Fatalf("Prepare() unexpected error on mirror sync failure: %v", err)
+	}
+	wantPath := filepath.Join("/srv/ci/scratch", "box-org-app-12345678")
+	if gotPath != wantPath {
+		t.Fatalf("Prepare() path = %q, want %q", gotPath, wantPath)
+	}
+
+	podScratchDir := filepath.Join(scratchRoot, "box-org-app-12345678")
+	if info, statErr := os.Stat(podScratchDir); statErr != nil || !info.IsDir() {
+		t.Fatalf("expected pod scratch dir %s to exist, stat err = %v", podScratchDir, statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(podScratchDir, "git-seed")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no git-seed dir on sync failure, stat err = %v", statErr)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "mirror sync failed") || !strings.Contains(logs[0], "org/app") {
+		t.Fatalf("expected 1 mirror sync warning log, got %v", logs)
+	}
+
+	// Cleanup must still remove the pod scratch directory cleanly when git-seed is absent.
+	if err := mgr.Cleanup("box-org-app-12345678"); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if _, statErr := os.Stat(podScratchDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected pod scratch dir to be removed by Cleanup, stat err = %v", statErr)
 	}
 }
