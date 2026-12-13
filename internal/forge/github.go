@@ -920,10 +920,78 @@ func (a *GitHubAdapter) nextPageURL(linkHeader, expectedPath string) (string, er
 	if nextURL.User != nil {
 		return "", fmt.Errorf("%w: userinfo not allowed", ErrInvalidNextLink)
 	}
-	if nextURL.Path != expectedPath {
+	if nextURL.RawPath != "" && nextURL.RawPath != nextURL.Path {
+		return "", fmt.Errorf("%w: encoded path not allowed (%q)", ErrInvalidNextLink, nextURL.RawPath)
+	}
+	if !a.isValidNextPath(nextURL.Path, expectedPath) {
 		return "", fmt.Errorf("%w: path mismatch (%q vs %q)", ErrInvalidNextLink, nextURL.Path, expectedPath)
 	}
 	return nextURL.String(), nil
+}
+
+func (a *GitHubAdapter) isValidNextPath(nextPath, expectedPath string) bool {
+	if hasPathTraversal(nextPath) || hasPathTraversal(expectedPath) {
+		return false
+	}
+	if nextPath == expectedPath {
+		return true
+	}
+
+	basePrefix := a.baseURL.Path
+	expRel, ok := strings.CutPrefix(expectedPath, basePrefix)
+	if !ok {
+		return false
+	}
+	nextRel, ok := strings.CutPrefix(nextPath, basePrefix)
+	if !ok {
+		return false
+	}
+
+	// GitHub REST pagination may rewrite /repos/<owner>/<repo>/<suffix> to
+	// /repositories/<numeric-id>/<suffix> on page 2+.
+	expRest, ok := strings.CutPrefix(expRel, "/repos/")
+	if !ok {
+		return false
+	}
+	expParts := strings.SplitN(expRest, "/", 3)
+	if len(expParts) != 3 || expParts[0] == "" || expParts[1] == "" || expParts[2] == "" {
+		return false
+	}
+
+	nextRest, ok := strings.CutPrefix(nextRel, "/repositories/")
+	if !ok {
+		return false
+	}
+	repoID, nextSuffix, ok := strings.Cut(nextRest, "/")
+	if !ok || !isASCIIDigits(repoID) || nextSuffix == "" {
+		return false
+	}
+
+	return nextSuffix == expParts[2]
+}
+
+func hasPathTraversal(p string) bool {
+	if strings.ContainsRune(p, '\\') {
+		return true
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // extractNextLink parses an RFC 8288 Link header and returns the first target URI with rel="next".
