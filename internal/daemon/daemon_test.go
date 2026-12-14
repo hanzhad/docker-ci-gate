@@ -20,17 +20,17 @@ import (
 )
 
 type fakeForge struct {
-	mu           sync.Mutex
-	privateErr   map[string]error
-	runs         map[string][]forge.WorkflowRun
-	jobs         map[int64][]forge.WorkflowJob
-	runners      map[string][]forge.Runner
-	rateLimits   map[string]forge.RateLimitState
-	jitErr       error
-	jitValue     string
-	jitCalls     []jitCall
-	deleteResult forge.DeleteResult
-	deleteErr    error
+	mu                sync.Mutex
+	privateErr        map[string]error
+	runs              map[string][]forge.WorkflowRun
+	jobs              map[int64][]forge.WorkflowJob
+	runners           map[string][]forge.Runner
+	rateLimits        map[string]forge.RateLimitState
+	jitErr            error
+	jitValue          string
+	jitCalls          []jitCall
+	deleteResult      forge.DeleteResult
+	deleteErr         error
 	deleteCalls       []deleteCall
 	onListRuns        func()
 	onCreateJITConfig func()
@@ -917,5 +917,348 @@ func TestSchedulerAndDaemonHaveNoExcludedTerms(t *testing.T) {
 				t.Fatalf("%s unexpectedly contains excluded term %q", p, term)
 			}
 		}
+	}
+}
+
+func TestRuntimeConstantsAndWithDockerRuntimeProfile(t *testing.T) {
+	if DefaultKataRuntime != "io.containerd.kata-rs.v2" {
+		t.Fatalf("DefaultKataRuntime = %q, want io.containerd.kata-rs.v2", DefaultKataRuntime)
+	}
+	if DefaultKataVZRuntime != "io.containerd.kata.v2" {
+		t.Fatalf("DefaultKataVZRuntime = %q, want io.containerd.kata.v2", DefaultKataVZRuntime)
+	}
+	if DefaultSysboxRuntime != "sysbox-runc" {
+		t.Fatalf("DefaultSysboxRuntime = %q, want sysbox-runc", DefaultSysboxRuntime)
+	}
+
+	def := NewCLIDockerClient()
+	if def.RuntimeProfile != config.RuntimeKataDragonball {
+		t.Fatalf("default RuntimeProfile = %q, want %q", def.RuntimeProfile, config.RuntimeKataDragonball)
+	}
+	if def.Runtime != DefaultKataRuntime {
+		t.Fatalf("default Runtime = %q, want %q", def.Runtime, DefaultKataRuntime)
+	}
+
+	cases := []struct {
+		name        string
+		opts        []CLIDockerOption
+		wantProfile config.RuntimeProfile
+		wantRuntime string
+	}{
+		{
+			name:        "kata-dragonball",
+			opts:        []CLIDockerOption{WithDockerRuntimeProfile(config.RuntimeKataDragonball)},
+			wantProfile: config.RuntimeKataDragonball,
+			wantRuntime: DefaultKataRuntime,
+		},
+		{
+			name:        "kata-vz",
+			opts:        []CLIDockerOption{WithDockerRuntimeProfile(config.RuntimeKataVZ)},
+			wantProfile: config.RuntimeKataVZ,
+			wantRuntime: DefaultKataVZRuntime,
+		},
+		{
+			name:        "sysbox",
+			opts:        []CLIDockerOption{WithDockerRuntimeProfile(config.RuntimeSysbox)},
+			wantProfile: config.RuntimeSysbox,
+			wantRuntime: DefaultSysboxRuntime,
+		},
+		{
+			name:        "WithRuntime after WithDockerRuntimeProfile overrides runtime",
+			opts:        []CLIDockerOption{WithDockerRuntimeProfile(config.RuntimeSysbox), WithRuntime("custom-runc")},
+			wantProfile: config.RuntimeSysbox,
+			wantRuntime: "custom-runc",
+		},
+		{
+			name:        "WithDockerRuntimeProfile after WithRuntime updates runtime",
+			opts:        []CLIDockerOption{WithRuntime("custom-runc"), WithDockerRuntimeProfile(config.RuntimeSysbox)},
+			wantProfile: config.RuntimeSysbox,
+			wantRuntime: DefaultSysboxRuntime,
+		},
+		{
+			name:        "invalid profile ignored and preserves default",
+			opts:        []CLIDockerOption{WithDockerRuntimeProfile(config.RuntimeProfile("runc"))},
+			wantProfile: config.RuntimeKataDragonball,
+			wantRuntime: DefaultKataRuntime,
+		},
+		{
+			name:        "empty profile ignored and preserves default",
+			opts:        []CLIDockerOption{WithDockerRuntimeProfile("")},
+			wantProfile: config.RuntimeKataDragonball,
+			wantRuntime: DefaultKataRuntime,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := NewCLIDockerClient(tc.opts...)
+			if cli.RuntimeProfile != tc.wantProfile {
+				t.Fatalf("RuntimeProfile = %q, want %q", cli.RuntimeProfile, tc.wantProfile)
+			}
+			if cli.Runtime != tc.wantRuntime {
+				t.Fatalf("Runtime = %q, want %q", cli.Runtime, tc.wantRuntime)
+			}
+		})
+	}
+}
+
+func TestCLIDockerClientBuildRunArgsRuntimeProfiles(t *testing.T) {
+	baseSpec := func(profile config.RuntimeProfile) RunPodSpec {
+		return RunPodSpec{
+			Name:            "box-org-app-12345678",
+			Image:           "ci-runner:v2",
+			RuntimeProfile:  profile,
+			JITConfig:       "jit-secret",
+			Repo:            "org/app",
+			JobID:           99,
+			RunnerID:        "box-org-app-12345678",
+			SlotClass:       config.SlotBig,
+			JobClass:        config.SlotLittle,
+			CPUs:            4,
+			MemoryMiB:       4096,
+			AutoRemove:      true,
+			StopTimeout:     45,
+			SeedVolume:      "custom-seed",
+			ScratchDir:      "/var/lib/ci-gate/scratch/pod1",
+			Network:         "ci-net-1",
+			IPv4:            "10.249.1.2",
+			EgressProxy:     "http://10.249.1.1:3128",
+			RegistryMirror:  "http://10.249.1.1:5000",
+			EphemeralSizeGB: 40,
+		}
+	}
+
+	hasArgPair := func(args []string, key, val string) bool {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == key && args[i+1] == val {
+				return true
+			}
+		}
+		return false
+	}
+
+	profileCases := []struct {
+		profile     config.RuntimeProfile
+		wantRuntime string
+		wantKata    bool
+	}{
+		{config.RuntimeKataDragonball, DefaultKataRuntime, true},
+		{config.RuntimeKataVZ, DefaultKataVZRuntime, true},
+		{config.RuntimeSysbox, DefaultSysboxRuntime, false},
+	}
+
+	for _, tc := range profileCases {
+		t.Run(string(tc.profile), func(t *testing.T) {
+			var runArgs []string
+			cli := NewCLIDockerClient(
+				WithDockerRuntimeProfile(tc.profile),
+				WithCommandRunner(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+					runArgs = append([]string{}, args...)
+					return nil, nil
+				}),
+			)
+
+			spec := baseSpec(tc.profile)
+			if err := cli.RunPod(context.Background(), spec); err != nil {
+				t.Fatalf("RunPod() error = %v", err)
+			}
+			if slices.Contains(runArgs, "--rm") {
+				t.Fatalf("RunPod unexpectedly emitted --rm: %v", runArgs)
+			}
+			if !hasArgPair(runArgs, "--runtime", tc.wantRuntime) {
+				t.Fatalf("missing --runtime %s in %v", tc.wantRuntime, runArgs)
+			}
+			if !hasArgPair(runArgs, "--env", "CI_RUNTIME_PROFILE="+string(tc.profile)) {
+				t.Fatalf("missing CI_RUNTIME_PROFILE=%s in %v", tc.profile, runArgs)
+			}
+
+			// Preserved flags across all profiles.
+			requiredPairs := [][2]string{
+				{"--stop-timeout", "45"},
+				{"--cpus", "4"},
+				{"--memory", "4096m"},
+				{"--network", "ci-net-1"},
+				{"--ip", "10.249.1.2"},
+				{"--sysctl", "net.ipv4.ip_forward=1"},
+				{"--label", LabelRunnerID + "=box-org-app-12345678"},
+				{"--label", LabelSlotClass + "=big"},
+				{"--label", LabelJobClass + "=little"},
+				{"--label", LabelRepo + "=org/app"},
+				{"--label", LabelJobID + "=99"},
+				{"--env", "JITCONFIG=jit-secret"},
+				{"--env", "CI_CPUS=4"},
+				{"--env", "CI_REPO=org/app"},
+				{"--env", "EPHEMERAL_SIZE_GB=40"},
+				{"--env", "CI_EGRESS_PROXY=http://10.249.1.1:3128"},
+				{"--env", "CI_REGISTRY_MIRROR=http://10.249.1.1:5000"},
+				{"--volume", "custom-seed:/mnt/seed:ro"},
+				{"--volume", "/var/lib/ci-gate/scratch/pod1:/mnt/pod-scratch:rw"},
+			}
+			for _, kv := range requiredPairs {
+				if !hasArgPair(runArgs, kv[0], kv[1]) {
+					t.Fatalf("missing %s %s in %v", kv[0], kv[1], runArgs)
+				}
+			}
+
+			kataPairs := [][2]string{
+				{"--security-opt", "seccomp=unconfined"},
+				{"--security-opt", "apparmor=unconfined"},
+				{"--device-cgroup-rule", "b 7:* rwm"},
+				{"--device-cgroup-rule", "c 10:237 rwm"},
+			}
+			if tc.wantKata {
+				if !slices.Contains(runArgs, "--cap-add=ALL") {
+					t.Fatalf("missing --cap-add=ALL for %s: %v", tc.profile, runArgs)
+				}
+				for _, kv := range kataPairs {
+					if !hasArgPair(runArgs, kv[0], kv[1]) {
+						t.Fatalf("missing %s %s for %s: %v", kv[0], kv[1], tc.profile, runArgs)
+					}
+				}
+			} else {
+				if slices.Contains(runArgs, "--cap-add=ALL") {
+					t.Fatalf("sysbox must omit --cap-add=ALL: %v", runArgs)
+				}
+				joined := strings.Join(runArgs, " ")
+				for _, forbidden := range []string{"seccomp=unconfined", "apparmor=unconfined", "--device-cgroup-rule", "b 7:* rwm", "c 10:237 rwm"} {
+					if strings.Contains(joined, forbidden) {
+						t.Fatalf("sysbox must omit %q: %v", forbidden, runArgs)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("precedence", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			client      *CLIDockerClient
+			specProfile config.RuntimeProfile
+			specRuntime string
+			wantProfile config.RuntimeProfile
+			wantRuntime string
+		}{
+			{
+				name:        "zero client defaults to kata-dragonball",
+				client:      &CLIDockerClient{},
+				wantProfile: config.RuntimeKataDragonball,
+				wantRuntime: DefaultKataRuntime,
+			},
+			{
+				name:        "client profile and runtime used when spec empty",
+				client:      NewCLIDockerClient(WithDockerRuntimeProfile(config.RuntimeKataVZ)),
+				wantProfile: config.RuntimeKataVZ,
+				wantRuntime: DefaultKataVZRuntime,
+			},
+			{
+				name:        "client custom runtime preserved when spec empty",
+				client:      NewCLIDockerClient(WithDockerRuntimeProfile(config.RuntimeKataVZ), WithRuntime("custom-client-oci")),
+				wantProfile: config.RuntimeKataVZ,
+				wantRuntime: "custom-client-oci",
+			},
+			{
+				name:        "spec profile overrides client profile and client runtime",
+				client:      NewCLIDockerClient(WithDockerRuntimeProfile(config.RuntimeKataDragonball), WithRuntime("custom-client-oci")),
+				specProfile: config.RuntimeSysbox,
+				wantProfile: config.RuntimeSysbox,
+				wantRuntime: DefaultSysboxRuntime,
+			},
+			{
+				name:        "spec runtime overrides spec profile runtime",
+				client:      NewCLIDockerClient(WithDockerRuntimeProfile(config.RuntimeKataDragonball)),
+				specProfile: config.RuntimeSysbox,
+				specRuntime: "custom-spec-oci",
+				wantProfile: config.RuntimeSysbox,
+				wantRuntime: "custom-spec-oci",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := baseSpec(tc.specProfile)
+				spec.Runtime = tc.specRuntime
+				args, err := tc.client.BuildRunArgs(spec)
+				if err != nil {
+					t.Fatalf("BuildRunArgs() error = %v", err)
+				}
+				if !hasArgPair(args, "--runtime", tc.wantRuntime) {
+					t.Fatalf("--runtime = want %q in %v", tc.wantRuntime, args)
+				}
+				if !hasArgPair(args, "--env", "CI_RUNTIME_PROFILE="+string(tc.wantProfile)) {
+					t.Fatalf("CI_RUNTIME_PROFILE = want %q in %v", tc.wantProfile, args)
+				}
+			})
+		}
+	})
+}
+
+func TestDaemonRuntimeProfileDefaultsAndRunOncePropagation(t *testing.T) {
+	cases := []struct {
+		name        string
+		cfgProfile  config.RuntimeProfile
+		opts        []Option
+		wantProfile config.RuntimeProfile
+	}{
+		{
+			name:        "empty config defaults to kata-dragonball",
+			cfgProfile:  "",
+			wantProfile: config.RuntimeKataDragonball,
+		},
+		{
+			name:        "kata-vz from config",
+			cfgProfile:  config.RuntimeKataVZ,
+			wantProfile: config.RuntimeKataVZ,
+		},
+		{
+			name:        "sysbox from config",
+			cfgProfile:  config.RuntimeSysbox,
+			wantProfile: config.RuntimeSysbox,
+		},
+		{
+			name:        "WithRuntimeProfile option overrides config",
+			cfgProfile:  config.RuntimeKataDragonball,
+			opts:        []Option{WithRuntimeProfile(config.RuntimeSysbox)},
+			wantProfile: config.RuntimeSysbox,
+		},
+		{
+			name:        "invalid WithRuntimeProfile option ignored",
+			cfgProfile:  config.RuntimeKataVZ,
+			opts:        []Option{WithRuntimeProfile(config.RuntimeProfile("invalid"))},
+			wantProfile: config.RuntimeKataVZ,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := daemonTestConfig(t)
+			cfg.RuntimeProfile = tc.cfgProfile
+			t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+			fg := newFakeForge()
+			fg.runs["org/app"] = []forge.WorkflowRun{{ID: 10, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+			fg.jobs[10] = []forge.WorkflowJob{{
+				ID: 101, RunID: 10, Repo: "org/app", Name: "build", Status: "queued",
+				Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0,
+			}}
+			dk := &fakeDocker{}
+			opts := append([]Option{WithClock(func() time.Time { return t0 })}, tc.opts...)
+			d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}}, opts...)
+			if err != nil {
+				t.Fatalf("NewDaemon() error = %v", err)
+			}
+			if d.runtimeProfile != tc.wantProfile {
+				t.Fatalf("d.runtimeProfile = %q, want %q", d.runtimeProfile, tc.wantProfile)
+			}
+
+			if _, err := d.RunOnce(context.Background()); err != nil {
+				t.Fatalf("RunOnce() error = %v", err)
+			}
+			if len(dk.runCalls) != 1 {
+				t.Fatalf("expected 1 RunPod call, got %d", len(dk.runCalls))
+			}
+			if dk.runCalls[0].RuntimeProfile != tc.wantProfile {
+				t.Fatalf("RunPodSpec.RuntimeProfile = %q, want %q", dk.runCalls[0].RuntimeProfile, tc.wantProfile)
+			}
+		})
 	}
 }
