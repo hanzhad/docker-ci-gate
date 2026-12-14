@@ -213,7 +213,14 @@ DEFAULT_LITTLE_CPUS=4; DEFAULT_LITTLE_MEMORY=2g; DEFAULT_LITTLE_SHARES=1024; DEF
 RUNNER_VERSION_FALLBACK=2.336.0
 GH_VERSION_FALLBACK=2.97.0
 
-die() { printf '✗ %s\n' "$*" >&2; exit 1; }
+FLAG_JSON=""
+die() {
+  if [ -n "${FLAG_JSON:-}" ]; then
+    python3 -c 'import json,sys; print(json.dumps({"schema": 1, "ok": False, "error": sys.argv[1]}))' "$*"
+  fi
+  printf '✗ %s\n' "$*" >&2
+  exit 1
+}
 note() { printf '  %s\n' "$*"; }
 ok() { printf '✓ %s\n' "$*"; }
 
@@ -315,6 +322,8 @@ store_machine_flags() {
 }
 
 parse_flags() {
+  POSITIONAL_ARGS=()
+  FLAG_ALL=""; FLAG_RESET=""
   FLAG_LABEL=""; FLAG_FOLLOW=""; FLAG_RESERVE=""; FLAG_EVERY=""; FLAG_DRY=""
   FLAG_POLL=""; FLAG_STDIN=""; FLAG_JSON=""; FLAG_YES=""; FLAG_DEFER=""; FLAG_HOST=""; FLAG_TIMEOUT=""; FLAG_OWNER=""; FLAG_WAIT=""
   FLAG_BUDGET=""; FLAG_BIG_CAP=""; FLAG_BIG_CPUS=""; FLAG_BIG_MEMORY=""; FLAG_BIG_SHARES=""
@@ -347,6 +356,8 @@ parse_flags() {
       --wait) FLAG_WAIT=1; shift ;;
       --json) FLAG_JSON=1; shift ;;
       --yes) FLAG_YES=1; shift ;;
+      --all) FLAG_ALL=1; shift ;;
+      --reset) FLAG_RESET=1; shift ;;
       -f|--follow) FLAG_FOLLOW=1; shift ;;
       # Not tuning flags any more — a class is chosen by the workflow, the
       # ceiling is a cores budget, and nothing is warm to size a quota for.
@@ -355,7 +366,9 @@ parse_flags() {
       --cpus) die "--cpus is gone — set --big-cpus/--little-cpus (both default 4)." ;;
       --memory) die "--memory is gone — set --big-memory/--little-memory." ;;
       --cold) die "--cold is gone — every repository is polled every tick now; a runner is never kept warm. See the README." ;;
-      *) die "unknown flag: $1" ;;
+      --) shift; while [ $# -gt 0 ]; do POSITIONAL_ARGS+=("$1"); shift; done ;;
+      -*) die "unknown flag: $1" ;;
+      *) POSITIONAL_ARGS+=("$1"); shift ;;
     esac
   done
 }
@@ -553,17 +566,27 @@ cmd_down() {
 # of this gate's is busy, which is the moment a `wsl --shutdown`, a reboot,
 # or a `down` costs nobody a job.
 cmd_pause() {
+  parse_flags "$@"
   need_docker
   docker inspect "$GATE_NAME" >/dev/null 2>&1 || die "no gate — nothing to pause"
   docker exec "$GATE_NAME" touch /run/gate/paused
-  ok "paused — running jobs finish, nothing new starts; ci-runner.sh resume"
+  if [ -n "$FLAG_JSON" ]; then
+    printf '{"schema":1,"ok":true,"paused":true}\n'
+  else
+    ok "paused — running jobs finish, nothing new starts; ci-runner.sh resume"
+  fi
 }
 
 cmd_resume() {
+  parse_flags "$@"
   need_docker
   docker inspect "$GATE_NAME" >/dev/null 2>&1 || die "no gate — run: ci-runner.sh up"
   docker exec "$GATE_NAME" rm -f /run/gate/paused
-  ok "resumed"
+  if [ -n "$FLAG_JSON" ]; then
+    printf '{"schema":1,"ok":true,"paused":false}\n'
+  else
+    ok "resumed"
+  fi
 }
 
 gate_paused() { docker exec "$1" test -e /run/gate/paused >/dev/null 2>&1 && printf 'paused\n' || printf ''; }
@@ -578,6 +601,7 @@ gate_paused() { docker exec "$1" test -e /run/gate/paused >/dev/null 2>&1 && pri
 gate_budget_live() { docker exec "$GATE_NAME" cat /run/gate/budget 2>/dev/null || true; }
 
 cmd_budget() {
+  parse_flags "$@"
   need_docker
   docker inspect "$GATE_NAME" >/dev/null 2>&1 || die "no gate — run: ci-runner.sh up"
   local live boot_b boot_c
@@ -586,18 +610,32 @@ cmd_budget() {
   # finds nothing, so the fallback has to be on the value, not on the exit code.
   boot_b=$(gate_env BUDGET || true);  boot_b=${boot_b:-$DEFAULT_BUDGET}
   boot_c=$(gate_env BIG_CAP || true); boot_c=${boot_c:-$DEFAULT_BIG_CAP}
-  if [ $# -eq 0 ]; then
-    printf 'live   %s\n' "${live:-not set — the gate is using the flags it was started with}"
-    printf 'boot   budget %s cores, big cap %s\n' "$boot_b" "$boot_c"
-    return 0
-  fi
-  if [ "$1" = --reset ]; then
+  if [ -n "$FLAG_RESET" ]; then
     docker exec "$GATE_NAME" rm -f /run/gate/budget
-    ok "budget back to the flags the gate was started with — within one tick"
+    if [ -n "$FLAG_JSON" ]; then
+      python3 -c 'import json,sys; bb,bc=map(int,sys.argv[1:3]); print(json.dumps({"schema":1,"ok":True,"live":False,"budget":bb,"big_cap":bc,"boot_budget":bb,"boot_cap":bc}))' "$boot_b" "$boot_c"
+    else
+      ok "budget back to the flags the gate was started with — within one tick"
+    fi
     return 0
   fi
-  local budget=$1; shift
-  parse_flags "$@"
+  if [ ${#POSITIONAL_ARGS[@]} -eq 0 ] && [ -z "$FLAG_BIG_CAP" ]; then
+    if [ -n "$FLAG_JSON" ]; then
+      local lb="" lc="" is_live=false cur_b=$boot_b cur_c=$boot_c
+      read -r lb lc <<< "$live" || true
+      case "$lb$lc" in
+        ''|*[!0-9]*) ;;
+        *) [ -z "$lc" ] || { is_live=true; cur_b=$lb; cur_c=$lc; } ;;
+      esac
+      python3 -c 'import json,sys; lv,b,c,bb,bc=sys.argv[1:6]; print(json.dumps({"schema":1,"ok":True,"live":lv=="true","budget":int(b),"big_cap":int(c),"boot_budget":int(bb),"boot_cap":int(bc)}))' \
+        "$is_live" "$cur_b" "$cur_c" "$boot_b" "$boot_c"
+    else
+      printf 'live   %s\n' "${live:-not set — the gate is using the flags it was started with}"
+      printf 'boot   budget %s cores, big cap %s\n' "$boot_b" "$boot_c"
+    fi
+    return 0
+  fi
+  local budget=${POSITIONAL_ARGS[0]:-}
   case "$budget" in ''|*[!0-9]*) die "budget takes a number of cores, e.g. ci-runner.sh budget 16 --big-cap 16" ;; esac
   [ "$budget" -ge 1 ] || die "a budget of $budget cores would serve nothing"
   # An omitted --big-cap keeps whatever cap is in force, so raising the budget
@@ -611,11 +649,16 @@ cmd_budget() {
   [ "$cap" -ge 1 ] || die "a big cap of $cap would never start a big runner"
   [ "$cap" -le "$budget" ] || die "--big-cap ($cap) cannot exceed the budget ($budget)"
   printf '%s %s\n' "$budget" "$cap" | docker exec --interactive "$GATE_NAME" tee /run/gate/budget >/dev/null
-  ok "budget $budget cores, big cap $cap — in force within one tick, no unlock"
-  if [ "$cap" -eq "$budget" ]; then
-    note "big cap equals the budget: big jobs may now fill it, and a one-minute lint can wait a whole e2e out"
+  if [ -n "$FLAG_JSON" ]; then
+    python3 -c 'import json,sys; b,c,bb,bc=map(int,sys.argv[1:5]); print(json.dumps({"schema":1,"ok":True,"live":True,"budget":b,"big_cap":c,"boot_budget":bb,"boot_cap":bc}))' \
+      "$budget" "$cap" "$boot_b" "$boot_c"
+  else
+    ok "budget $budget cores, big cap $cap — in force within one tick, no unlock"
+    if [ "$cap" -eq "$budget" ]; then
+      note "big cap equals the budget: big jobs may now fill it, and a one-minute lint can wait a whole e2e out"
+    fi
+    note "live override — a gate restart returns to budget $boot_b, big cap $boot_c"
   fi
-  note "live override — a gate restart returns to budget $boot_b, big cap $boot_c"
 }
 
 cmd_drain() {
@@ -948,7 +991,7 @@ gate_mega_capable() {
     *) return 0 ;;
   esac
   docker exec "$GATE_NAME" cat /run/gate/status.json 2>/dev/null \
-    | jq -e '.class_costs.mega != null' >/dev/null 2>&1
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get("class_costs") or {}).get("mega") is not None else 1)' >/dev/null 2>&1
 }
 
 # Cores in use, machine-wide, read the same way gate.sh reads them: the
@@ -1062,14 +1105,15 @@ resolve_repo() {
 }
 
 cmd_adopt() {
-  local path=${1:?adopt needs a checkout path or owner/repo}; shift || true
   parse_flags "$@"
+  local path=${POSITIONAL_ARGS[0]:?adopt needs a checkout path or owner/repo}
   need_gh
   local repo meta visibility archived
   repo=$(resolve_repo "$path")
   meta=$(gh repo view "$repo" --json visibility,isArchived) || die "cannot read $repo"
-  visibility=$(printf '%s' "$meta" | jq -r .visibility)
-  archived=$(printf '%s' "$meta" | jq -r .isArchived)
+  read -r visibility archived < <(python3 -c 'import json,sys
+d=json.load(sys.stdin)
+print(d.get("visibility",""), str(d.get("isArchived",False)).lower())' <<<"$meta")
 
   # Refused, not warned about. A self-hosted runner on a public repository
   # executes code from anybody's fork on this machine — GitHub says so itself,
@@ -1082,31 +1126,85 @@ cmd_adopt() {
   gh repo edit "$repo" --add-topic "$TOPIC" >/dev/null
   gh repo edit "$repo" --remove-topic "$OLD_DOCKER_TOPIC" >/dev/null 2>&1 || true
   rm -f "$STATE_ROOT/cache/registry"
-  ok "$repo is in the registry — nothing kept warm; a runner is raised when work is queued for it"
-  cmd_sync >/dev/null 2>&1 || true
-  note "it still runs on GitHub until: ci-runner.sh on <owner/repo>"
-  # What the repository still needs, read from GitHub and written nowhere. Its
-  # findings are advice: adopting succeeded, so they do not change the status.
-  repo_report "$repo" "$(label_of)" || true
+  if [ -n "$FLAG_JSON" ]; then
+    (cmd_sync) >/dev/null 2>&1 || true
+    local report_out=""
+    report_out=$(repo_report "$repo" "$(label_of)" 2>/dev/null || true)
+    python3 -c 'import json,sys
+repo = sys.argv[1]
+warnings = []
+for line in sys.stdin.read().splitlines():
+    if line.startswith("! ") or line.startswith("\u2717 "):
+        warnings.append(line[2:].strip())
+print(json.dumps({"schema": 1, "ok": True, "repo": repo, "adopted": True, "warnings": warnings}))' "$repo" <<<"$report_out"
+  else
+    ok "$repo is in the registry — nothing kept warm; a runner is raised when work is queued for it"
+    (cmd_sync) >/dev/null 2>&1 || true
+    note "it still runs on GitHub until: ci-runner.sh on <owner/repo>"
+    # What the repository still needs, read from GitHub and written nowhere. Its
+    # findings are advice: adopting succeeded, so they do not change the status.
+    repo_report "$repo" "$(label_of)" || true
+  fi
   return 0
 }
 
 cmd_forget() {
-  local path=${1:?forget needs a checkout path or owner/repo}
+  parse_flags "$@"
+  local path=${POSITIONAL_ARGS[0]:?forget needs a checkout path or owner/repo}
   need_gh
   local repo; repo=$(resolve_repo "$path")
   gh repo edit "$repo" --remove-topic "$TOPIC" >/dev/null
   gh repo edit "$repo" --remove-topic "$COLD_TOPIC" >/dev/null 2>&1 || true
   gh repo edit "$repo" --remove-topic "$OLD_DOCKER_TOPIC" >/dev/null 2>&1 || true
   rm -f "$STATE_ROOT/cache/registry"
-  cmd_sync >/dev/null 2>&1 || true
-  ok "$repo removed from the registry"
-  note "its gate and its switch are untouched — ci-runner.sh down/off if that is meant too"
+  (cmd_sync) >/dev/null 2>&1 || true
+  if [ -n "$FLAG_JSON" ]; then
+    python3 -c 'import json,sys; print(json.dumps({"schema": 1, "ok": True, "repo": sys.argv[1], "adopted": False}))' "$repo"
+  else
+    ok "$repo removed from the registry"
+    note "its gate and its switch are untouched — ci-runner.sh down/off if that is meant too"
+  fi
+}
+
+gate_json() {
+  local state locked=null paused=null commit="" expiry="" owners=""
+  state=$(gate_state "$GATE_NAME")
+  if [ "$state" = running ]; then
+    [ "$(gate_locked "$GATE_NAME")" = LOCKED ] && locked=true || locked=false
+    [ -n "$(gate_paused "$GATE_NAME")" ] && paused=true || paused=false
+    commit=$(gate_env GATE_COMMIT || true)
+    [ "$locked" = true ] || expiry=$(gate_expiry "$GATE_NAME")
+    owners=$(gate_owner_tokens "$GATE_NAME")
+  fi
+  python3 -c 'import json,re,sys
+st,lk,pa,cm,ex,ow=sys.argv[1:7]
+tri=lambda v: True if v=="true" else (False if v=="false" else None)
+print(json.dumps({"state":st,"locked":tri(lk),"paused":tri(pa),"commit":cm or None,"token_expires":ex or None,"owner_tokens":[{"owner":o,"expires":e or None} for o,e in re.findall(r"([^ ()]+) [(]([^)]*)[)]",ow)]}))' \
+    "$state" "$locked" "$paused" "$commit" "$expiry" "$owners"
 }
 
 cmd_list() {
+  parse_flags "$@"
   need_gh
   local repo flag count gate
+  if [ -n "$FLAG_JSON" ]; then
+    local gj rows=""
+    gj=$(gate_json)
+    while read -r repo; do
+      [ -n "$repo" ] || continue
+      flag=$(gh variable get "$VARIABLE" --repo "$repo" 2>/dev/null || true)
+      count=$(docker ps --filter "label=ci-runner.gate=$(slug_of "$repo")" --quiet 2>/dev/null | wc -l | tr -d ' ')
+      rows="$rows$repo"$'\t'"$flag"$'\t'"${count:-0}"$'\n'
+    done < <(registry)
+    python3 -c 'import json,sys
+g=json.loads(sys.argv[1]); repos=[]
+for ln in sys.stdin.read().splitlines():
+    if not ln: continue
+    p=ln.split("\t"); f=p[1] if len(p)>1 else ""; c=int(p[2]) if len(p)>2 and p[2].isdigit() else 0
+    repos.append({"repo":p[0],"ci_runner":f or None,"runners":c})
+print(json.dumps({"schema":1,"gate":g,"repositories":repos}))' "$gj" <<<"$rows"
+    return 0
+  fi
   gate=$(gate_state "$GATE_NAME")
   [ "$gate" = running ] && gate="$gate, $(gate_locked "$GATE_NAME") — $(budget_summary)"
   printf 'gate  %s\n\n' "$gate"
@@ -1309,17 +1407,24 @@ on_collect() {
 }
 
 on_entry() { # repo ok: the collected state as one compact JSON object
-  jq --null-input --compact-output --arg repo "$1" --argjson ok "$2" \
-    --arg b "$ON_BLOCKERS" --arg w "$ON_WARNINGS" \
-    '{repo: $repo, ok: $ok,
-      blockers: [$b | split("\n")[] | select(length > 0)],
-      warnings: [$w | split("\n")[] | select(length > 0)]}'
+  python3 -c 'import json,sys
+repo, ok_s, b, w = sys.argv[1:5]
+print(json.dumps({
+    "repo": repo,
+    "ok": ok_s == "true",
+    "blockers": [x for x in b.splitlines() if x],
+    "warnings": [x for x in w.splitlines() if x],
+}, separators=(",", ":")))' "$1" "$2" "$ON_BLOCKERS" "$ON_WARNINGS"
 }
 
 cmd_on() {
-  local target=${1:?on needs a checkout path, owner/repo or --all}
-  shift
   parse_flags "$@"
+  local target=""
+  if [ -n "$FLAG_ALL" ]; then
+    target="--all"
+  else
+    target=${POSITIONAL_ARGS[0]:?on needs a checkout path, owner/repo or --all}
+  fi
   need_gh
   local repo repos label online refused=0 entries="" line out=1
   # With --json stdout carries the result and nothing else: gh's own output
@@ -1336,8 +1441,10 @@ cmd_on() {
     if [ -n "$ON_BLOCKERS" ]; then
       refused=1
     else
-      online=$(runners_json "$repo" | jq --arg l "$label" \
-        '[.runners[]? | select(.status == "online") | select([.labels[].name] | index($l))] | length')
+      online=$(runners_json "$repo" | python3 -c 'import json,sys
+lbl = sys.argv[1]
+d = json.load(sys.stdin)
+print(sum(1 for r in (d.get("runners") or []) if r.get("status") == "online" and any(l.get("name") == lbl for l in (r.get("labels") or []))))' "$label")
       if [ "${online:-0}" = 0 ]; then
         ON_NO_RUNNER=1
         ON_WARNINGS="${ON_WARNINGS:+$ON_WARNINGS$'\n'}$repo: no online runner carries the label $label."
@@ -1369,29 +1476,55 @@ cmd_on() {
     fi
   done
   if [ -n "$FLAG_JSON" ]; then
-    if [ "$target" = "--all" ]; then
-      printf '%s' "$entries" | jq --slurp '{schema: 1, ok: all(.[]; .ok), results: .}'
-    else
-      printf '%s' "$entries" | jq '{schema: 1} + .'
-    fi
+    python3 -c 'import json,sys
+is_all = sys.argv[1] == "1"
+items = [json.loads(line) for line in sys.stdin.read().splitlines() if line.strip()]
+if is_all:
+    print(json.dumps({"schema": 1, "ok": all(x.get("ok") for x in items), "results": items}))
+else:
+    obj = {"schema": 1}
+    if items:
+        obj.update(items[0])
+    print(json.dumps(obj))' "$([ "$target" = "--all" ] && echo 1 || echo 0)" <<<"$entries"
   fi
   [ "$refused" = 0 ]
 }
 
 cmd_off() {
-  local target=${1:?off needs a checkout path, owner/repo or --all}
+  parse_flags "$@"
+  local target=""
+  if [ -n "$FLAG_ALL" ]; then
+    target="--all"
+  else
+    target=${POSITIONAL_ARGS[0]:?off needs a checkout path, owner/repo or --all}
+  fi
   need_gh
-  local repo repos
+  local repo repos out=1 entries=""
+  [ -z "$FLAG_JSON" ] || out=2
   repos=$(targets "$target")
   for repo in $repos; do
     # Set to 0 rather than deleted. Both mean the same to the workflow, and a
     # variable that is present and reads `0` says "this repository knows about
     # the switch and it is off" — an absent one is indistinguishable from a
     # repository nobody has set up.
-    gh variable set "$VARIABLE" --repo "$repo" --body 0
+    gh variable set "$VARIABLE" --repo "$repo" --body 0 >&"$out"
     cache_put "$STATE_ROOT/cache/ci-runner-$(slug_of "$repo")" "0"
-    ok "$repo is back on GitHub-hosted runners"
+    if [ -n "$FLAG_JSON" ]; then
+      entries="$entries$repo"$'\n'
+    else
+      ok "$repo is back on GitHub-hosted runners"
+    fi
   done
+  if [ -n "$FLAG_JSON" ]; then
+    python3 -c 'import json,sys
+is_all = sys.argv[1] == "1"
+repos = [r for r in sys.stdin.read().splitlines() if r]
+if is_all:
+    print(json.dumps({"schema": 1, "ok": True, "results": [{"repo": r, "ok": True} for r in repos]}))
+else:
+    print(json.dumps({"schema": 1, "ok": True, "repo": repos[0] if repos else None}))' \
+      "$([ "$target" = "--all" ] && echo 1 || echo 0)" <<<"$entries"
+  fi
 }
 
 
@@ -1419,12 +1552,16 @@ cmd_mega() {
 }
 
 minutes_remaining() {
-  local owner=${1%%/*} json included used
+  local owner=${1%%/*} json
   json=$(gh api "/users/$owner/settings/billing/actions" 2>/dev/null) || return 1
-  included=$(printf '%s' "$json" | jq -r '.included_minutes // empty')
-  used=$(printf '%s' "$json" | jq -r '.total_minutes_used // empty')
-  [ -n "$included" ] && [ -n "$used" ] || return 1
-  awk -v i="$included" -v u="$used" 'BEGIN { r = i - u; print (r > 0 ? r : 0) }'
+  python3 -c 'import json,sys
+d = json.load(sys.stdin)
+inc = d.get("included_minutes")
+used = d.get("total_minutes_used")
+if inc is None or used is None:
+    sys.exit(1)
+r = inc - used
+print(r if r > 0 else 0)' <<<"$json" 2>/dev/null
 }
 
 # 15 minutes is how long status consumers' answers are kept: it asks often, and every
@@ -1434,7 +1571,7 @@ CI_RUNNER_CACHE_TTL=${CI_RUNNER_CACHE_TTL:-900}
 cache_fresh() { # file: written less than CI_RUNNER_CACHE_TTL seconds ago
   local mtime
   [ -f "$1" ] || return 1
-  mtime=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0)
+  mtime=$(python3 -c 'import os,sys; print(int(os.path.getmtime(sys.argv[1])))' "$1" 2>/dev/null || echo 0)
   [ $(( $(date +%s) - mtime )) -lt "$CI_RUNNER_CACHE_TTL" ]
 }
 # A temp file per process, because two polls can overlap; gone if it fails.
@@ -1478,47 +1615,54 @@ registry_cached() {
 # exists and the expiry files beside it. It never needs gh to answer: logged out,
 # it is still valid JSON, with no repositories or a null switch.
 cmd_status_json() {
-  local state locked=null paused=null commit="" expiry="" owners="" file=null repos r
-  state=$(gate_state "$GATE_NAME")
-  if [ "$state" = running ]; then
-    if [ "$(gate_locked "$GATE_NAME")" = LOCKED ]; then locked=true; else locked=false; fi
-    if [ -n "$(gate_paused "$GATE_NAME")" ]; then paused=true; else paused=false; fi
-    commit=$(gate_env GATE_COMMIT || true)
-    [ "$locked" = true ] || expiry=$(gate_expiry "$GATE_NAME")
-    owners=$(gate_owner_tokens "$GATE_NAME")
-    file=$(docker exec "$GATE_NAME" cat /run/gate/status.json 2>/dev/null | jq --compact-output . 2>/dev/null) || file=null
-    [ -n "$file" ] || file=null
+  local gj file="" repos r
+  gj=$(gate_json)
+  if [ "$(gate_state "$GATE_NAME")" = running ]; then
+    file=$(docker exec "$GATE_NAME" cat /run/gate/status.json 2>/dev/null || true)
   fi
   repos=$(for r in $(registry_cached); do printf '%s\t%s\t%s\n' "$r" "$(ci_runner_cached "$r")" "$(mega_cached "$r")"; done)
-  jq --null-input \
-    --arg state "$state" --argjson locked "$locked" --argjson paused "$paused" \
-    --arg commit "$commit" --arg expiry "$expiry" --arg owners "$owners" \
-    --argjson status "$file" --arg repos "$repos" '
-    def none($x): if $x == "" then null else $x end;
-    { schema: 1,
-      gate: { state: $state, locked: $locked, paused: $paused,
-              commit: none($commit), token_expires: none($expiry),
-              owner_tokens: [$owners | scan("([^ ()]+) [(]([^)]*)[)]")
-                             | { owner: .[0], expires: none(.[1]) }] },
-      status: $status,
-      repositories: [$repos | split("\n")[] | select(length > 0) | split("\t")
-                     | { repo: .[0],
-                         ci_runner: (.[1] // "" | if . == "" then null
-                                     elif test("^[0-9]+$") then tonumber else . end),
-                         mega: (.[2] // "" | if . == "" then null else . end) }] }'
+  python3 -c 'import json,sys
+g=json.loads(sys.argv[1]); raw=sys.argv[2]
+try: st=json.loads(raw) if raw.strip() else None
+except Exception: st=None
+repos=[]
+for ln in sys.stdin.read().splitlines():
+    if not ln: continue
+    p=ln.split("\t"); c=p[1] if len(p)>1 else ""; m=p[2] if len(p)>2 else ""
+    repos.append({"repo":p[0],"ci_runner":int(c) if c.isdigit() else (c or None),"mega":m or None})
+print(json.dumps({"schema":1,"gate":g,"status":st,"repositories":repos}))' "$gj" "$file" <<<"$repos"
 }
 
 cmd_status() {
-  if [ "${1:-}" = --json ]; then shift; cmd_status_json "$@"; return; fi
-  local path=${1:?status needs a checkout path}
-  [ "$path" = "--all" ] && die "status is per project — the fleet view is: ci-runner.sh list"
+  parse_flags "$@"
+  [ -n "$FLAG_ALL" ] && die "status is per project — the fleet view is: ci-runner.sh list"
+  if [ -n "$FLAG_JSON" ] && [ ${#POSITIONAL_ARGS[@]} -eq 0 ]; then
+    cmd_status_json
+    return
+  fi
+  local path=${POSITIONAL_ARGS[0]:?status needs a checkout path or owner/repo}
   need_gh
   local repo slug label value gate remaining destination defer
-  repo=$(repo_of "$path"); slug=$(slug_of "$repo"); label=$(label_of); gate=$GATE_NAME
+  repo=$(resolve_repo "$path"); slug=$(slug_of "$repo"); label=$(label_of); gate=$GATE_NAME
   value=$(gh variable get "$VARIABLE" --repo "$repo" 2>/dev/null || true)
+  destination=$(gh variable get "$VARIABLE_LABEL" --repo "$repo" 2>/dev/null || true)
+  local mega_value
+  mega_value=$(gh variable get "$VARIABLE_LABEL_MEGA" --repo "$repo" 2>/dev/null || true)
+  if [ -n "$FLAG_JSON" ]; then
+    python3 -c 'import json,sys
+repo, val, dest, lbl, mega = sys.argv[1:6]
+ci = int(val) if val.isdigit() else (val or None)
+print(json.dumps({
+    "schema": 1,
+    "repo": repo,
+    "ci_runner": ci,
+    "label": dest or lbl,
+    "mega": mega or None,
+}))' "$repo" "$value" "$destination" "$label" "$mega_value"
+    return 0
+  fi
 
   printf 'repository   %s\n' "$repo"
-  destination=$(gh variable get "$VARIABLE_LABEL" --repo "$repo" 2>/dev/null || true)
   case "$value" in
     1) printf 'runs-on      %s — %s (%s=1)\n' "${destination:-local-docker}" \
          "$([ "${destination:-local-docker}" = "$label" ] && printf 'this machine' || printf 'NOT this gate — its label is '"$label")" "$VARIABLE" ;;
@@ -1527,8 +1671,6 @@ cmd_status() {
     *) printf 'runs-on      ubuntu-latest — %s is %s, which is neither 0 nor 1\n' "$VARIABLE" "$value" ;;
   esac
   printf 'label        %s (light: %s-light, priority: %s-now, mega: %s-mega)\n' "$label" "$label" "$label" "$label"
-  local mega_value
-  mega_value=$(gh variable get "$VARIABLE_LABEL_MEGA" --repo "$repo" 2>/dev/null || true)
   if [ -n "$mega_value" ]; then
     printf 'mega         %s — ON for %s (%s): a queued mega job drains the machine and runs alone\n' "$mega_value" "$repo" "$VARIABLE_LABEL_MEGA"
   else
@@ -1536,9 +1678,14 @@ cmd_status() {
   fi
   # While the gate is holding the line for a mega job of this repository, say so;
   # read from the file it writes every tick, whatever state docker reports.
-  docker exec "$gate" cat /run/gate/status.json 2>/dev/null | jq -r --arg r "$repo" '
-    select(.draining != null and .draining.repo == $r)
-    | "draining     \(.waiting // "")\(if .draining.overdue then " — OVERDUE, past MEGA_DRAIN_WARN" else "" end)"' 2>/dev/null || true
+  docker exec "$gate" cat /run/gate/status.json 2>/dev/null | python3 -c 'import json,sys
+r = sys.argv[1]
+d = json.load(sys.stdin)
+dr = d.get("draining")
+if isinstance(dr, dict) and dr.get("repo") == r:
+    w = d.get("waiting") or ""
+    ov = " — OVERDUE, past MEGA_DRAIN_WARN" if dr.get("overdue") else ""
+    print(f"draining     {w}{ov}")' "$repo" 2>/dev/null || true
   # Which of two machines on one label this one is: the one that takes a job
   # at once, or the one that yields for a while. Visible here because a job
   # that waits thirty seconds looks like a broken gate to anyone who forgot.
@@ -1568,11 +1715,19 @@ cmd_status() {
     printf 'allowance    unreadable — gh auth refresh -h github.com -s user\n'
   fi
   printf 'registered   '
-  runners_json "$repo" | jq -r \
-    'if (.runners | length) == 0 then "none"
-     else (.runners[] | "\(.name) [\(.status)\(if .busy then ", busy" else ", idle" end)]") end'
+  runners_json "$repo" | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+rs = d.get("runners") or []
+if not rs:
+    print("none")
+else:
+    for r in rs:
+        st = r.get("status", "")
+        busy = "busy" if r.get("busy") else "idle"
+        name = r.get("name", "")
+        print(f"{name} [{st}, {busy}]")'
 
-  if ! grep -rq "vars\.$VARIABLE" "$path/.github/workflows" 2>/dev/null; then
+  if [ -d "$path" ] && ! grep -rq "vars\.$VARIABLE" "$path/.github/workflows" 2>/dev/null; then
     printf '! no workflow in %s reads vars.%s — the switch does nothing there.\n' \
       "$path/.github/workflows" "$VARIABLE" >&2
   fi
@@ -1582,7 +1737,11 @@ cmd_prune() {
   local path=${1:?prune needs a checkout path}
   need_gh
   local repo ids id; repo=$(repo_of "$path")
-  ids=$(runners_json "$repo" | jq -r '.runners[]? | select(.status == "offline") | .id')
+  ids=$(runners_json "$repo" | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+for r in (d.get("runners") or []):
+    if r.get("status") == "offline":
+        print(r.get("id", ""))')
   [ -n "$ids" ] || { note "nothing to prune."; return 0; }
   for id in $ids; do gh api --method DELETE "/repos/$repo/actions/runners/$id" >/dev/null && note "deleted runner $id"; done
 }
@@ -1600,7 +1759,10 @@ blocked_runs() {
   local repo=$1 since
   since=$(date -u -v-2d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || since=$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)
   gh api "/repos/$repo/actions/runs?per_page=30" 2>/dev/null \
-    | jq --arg since "$since" '[.workflow_runs[]? | select(.created_at > $since) | select(.conclusion == "startup_failure")] | length' 2>/dev/null \
+    | python3 -c 'import json,sys
+since = sys.argv[1]
+d = json.load(sys.stdin)
+print(sum(1 for r in (d.get("workflow_runs") or []) if (r.get("created_at") or "") > since and r.get("conclusion") == "startup_failure"))' "$since" 2>/dev/null \
     || printf '0\n'
 }
 
@@ -1854,6 +2016,7 @@ case "${1:-}" in
   forget)  shift; cmd_forget "$@" ;;
   list)    shift; cmd_list "$@" ;;
   sync)    shift; cmd_sync "$@" ;;
+  mcp)     shift; exec python3 -B "$SCRIPT_DIR/mcp/ci_runner_mcp.py" "$@" ;;
   autoswitch) shift; cmd_autoswitch "$@" ;;
   watch)   shift; cmd_watch "$@" ;;
   unwatch) shift; cmd_unwatch "$@" ;;
