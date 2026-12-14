@@ -9,16 +9,24 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hanzhad/docker-ci-gate/internal/config"
 )
 
 type fakeFileInfo struct {
 	name string
 	dir  bool
+	mode fs.FileMode
 }
 
-func (f fakeFileInfo) Name() string       { return f.name }
-func (f fakeFileInfo) Size() int64        { return 0 }
-func (f fakeFileInfo) Mode() fs.FileMode  { return 0o660 }
+func (f fakeFileInfo) Name() string { return f.name }
+func (f fakeFileInfo) Size() int64  { return 0 }
+func (f fakeFileInfo) Mode() fs.FileMode {
+	if f.mode != 0 {
+		return f.mode
+	}
+	return 0o660
+}
 func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (f fakeFileInfo) IsDir() bool        { return f.dir }
 func (f fakeFileInfo) Sys() any           { return nil }
@@ -48,7 +56,7 @@ default_maxvcpus = 0
 			"/proc/modules": "xt_physdev 16384 1 - Live 0x0000000000000000\n",
 		},
 		stats: map[string]os.FileInfo{
-			DefaultKVMPath:          fakeFileInfo{name: "kvm"},
+			DefaultKVMPath:           fakeFileInfo{name: "kvm"},
 			"/sys/module/xt_physdev": fakeFileInfo{name: "xt_physdev", dir: true},
 		},
 		openErr: map[string]error{},
@@ -108,6 +116,7 @@ func findCheck(t *testing.T, r Report, name string) CheckResult {
 
 func TestRunAllReadyWSL(t *testing.T) {
 	r := Run(context.Background(), Options{
+		GOOS:   "linux",
 		FS:     newReadyFakeFS(),
 		RunCmd: readyRunner,
 		IsWSL:  func() bool { return true },
@@ -130,12 +139,16 @@ func TestRunAllReadyWSL(t *testing.T) {
 
 func TestRunNonWSLSkipsKeepaliveTask(t *testing.T) {
 	r := Run(context.Background(), Options{
+		GOOS:   "linux",
 		FS:     newReadyFakeFS(),
 		RunCmd: readyRunner,
 		IsWSL:  func() bool { return false },
 	})
 	if !r.OK {
 		t.Fatalf("expected OK=true on non-WSL host, got %+v", r)
+	}
+	if w := findCheck(t, r, "wsl_systemd"); w.Status != StatusSkip {
+		t.Fatalf("expected skip for wsl_systemd on non-WSL, got %s", w.Status)
 	}
 	c := findCheck(t, r, "windows_keepalive_task")
 	if c.Status != StatusSkip {
@@ -150,7 +163,7 @@ func TestRunKVMFailures(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		fsys := newReadyFakeFS()
 		delete(fsys.stats, DefaultKVMPath)
-		r := Run(context.Background(), Options{FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+		r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 		if r.OK {
 			t.Fatal("expected OK=false when /dev/kvm is missing")
 		}
@@ -163,7 +176,7 @@ func TestRunKVMFailures(t *testing.T) {
 	t.Run("permission_denied", func(t *testing.T) {
 		fsys := newReadyFakeFS()
 		fsys.openErr[DefaultKVMPath] = os.ErrPermission
-		r := Run(context.Background(), Options{FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+		r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 		if r.OK {
 			t.Fatal("expected OK=false when /dev/kvm is not rw")
 		}
@@ -177,7 +190,7 @@ func TestRunKVMFailures(t *testing.T) {
 func TestRunWSLConfChecks(t *testing.T) {
 	fsys := newReadyFakeFS()
 	fsys.files[DefaultWSLConfPath] = "[automount]\nsystemd=true\n[boot]\nsystemd=false\n"
-	r := Run(context.Background(), Options{FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return true }})
 	if r.OK {
 		t.Fatal("expected OK=false when [boot] systemd=false")
 	}
@@ -187,7 +200,7 @@ func TestRunWSLConfChecks(t *testing.T) {
 	}
 
 	fsys.files[DefaultWSLConfPath] = "[boot]\nsystemd = true # enabled\n"
-	r = Run(context.Background(), Options{FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r = Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return true }})
 	c = findCheck(t, r, "wsl_systemd")
 	if c.Status != StatusPass {
 		t.Fatalf("expected pass for inline-commented systemd=true, got %+v", c)
@@ -197,7 +210,7 @@ func TestRunWSLConfChecks(t *testing.T) {
 func TestRunDockerDaemonJSONChecks(t *testing.T) {
 	fsys := newReadyFakeFS()
 	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"runc":{"path":"/usr/bin/runc"}}}`
-	r := Run(context.Background(), Options{FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	if r.OK {
 		t.Fatal("expected OK=false when kata runtime is absent")
 	}
@@ -208,7 +221,7 @@ func TestRunDockerDaemonJSONChecks(t *testing.T) {
 
 	// Runtime keyed directly on shim name should also pass.
 	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"io.containerd.kata-rs.v2":{}}}`
-	r = Run(context.Background(), Options{FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r = Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	c = findCheck(t, r, "docker_kata_runtime")
 	if c.Status != StatusPass {
 		t.Fatalf("expected pass when shim name is key, got %+v", c)
@@ -226,7 +239,7 @@ default_maxvcpus = 0
 default_maxmemory = 4096
 default_maxvcpus = 0
 `
-	r := Run(context.Background(), Options{FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	if r.OK {
 		t.Fatal("expected OK=false when default_maxmemory != 0")
 	}
@@ -239,7 +252,8 @@ default_maxvcpus = 0
 func TestRunFirewallPrereqChecks(t *testing.T) {
 	t.Run("nftables_blocked", func(t *testing.T) {
 		r := Run(context.Background(), Options{
-			FS: newReadyFakeFS(),
+			GOOS: "linux",
+			FS:   newReadyFakeFS(),
 			RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 				if name == "docker" {
 					return []byte("nftables\n"), nil
@@ -259,7 +273,8 @@ func TestRunFirewallPrereqChecks(t *testing.T) {
 
 	t.Run("ufw_active_blocked", func(t *testing.T) {
 		r := Run(context.Background(), Options{
-			FS: newReadyFakeFS(),
+			GOOS: "linux",
+			FS:   newReadyFakeFS(),
 			RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 				if name == "systemctl" && len(args) >= 2 && args[1] == "ufw" {
 					return []byte("active\n"), nil
@@ -279,7 +294,8 @@ func TestRunFirewallPrereqChecks(t *testing.T) {
 		delete(fsys.stats, "/sys/module/xt_physdev")
 		fsys.files["/proc/modules"] = "overlay 16384 1 - Live 0x0\n"
 		r := Run(context.Background(), Options{
-			FS: fsys,
+			GOOS: "linux",
+			FS:   fsys,
 			RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 				if name == "modprobe" {
 					return []byte("modprobe: FATAL: Module xt_physdev not found"), errors.New("exit status 1")
@@ -297,7 +313,8 @@ func TestRunFirewallPrereqChecks(t *testing.T) {
 
 func TestRunWindowsKeepaliveTaskMissingOnWSL(t *testing.T) {
 	r := Run(context.Background(), Options{
-		FS: newReadyFakeFS(),
+		GOOS: "linux",
+		FS:   newReadyFakeFS(),
 		RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if name == "schtasks.exe" {
 				return []byte("ERROR: The system cannot find the file specified."), errors.New("exit status 1")
@@ -318,5 +335,411 @@ func TestRunWindowsKeepaliveTaskMissingOnWSL(t *testing.T) {
 	FormatReport(&buf, r)
 	if !strings.Contains(buf.String(), "overall: NOT READY") || !strings.Contains(buf.String(), "remediation:") {
 		t.Fatalf("expected NOT READY and remediation in formatted report:\n%s", buf.String())
+	}
+}
+
+func newReadySysboxFS() *fakeFS {
+	return &fakeFS{
+		files: map[string]string{
+			"/proc/sys/kernel/osrelease": "6.8.0-45-generic\n",
+			DefaultDockerDaemonJSONPath: `{
+  "runtimes": {
+    "sysbox-runc": {
+      "path": "/usr/bin/sysbox-runc"
+    }
+  }
+}`,
+			"/proc/modules": "xt_physdev 16384 1 - Live 0x0000000000000000\n",
+		},
+		stats: map[string]os.FileInfo{
+			"/var/lib/docker":        fakeFileInfo{name: "docker", dir: true, mode: 0o755},
+			"/var/lib":               fakeFileInfo{name: "lib", dir: true, mode: 0o755},
+			"/":                      fakeFileInfo{name: "/", dir: true, mode: 0o755},
+			"/sys/module/xt_physdev": fakeFileInfo{name: "xt_physdev", dir: true},
+		},
+		openErr: map[string]error{},
+	}
+}
+
+func readySysboxRunner(_ context.Context, name string, args ...string) ([]byte, error) {
+	joined := strings.Join(args, " ")
+	switch name {
+	case "docker":
+		switch {
+		case strings.Contains(joined, "DockerRootDir"):
+			return []byte("/var/lib/docker\n"), nil
+		case strings.Contains(joined, ".Runtimes"):
+			return []byte("{}\n"), nil
+		default:
+			return []byte("iptables\n"), nil
+		}
+	case "sysbox-runc":
+		return []byte("sysbox-runc version 0.7.2\ncommit: abc123\n"), nil
+	case "stat", "findmnt":
+		return []byte("ext4\n"), nil
+	case "xfs_info":
+		return []byte("meta-data=/dev/sda1 isize=512 agcount=4, agsize=6553600 blks\nnaming   =version 2 bsize=4096 ascii-ci=0, ftype=1\n"), nil
+	case "systemctl":
+		return []byte("inactive\n"), errors.New("exit status 3")
+	default:
+		return nil, errors.New("unexpected command: " + name + " " + joined)
+	}
+}
+
+func TestRunInvalidProfileAndUnsupportedGOOS(t *testing.T) {
+	r := Run(context.Background(), Options{
+		GOOS:           "linux",
+		RuntimeProfile: config.RuntimeProfile("podman"),
+		FS:             newReadyFakeFS(),
+		RunCmd:         readyRunner,
+		IsWSL:          func() bool { return false },
+	})
+	if r.OK {
+		t.Fatal("expected OK=false for invalid runtime profile")
+	}
+	c := findCheck(t, r, "runtime_profile")
+	if c.Status != StatusFail {
+		t.Fatalf("expected runtime_profile fail, got %+v", c)
+	}
+
+	rWin := Run(context.Background(), Options{
+		GOOS:   "windows",
+		FS:     newReadyFakeFS(),
+		RunCmd: readyRunner,
+		IsWSL:  func() bool { return false },
+	})
+	if rWin.OK {
+		t.Fatal("expected OK=false for unsupported GOOS windows")
+	}
+	h := findCheck(t, rWin, "host_os")
+	if h.Status != StatusFail {
+		t.Fatalf("expected host_os fail, got %+v", h)
+	}
+	if w := findCheck(t, rWin, "wsl_systemd"); w.Status != StatusSkip {
+		t.Fatalf("expected wsl_systemd skip on windows, got %+v", w)
+	}
+	if k := findCheck(t, rWin, "windows_keepalive_task"); k.Status != StatusSkip {
+		t.Fatalf("expected windows_keepalive_task skip on windows, got %+v", k)
+	}
+}
+
+func TestRunLinuxKataVZProfile(t *testing.T) {
+	fsys := newReadyFakeFS()
+	delete(fsys.files, DefaultKataConfigPaths[0])
+	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"kata-vz":{"runtimeType":"io.containerd.kata.v2"}}}`
+
+	r := Run(context.Background(), Options{
+		GOOS:           "linux",
+		RuntimeProfile: config.RuntimeKataVZ,
+		FS:             fsys,
+		RunCmd:         readyRunner,
+		IsWSL:          func() bool { return false },
+	})
+	if !r.OK {
+		t.Fatalf("expected OK=true for ready linux kata-vz, got %+v", r)
+	}
+	if c := findCheck(t, r, "wsl_systemd"); c.Status != StatusSkip {
+		t.Fatalf("expected wsl_systemd skip, got %+v", c)
+	}
+	if c := findCheck(t, r, "windows_keepalive_task"); c.Status != StatusSkip {
+		t.Fatalf("expected windows_keepalive_task skip, got %+v", c)
+	}
+	if c := findCheck(t, r, "kvm"); c.Status != StatusPass {
+		t.Fatalf("expected kvm pass, got %+v", c)
+	}
+	if c := findCheck(t, r, "docker_kata_runtime"); c.Status != StatusPass {
+		t.Fatalf("expected docker_kata_runtime pass, got %+v", c)
+	}
+	if c := findCheck(t, r, "firewall_prereqs"); c.Status != StatusPass {
+		t.Fatalf("expected firewall_prereqs pass, got %+v", c)
+	}
+
+	// Dragonball shim alone must fail kata-vz runtime check.
+	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"kata":{"runtimeType":"io.containerd.kata-rs.v2"}}}`
+	rFail := Run(context.Background(), Options{
+		GOOS:           "linux",
+		RuntimeProfile: config.RuntimeKataVZ,
+		FS:             fsys,
+		RunCmd:         readyRunner,
+		IsWSL:          func() bool { return false },
+	})
+	if rFail.OK {
+		t.Fatal("expected OK=false when kata-vz runtime is missing")
+	}
+	if c := findCheck(t, rFail, "docker_kata_runtime"); c.Status != StatusFail {
+		t.Fatalf("expected docker_kata_runtime fail, got %+v", c)
+	}
+}
+
+func TestRunLinuxSysboxAllReadyNonWSL(t *testing.T) {
+	t.Setenv("PIN_VAULT_WRAP", "")
+	r := Run(context.Background(), Options{
+		GOOS:           "linux",
+		RuntimeProfile: config.RuntimeSysbox,
+		FS:             newReadySysboxFS(),
+		RunCmd:         readySysboxRunner,
+		IsWSL:          func() bool { return false },
+	})
+	if !r.OK {
+		t.Fatalf("expected OK=true for ready linux sysbox, got %+v", r)
+	}
+	for _, skipName := range []string{"kvm", "wsl_systemd", "windows_keepalive_task"} {
+		if c := findCheck(t, r, skipName); c.Status != StatusSkip {
+			t.Fatalf("expected %s skip, got %+v", skipName, c)
+		}
+	}
+	for _, passName := range []string{"linux_kernel", "sysbox_version", "docker_sysbox_runtime", "docker_fs_ftype", "firewall_prereqs"} {
+		if c := findCheck(t, r, passName); c.Status != StatusPass {
+			t.Fatalf("expected %s pass, got %+v", passName, c)
+		}
+	}
+	if c := findCheck(t, r, "pin_vault_wrap"); c.Status != StatusInfo {
+		t.Fatalf("expected pin_vault_wrap info when empty, got %+v", c)
+	}
+}
+
+func TestRunLinuxSysboxKernelVersionChecks(t *testing.T) {
+	cases := []struct {
+		name       string
+		osrelease  string
+		unameOut   string
+		wantStatus Status
+	}{
+		{name: "exact_6_3_0", osrelease: "6.3.0\n", wantStatus: StatusPass},
+		{name: "newer_6_12_0", osrelease: "6.12.0-1-amd64\n", wantStatus: StatusPass},
+		{name: "major_7_0_0", osrelease: "7.0.0\n", wantStatus: StatusPass},
+		{name: "old_5_15_0", osrelease: "5.15.0-100-generic\n", wantStatus: StatusFail},
+		{name: "old_6_2_1", osrelease: "6.2.1\n", wantStatus: StatusFail},
+		{name: "uname_fallback_pass", unameOut: "6.6.10-cloud\n", wantStatus: StatusPass},
+		{name: "uname_fallback_fail", unameOut: "6.1.18\n", wantStatus: StatusFail},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PIN_VAULT_WRAP", "")
+			fsys := newReadySysboxFS()
+			if tc.osrelease != "" {
+				fsys.files["/proc/sys/kernel/osrelease"] = tc.osrelease
+			} else {
+				delete(fsys.files, "/proc/sys/kernel/osrelease")
+			}
+			r := Run(context.Background(), Options{
+				GOOS:           "linux",
+				RuntimeProfile: config.RuntimeSysbox,
+				FS:             fsys,
+				RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+					if name == "uname" {
+						return []byte(tc.unameOut), nil
+					}
+					return readySysboxRunner(ctx, name, args...)
+				},
+				IsWSL: func() bool { return false },
+			})
+			c := findCheck(t, r, "linux_kernel")
+			if c.Status != tc.wantStatus {
+				t.Fatalf("linux_kernel status = %s, want %s (%s)", c.Status, tc.wantStatus, c.Detail)
+			}
+			if tc.wantStatus == StatusFail && r.OK {
+				t.Fatal("expected Report.OK=false when linux_kernel fails")
+			}
+		})
+	}
+}
+
+func TestRunLinuxSysboxVersionChecks(t *testing.T) {
+	cases := []struct {
+		name       string
+		out        string
+		err        error
+		wantStatus Status
+	}{
+		{name: "exact_0_7_2", out: "sysbox-runc version 0.7.2\n", wantStatus: StatusPass},
+		{name: "newer_0_8_0", out: "sysbox-runc version 0.8.0\n", wantStatus: StatusPass},
+		{name: "old_0_6_4", out: "sysbox-runc version 0.6.4\n", wantStatus: StatusFail},
+		{name: "old_0_7_1", out: "sysbox-runc version 0.7.1\n", wantStatus: StatusFail},
+		{name: "missing_binary", err: errors.New("executable file not found"), wantStatus: StatusFail},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PIN_VAULT_WRAP", "")
+			r := Run(context.Background(), Options{
+				GOOS:           "linux",
+				RuntimeProfile: config.RuntimeSysbox,
+				FS:             newReadySysboxFS(),
+				RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+					if name == "sysbox-runc" {
+						return []byte(tc.out), tc.err
+					}
+					return readySysboxRunner(ctx, name, args...)
+				},
+				IsWSL: func() bool { return false },
+			})
+			c := findCheck(t, r, "sysbox_version")
+			if c.Status != tc.wantStatus {
+				t.Fatalf("sysbox_version status = %s, want %s (%s)", c.Status, tc.wantStatus, c.Detail)
+			}
+		})
+	}
+}
+
+func TestRunLinuxSysboxDockerRuntimeChecks(t *testing.T) {
+	t.Run("fallback_to_docker_info", func(t *testing.T) {
+		t.Setenv("PIN_VAULT_WRAP", "")
+		fsys := newReadySysboxFS()
+		fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"runc":{}}}`
+		r := Run(context.Background(), Options{
+			GOOS:           "linux",
+			RuntimeProfile: config.RuntimeSysbox,
+			FS:             fsys,
+			RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if name == "docker" && strings.Contains(strings.Join(args, " "), ".Runtimes") {
+					return []byte(`{"sysbox-runc":{"path":"/usr/bin/sysbox-runc"}}`), nil
+				}
+				return readySysboxRunner(ctx, name, args...)
+			},
+			IsWSL: func() bool { return false },
+		})
+		if c := findCheck(t, r, "docker_sysbox_runtime"); c.Status != StatusPass {
+			t.Fatalf("expected docker_sysbox_runtime pass via docker info, got %+v", c)
+		}
+	})
+
+	t.Run("missing_in_both", func(t *testing.T) {
+		t.Setenv("PIN_VAULT_WRAP", "")
+		fsys := newReadySysboxFS()
+		fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"runc":{}}}`
+		r := Run(context.Background(), Options{
+			GOOS:           "linux",
+			RuntimeProfile: config.RuntimeSysbox,
+			FS:             fsys,
+			RunCmd:         readySysboxRunner,
+			IsWSL:          func() bool { return false },
+		})
+		if r.OK {
+			t.Fatal("expected OK=false when sysbox-runc runtime is missing")
+		}
+		if c := findCheck(t, r, "docker_sysbox_runtime"); c.Status != StatusFail {
+			t.Fatalf("expected docker_sysbox_runtime fail, got %+v", c)
+		}
+	})
+}
+
+func TestRunLinuxSysboxDockerFSFtypeChecks(t *testing.T) {
+	cases := []struct {
+		name       string
+		fsType     string
+		xfsOut     string
+		xfsErr     error
+		wantStatus Status
+		wantHint   string
+	}{
+		{name: "ext4", fsType: "ext4", wantStatus: StatusPass},
+		{name: "btrfs", fsType: "btrfs", wantStatus: StatusPass},
+		{name: "zfs", fsType: "zfs", wantStatus: StatusPass},
+		{
+			name:       "xfs_ftype_1",
+			fsType:     "xfs",
+			xfsOut:     "meta-data=/dev/nvme0n1p1 isize=512\nnaming   =version 2 bsize=4096 ascii-ci=0, ftype=1\n",
+			wantStatus: StatusPass,
+		},
+		{
+			name:       "xfs_ftype_0",
+			fsType:     "xfs",
+			xfsOut:     "meta-data=/dev/nvme0n1p1 isize=512\nnaming   =version 2 bsize=4096 ascii-ci=0, ftype=0\n",
+			wantStatus: StatusFail,
+			wantHint:   "mkfs.xfs -n ftype=1",
+		},
+		{
+			name:       "xfs_missing_xfs_info",
+			fsType:     "xfs",
+			xfsErr:     errors.New("executable file not found"),
+			wantStatus: StatusFail,
+			wantHint:   "xfsprogs",
+		},
+		{name: "unsupported_nfs", fsType: "nfs", wantStatus: StatusFail},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PIN_VAULT_WRAP", "")
+			fsys := newReadySysboxFS()
+			delete(fsys.stats, "/var/lib/docker")
+			var probedDir string
+
+			r := Run(context.Background(), Options{
+				GOOS:           "linux",
+				RuntimeProfile: config.RuntimeSysbox,
+				DockerDataRoot: "/var/lib/docker/missing/subdir",
+				FS:             fsys,
+				RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+					switch name {
+					case "stat", "findmnt":
+						if len(args) > 0 {
+							probedDir = args[len(args)-1]
+						}
+						return []byte(tc.fsType + "\n"), nil
+					case "xfs_info":
+						return []byte(tc.xfsOut), tc.xfsErr
+					default:
+						return readySysboxRunner(ctx, name, args...)
+					}
+				},
+				IsWSL: func() bool { return false },
+			})
+			if probedDir != "/var/lib" {
+				t.Fatalf("probed ancestor dir = %q, want /var/lib", probedDir)
+			}
+			c := findCheck(t, r, "docker_fs_ftype")
+			if c.Status != tc.wantStatus {
+				t.Fatalf("docker_fs_ftype status = %s, want %s (%s)", c.Status, tc.wantStatus, c.Detail)
+			}
+			if tc.wantHint != "" && !strings.Contains(c.Remediation+" "+c.Detail, tc.wantHint) {
+				t.Fatalf("expected hint %q in %+v", tc.wantHint, c)
+			}
+		})
+	}
+}
+
+func TestRunLinuxSysboxPinVaultWrapChecks(t *testing.T) {
+	cases := []struct {
+		name       string
+		pinWrap    string
+		envWrap    string
+		wantStatus Status
+		wantOK     bool
+	}{
+		{name: "empty_info", wantStatus: StatusInfo, wantOK: true},
+		{name: "executable_file_pass", pinWrap: "/usr/local/bin/pin-vault-wrap", wantStatus: StatusPass, wantOK: true},
+		{name: "env_executable_pass", envWrap: "/usr/local/bin/pin-vault-wrap", wantStatus: StatusPass, wantOK: true},
+		{name: "directory_fail", pinWrap: "/usr/local/bin", wantStatus: StatusFail, wantOK: false},
+		{name: "missing_fail", pinWrap: "/usr/local/bin/missing-wrap", wantStatus: StatusFail, wantOK: false},
+		{name: "non_executable_fail", pinWrap: "/usr/local/bin/nonexec-wrap", wantStatus: StatusFail, wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PIN_VAULT_WRAP", tc.envWrap)
+			fsys := newReadySysboxFS()
+			fsys.stats["/usr/local/bin"] = fakeFileInfo{name: "bin", dir: true, mode: 0o755}
+			fsys.stats["/usr/local/bin/pin-vault-wrap"] = fakeFileInfo{name: "pin-vault-wrap", mode: 0o755}
+			fsys.stats["/usr/local/bin/nonexec-wrap"] = fakeFileInfo{name: "nonexec-wrap", mode: 0o644}
+
+			r := Run(context.Background(), Options{
+				GOOS:           "linux",
+				RuntimeProfile: config.RuntimeSysbox,
+				PinVaultWrap:   tc.pinWrap,
+				FS:             fsys,
+				RunCmd:         readySysboxRunner,
+				IsWSL:          func() bool { return false },
+			})
+			c := findCheck(t, r, "pin_vault_wrap")
+			if c.Status != tc.wantStatus {
+				t.Fatalf("pin_vault_wrap status = %s, want %s (%s)", c.Status, tc.wantStatus, c.Detail)
+			}
+			if r.OK != tc.wantOK {
+				t.Fatalf("Report.OK = %v, want %v", r.OK, tc.wantOK)
+			}
+		})
 	}
 }
