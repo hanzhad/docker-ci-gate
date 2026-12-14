@@ -42,6 +42,11 @@ func EvacuateCgroupsAt(_ string) error {
 	return errors.New("ci-pod-init requires Linux")
 }
 
+// EvacuateCgroupsForProfile is only supported on Linux pods.
+func EvacuateCgroupsForProfile(_ string) error {
+	return errors.New("ci-pod-init requires Linux")
+}
+
 // RunnerCredential returns nil on non-Linux hosts.
 func RunnerCredential(_, _ int) *syscall.SysProcAttr {
 	return nil

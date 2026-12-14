@@ -11,24 +11,81 @@ import (
 	"syscall"
 )
 
-// Run performs linear Kata micro-VM preparation under tini PID 1, opens the lazy
+// PrepareRuntime prepares pod filesystems, seed overlays, and cgroups for the configured profile.
+var PrepareRuntime = defaultPrepareRuntime
+
+// EnsureEphemeralDir creates cfg.EphemeralDir without mounting an ext4 loopback image.
+func EnsureEphemeralDir(cfg PodConfig) error {
+	if err := os.MkdirAll(cfg.EphemeralDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir ephemeral dir: %w", err)
+	}
+	return nil
+}
+
+func validateRuntimeProfile(profile string) error {
+	switch profile {
+	case "", "kata-dragonball", "kata-vz", "sysbox":
+		return nil
+	default:
+		return fmt.Errorf("unknown runtime profile %q", profile)
+	}
+}
+
+func defaultPrepareRuntime(_ context.Context, cfg PodConfig) error {
+	return prepareRuntimeWith(
+		cfg,
+		PrepareKataFS,
+		SetupEphemeralExt4,
+		EnsureEphemeralDir,
+		MountSeedOverlays,
+		EvacuateCgroupsForProfile,
+	)
+}
+
+func prepareRuntimeWith(
+	cfg PodConfig,
+	prepareKataFS func() error,
+	setupEphemeralExt4 func(PodConfig) error,
+	ensureEphemeralDir func(PodConfig) error,
+	mountSeedOverlays func(PodConfig) error,
+	evacuateCgroups func(string) error,
+) error {
+	if err := validateRuntimeProfile(cfg.RuntimeProfile); err != nil {
+		return err
+	}
+	if cfg.RuntimeProfile == "sysbox" {
+		if err := ensureEphemeralDir(cfg); err != nil {
+			return fmt.Errorf("ensure ephemeral dir: %w", err)
+		}
+	} else {
+		if err := prepareKataFS(); err != nil {
+			return fmt.Errorf("prepare kata fs: %w", err)
+		}
+		if err := setupEphemeralExt4(cfg); err != nil {
+			return fmt.Errorf("setup ephemeral ext4: %w", err)
+		}
+	}
+	if err := mountSeedOverlays(cfg); err != nil {
+		return fmt.Errorf("mount seed overlays: %w", err)
+	}
+	if err := evacuateCgroups(cfg.RuntimeProfile); err != nil {
+		return fmt.Errorf("evacuate cgroups: %w", err)
+	}
+	return nil
+}
+
+// Run prepares the runner pod under tini PID 1, opens the lazy
 // docker.sock proxy, and runs Runner.Listener as the unprivileged runner user.
 func Run(ctx context.Context, cfg PodConfig) error {
 	if strings.TrimSpace(cfg.JITConfig) == "" {
 		return errors.New("JITCONFIG must not be empty")
 	}
+	if err := validateRuntimeProfile(cfg.RuntimeProfile); err != nil {
+		return err
+	}
 
-	if err := PrepareKataFS(); err != nil {
-		return fmt.Errorf("prepare kata fs: %w", err)
-	}
-	if err := SetupEphemeralExt4(cfg); err != nil {
-		return fmt.Errorf("setup ephemeral ext4: %w", err)
-	}
-	if err := MountSeedOverlays(cfg); err != nil {
-		return fmt.Errorf("mount seed overlays: %w", err)
-	}
-	if err := EvacuateCgroups(); err != nil {
-		return fmt.Errorf("evacuate cgroups: %w", err)
+	if err := PrepareRuntime(ctx, cfg); err != nil {
+		return err
 	}
 	if err := WriteProxyConfigs(cfg); err != nil {
 		return fmt.Errorf("write proxy configs: %w", err)

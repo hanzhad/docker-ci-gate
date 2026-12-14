@@ -4,8 +4,11 @@ package podinit
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -233,6 +236,349 @@ func TestAllocFreeLoopDeviceWith(t *testing.T) {
 		)
 		if err == nil {
 			t.Fatalf("expected error for negative loop index")
+		}
+	})
+}
+
+func TestEvacuateCgroupsForProfile(t *testing.T) {
+	setupCgroupFixture := func(t *testing.T, procContent string, withControllers bool) (string, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		cgRoot := filepath.Join(tmp, "cgroup")
+		if err := os.MkdirAll(cgRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if withControllers {
+			if err := os.WriteFile(filepath.Join(cgRoot, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		procPath := filepath.Join(tmp, "proc_self_cgroup")
+		if procContent != "" {
+			if err := os.WriteFile(procPath, []byte(procContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return cgRoot, procPath
+	}
+
+	subtreeErr := func(errno syscall.Errno) error {
+		return fmt.Errorf("enable cgroup controllers [+cpu]: %w", errno)
+	}
+
+	t.Run("kata-profiles-propagate-all-errors", func(t *testing.T) {
+		cgRoot, procPath := setupCgroupFixture(t, "0::/\n", true)
+		for _, profile := range []string{"", "kata-dragonball", "kata-vz"} {
+			if err := evacuateCgroupsForProfileWith(profile, cgRoot, procPath, func(string) error { return nil }); err != nil {
+				t.Fatalf("profile %q unexpected error on nil evacuate: %v", profile, err)
+			}
+			for _, errno := range []syscall.Errno{syscall.EROFS, syscall.EPERM} {
+				err := evacuateCgroupsForProfileWith(profile, cgRoot, procPath, func(string) error {
+					return subtreeErr(errno)
+				})
+				if !errors.Is(err, errno) {
+					t.Fatalf("profile %q expected %v to fail, got: %v", profile, errno, err)
+				}
+			}
+		}
+	})
+
+	t.Run("sysbox-tolerates-EROFS-and-EPERM-when-isolated", func(t *testing.T) {
+		cgRoot, procPath := setupCgroupFixture(t, "0::/\n", true)
+		for _, errno := range []syscall.Errno{syscall.EROFS, syscall.EPERM} {
+			err := evacuateCgroupsForProfileWith("sysbox", cgRoot, procPath, func(string) error {
+				return subtreeErr(errno)
+			})
+			if err != nil {
+				t.Fatalf("sysbox isolated expected %v on subtree_control to be tolerated, got: %v", errno, err)
+			}
+		}
+	})
+
+	t.Run("sysbox-fails-when-not-root-cgroup-namespace", func(t *testing.T) {
+		for _, procVal := range []string{"0::/docker/12345\n", "1:name=systemd:/\n0::/user.slice\n", ""} {
+			cgRoot, procPath := setupCgroupFixture(t, procVal, true)
+			for _, errno := range []syscall.Errno{syscall.EROFS, syscall.EPERM} {
+				err := evacuateCgroupsForProfileWith("sysbox", cgRoot, procPath, func(string) error {
+					return subtreeErr(errno)
+				})
+				if err == nil {
+					t.Fatalf("sysbox with proc=%q expected %v to fail", procVal, errno)
+				}
+			}
+		}
+	})
+
+	t.Run("sysbox-fails-when-controllers-file-missing", func(t *testing.T) {
+		cgRoot, procPath := setupCgroupFixture(t, "0::/\n", false)
+		err := evacuateCgroupsForProfileWith("sysbox", cgRoot, procPath, func(string) error {
+			return subtreeErr(syscall.EROFS)
+		})
+		if err == nil {
+			t.Fatalf("sysbox without cgroup.controllers expected error")
+		}
+	})
+
+	t.Run("sysbox-fails-on-other-errnos-or-non-subtree-errors", func(t *testing.T) {
+		cgRoot, procPath := setupCgroupFixture(t, "0::/\n", true)
+		if err := evacuateCgroupsForProfileWith("sysbox", cgRoot, procPath, func(string) error {
+			return subtreeErr(syscall.EACCES)
+		}); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("sysbox expected EACCES to fail, got: %v", err)
+		}
+		if err := evacuateCgroupsForProfileWith("sysbox", cgRoot, procPath, func(root string) error {
+			return fmt.Errorf("mkdir %s/runner: %w", root, syscall.EPERM)
+		}); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("sysbox expected mkdir EPERM to fail, got: %v", err)
+		}
+	})
+}
+
+func TestMountSeedOverlaysProfileScoping(t *testing.T) {
+	setupSeedConfig := func(t *testing.T, profile string) PodConfig {
+		t.Helper()
+		tmp := t.TempDir()
+		seedDir := filepath.Join(tmp, "seed")
+		nodeBin := filepath.Join(seedDir, "toolcache", "node", "bin")
+		npmLib := filepath.Join(seedDir, "toolcache", "node", "lib", "node_modules", "npm", "bin")
+		pwDir := filepath.Join(seedDir, "ms-playwright", "chromium")
+		for _, dir := range []string{nodeBin, npmLib, pwDir} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(nodeBin, "node"), []byte("node-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(npmLib, "npm-cli.js"), []byte("npm-cli"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(npmLib, "npx-cli.js"), []byte("npx-cli"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../lib/node_modules/npm/bin/npm-cli.js", filepath.Join(nodeBin, "npm")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../lib/node_modules/npm/bin/npx-cli.js", filepath.Join(nodeBin, "npx")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pwDir, "chrome"), []byte("chrome-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return PodConfig{
+			RuntimeProfile: profile,
+			SeedDir:        seedDir,
+			EphemeralDir:   filepath.Join(tmp, "ephemeral"),
+			ToolcacheDir:   filepath.Join(tmp, "opt", "hostedtoolcache"),
+			PlaywrightDir:  filepath.Join(tmp, "opt", "ms-playwright"),
+			RunnerUID:      os.Getuid(),
+			RunnerGID:      os.Getgid(),
+		}
+	}
+
+	realRunCmd := func(name string, args ...string) ([]byte, error) {
+		return exec.Command(name, args...).CombinedOutput()
+	}
+
+	for _, profile := range []string{"", "kata-dragonball", "kata-vz"} {
+		t.Run("kata-fails-fast-without-retry-"+profile, func(t *testing.T) {
+			for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EINVAL} {
+				cfg := setupSeedConfig(t, profile)
+				var mountOpts []string
+				var cmdCalls int
+				err := mountSeedOverlaysWith(
+					cfg,
+					func(_, _, _ string, _ uintptr, data string) error {
+						mountOpts = append(mountOpts, data)
+						return errno
+					},
+					func(name string, args ...string) ([]byte, error) {
+						cmdCalls++
+						return realRunCmd(name, args...)
+					},
+				)
+				if !errors.Is(err, errno) {
+					t.Fatalf("profile %q errno %v: got err=%v", profile, errno, err)
+				}
+				if len(mountOpts) != 1 {
+					t.Fatalf("profile %q expected 1 mount attempt (no retry), got %d (%v)", profile, len(mountOpts), mountOpts)
+				}
+				if strings.HasPrefix(mountOpts[0], "userxattr,") {
+					t.Fatalf("profile %q must not use userxattr,: %q", profile, mountOpts[0])
+				}
+				if cmdCalls != 0 {
+					t.Fatalf("profile %q must not invoke copy fallback, got %d command calls", profile, cmdCalls)
+				}
+			}
+		})
+	}
+
+	t.Run("sysbox-retries-with-userxattr-on-EPERM-or-EINVAL", func(t *testing.T) {
+		for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EINVAL} {
+			cfg := setupSeedConfig(t, "sysbox")
+			optsByTarget := map[string][]string{}
+			var cmdCalls int
+			err := mountSeedOverlaysWith(
+				cfg,
+				func(_, target, _ string, _ uintptr, data string) error {
+					optsByTarget[target] = append(optsByTarget[target], data)
+					if len(optsByTarget[target]) == 1 {
+						return errno
+					}
+					return nil
+				},
+				func(name string, args ...string) ([]byte, error) {
+					cmdCalls++
+					return realRunCmd(name, args...)
+				},
+			)
+			if err != nil {
+				t.Fatalf("sysbox %v retry error = %v", errno, err)
+			}
+			if cmdCalls != 0 {
+				t.Fatalf("expected 0 copy fallback calls when userxattr succeeds, got %d", cmdCalls)
+			}
+			for _, target := range []string{cfg.ToolcacheDir, cfg.PlaywrightDir} {
+				attempts := optsByTarget[target]
+				if len(attempts) != 2 {
+					t.Fatalf("target %q expected 2 mount attempts, got %v", target, attempts)
+				}
+				if strings.HasPrefix(attempts[0], "userxattr,") {
+					t.Fatalf("first attempt should not have userxattr,: %q", attempts[0])
+				}
+				if !strings.HasPrefix(attempts[1], "userxattr,") {
+					t.Fatalf("second attempt must prepend userxattr,: %q", attempts[1])
+				}
+			}
+		}
+	})
+
+	t.Run("sysbox-does-not-retry-non-EPERM-EINVAL", func(t *testing.T) {
+		cfg := setupSeedConfig(t, "sysbox")
+		var mountCalls int
+		err := mountSeedOverlaysWith(
+			cfg,
+			func(_, _, _ string, _ uintptr, _ string) error {
+				mountCalls++
+				return syscall.ENOENT
+			},
+			realRunCmd,
+		)
+		if !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("expected ENOENT, got %v", err)
+		}
+		if mountCalls != 1 {
+			t.Fatalf("expected 1 mount call on ENOENT, got %d", mountCalls)
+		}
+	})
+
+	t.Run("sysbox-does-not-copy-when-userxattr-returns-EINVAL", func(t *testing.T) {
+		cfg := setupSeedConfig(t, "sysbox")
+		var mountCalls int
+		var cmdCalls int
+		err := mountSeedOverlaysWith(
+			cfg,
+			func(_, _, _ string, _ uintptr, data string) error {
+				mountCalls++
+				if strings.HasPrefix(data, "userxattr,") {
+					return syscall.EINVAL
+				}
+				return syscall.EPERM
+			},
+			func(name string, args ...string) ([]byte, error) {
+				cmdCalls++
+				return realRunCmd(name, args...)
+			},
+		)
+		if !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("expected EINVAL, got %v", err)
+		}
+		if mountCalls != 2 {
+			t.Fatalf("expected 2 mount calls, got %d", mountCalls)
+		}
+		if cmdCalls != 0 {
+			t.Fatalf("expected 0 copy fallback calls on EINVAL, got %d", cmdCalls)
+		}
+	})
+
+	t.Run("sysbox-copy-fallback-preserves-symlinks-on-persistent-EPERM", func(t *testing.T) {
+		cfg := setupSeedConfig(t, "sysbox")
+		var mountOpts []string
+		var cmds []string
+		err := mountSeedOverlaysWith(
+			cfg,
+			func(_, _, _ string, _ uintptr, data string) error {
+				mountOpts = append(mountOpts, data)
+				return syscall.EPERM
+			},
+			func(name string, args ...string) ([]byte, error) {
+				cmds = append(cmds, name+" "+strings.Join(args, " "))
+				return realRunCmd(name, args...)
+			},
+		)
+		if err != nil {
+			t.Fatalf("sysbox fallback error = %v", err)
+		}
+		if len(mountOpts) != 4 {
+			t.Fatalf("expected 4 mount attempts (2 per overlay dir), got %d: %v", len(mountOpts), mountOpts)
+		}
+		hasCP := false
+		hasChown := false
+		for _, c := range cmds {
+			if strings.HasPrefix(c, "cp -a ") {
+				hasCP = true
+			}
+			if strings.HasPrefix(c, "chown -R ") {
+				hasChown = true
+			}
+		}
+		if !hasCP || !hasChown {
+			t.Fatalf("expected cp -a and chown -R commands, got %v", cmds)
+		}
+
+		nodeData, err := os.ReadFile(filepath.Join(cfg.ToolcacheDir, "node", "bin", "node"))
+		if err != nil || string(nodeData) != "node-bin" {
+			t.Fatalf("copied node binary = %q, err=%v", string(nodeData), err)
+		}
+		chromeData, err := os.ReadFile(filepath.Join(cfg.PlaywrightDir, "chromium", "chrome"))
+		if err != nil || string(chromeData) != "chrome-bin" {
+			t.Fatalf("copied chrome binary = %q, err=%v", string(chromeData), err)
+		}
+		for _, linkCase := range []struct {
+			name string
+			want string
+		}{
+			{"npm", "../lib/node_modules/npm/bin/npm-cli.js"},
+			{"npx", "../lib/node_modules/npm/bin/npx-cli.js"},
+		} {
+			dst := filepath.Join(cfg.ToolcacheDir, "node", "bin", linkCase.name)
+			info, err := os.Lstat(dst)
+			if err != nil {
+				t.Fatalf("Lstat(%q) error = %v", dst, err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("%q was dereferenced instead of preserved as symlink", dst)
+			}
+			target, err := os.Readlink(dst)
+			if err != nil || target != linkCase.want {
+				t.Fatalf("Readlink(%q) = (%q, %v), want %q", dst, target, err, linkCase.want)
+			}
+		}
+	})
+
+	t.Run("sysbox-propagates-copy-fallback-error", func(t *testing.T) {
+		cfg := setupSeedConfig(t, "sysbox")
+		err := mountSeedOverlaysWith(
+			cfg,
+			func(_, _, _ string, _ uintptr, _ string) error {
+				return syscall.EPERM
+			},
+			func(string, ...string) ([]byte, error) {
+				return []byte("cp failed"), errors.New("exit status 1")
+			},
+		)
+		if err == nil {
+			t.Fatalf("expected error when copy fallback fails")
 		}
 	})
 }

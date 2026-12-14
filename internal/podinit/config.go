@@ -26,8 +26,9 @@ const (
 	DefaultRunnerBin         = "/home/runner/actions-runner/bin/Runner.Listener"
 )
 
-// PodConfig holds runtime settings for ci-pod-init inside a Kata micro-VM.
+// PodConfig holds runtime settings for ci-pod-init inside a runner pod.
 type PodConfig struct {
+	RuntimeProfile    string
 	EgressProxy       string
 	RegistryMirror    string
 	NoProxy           string
@@ -66,7 +67,12 @@ func ConfigFromEnv(getenv func(string) string) PodConfig {
 	if noProxy == "" {
 		noProxy = DefaultNoProxy
 	}
+	runtimeProfile := strings.TrimSpace(getenv("CI_RUNTIME_PROFILE"))
+	if runtimeProfile == "" {
+		runtimeProfile = "kata-dragonball"
+	}
 	return PodConfig{
+		RuntimeProfile:    runtimeProfile,
 		EgressProxy:       strings.TrimSpace(getenv("CI_EGRESS_PROXY")),
 		RegistryMirror:    strings.TrimSpace(getenv("CI_REGISTRY_MIRROR")),
 		NoProxy:           noProxy,

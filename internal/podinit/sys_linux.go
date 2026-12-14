@@ -188,6 +188,16 @@ func SetupEphemeralExt4(cfg PodConfig) error {
 // MountSeedOverlays mounts /mnt/seed:ro subdirectories onto /opt/hostedtoolcache and
 // /opt/ms-playwright via overlayfs with writable upperdirs on /mnt/ephemeral.
 func MountSeedOverlays(cfg PodConfig) error {
+	return mountSeedOverlaysWith(cfg, syscall.Mount, func(name string, args ...string) ([]byte, error) {
+		return exec.Command(name, args...).CombinedOutput()
+	})
+}
+
+func mountSeedOverlaysWith(
+	cfg PodConfig,
+	mountFn func(source, target, fstype string, flags uintptr, data string) error,
+	runCmd func(name string, args ...string) ([]byte, error),
+) error {
 	overlays := []struct {
 		name  string
 		lower string
@@ -209,8 +219,30 @@ func MountSeedOverlays(cfg PodConfig) error {
 		}
 		_ = os.Chown(upper, cfg.RunnerUID, cfg.RunnerGID)
 		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", ov.lower, upper, work)
-		if err := syscall.Mount("overlay", ov.mount, "overlay", 0, opts); err != nil {
+		err := mountFn("overlay", ov.mount, "overlay", 0, opts)
+		if err == nil {
+			continue
+		}
+		if cfg.RuntimeProfile != "sysbox" {
 			return fmt.Errorf("mount overlay %s: %w", ov.mount, err)
+		}
+		if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EINVAL) {
+			return fmt.Errorf("mount overlay %s: %w", ov.mount, err)
+		}
+		retryErr := mountFn("overlay", ov.mount, "overlay", 0, "userxattr,"+opts)
+		if retryErr == nil {
+			continue
+		}
+		if !errors.Is(retryErr, syscall.EPERM) {
+			return fmt.Errorf("mount overlay %s (userxattr): %w", ov.mount, retryErr)
+		}
+		src := strings.TrimRight(ov.lower, "/") + "/."
+		if out, cpErr := runCmd("cp", "-a", src, ov.mount); cpErr != nil {
+			return fmt.Errorf("copy seed %s to %s: %w (%s)", ov.lower, ov.mount, cpErr, strings.TrimSpace(string(out)))
+		}
+		owner := fmt.Sprintf("%d:%d", cfg.RunnerUID, cfg.RunnerGID)
+		if out, chownErr := runCmd("chown", "-R", owner, ov.mount); chownErr != nil {
+			return fmt.Errorf("chown seed %s: %w (%s)", ov.mount, chownErr, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil
@@ -220,6 +252,62 @@ func MountSeedOverlays(cfg PodConfig) error {
 // and enables controllers in cgroup.subtree_control for inner dockerd.
 func EvacuateCgroups() error {
 	return EvacuateCgroupsAt("/sys/fs/cgroup")
+}
+
+// EvacuateCgroupsForProfile moves cgroup processes and enables controllers for profile.
+// When profile is sysbox, EROFS or EPERM on cgroup.subtree_control is tolerated only
+// inside an isolated root cgroup v2 namespace with cgroup.controllers present.
+func EvacuateCgroupsForProfile(profile string) error {
+	return evacuateCgroupsForProfileWith(profile, "/sys/fs/cgroup", "/proc/self/cgroup", EvacuateCgroupsAt)
+}
+
+func evacuateCgroupsForProfileWith(
+	profile string,
+	cgroupRoot string,
+	procSelfCgroupPath string,
+	evacuate func(string) error,
+) error {
+	err := evacuate(cgroupRoot)
+	if err == nil {
+		return nil
+	}
+	if profile != "sysbox" {
+		return err
+	}
+	if !errors.Is(err, syscall.EROFS) && !errors.Is(err, syscall.EPERM) {
+		return err
+	}
+	if !strings.Contains(err.Error(), "enable cgroup controllers") && !strings.Contains(err.Error(), "cgroup.subtree_control") {
+		return err
+	}
+	if !isIsolatedRootCgroupV2(cgroupRoot, procSelfCgroupPath) {
+		return err
+	}
+	return nil
+}
+
+func isIsolatedRootCgroupV2(cgroupRoot, procSelfCgroupPath string) bool {
+	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(procSelfCgroupPath)
+	if err != nil {
+		return false
+	}
+	hasRootV2 := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "0::") {
+			if trimmed != "0::/" {
+				return false
+			}
+			hasRootV2 = true
+		}
+	}
+	return hasRootV2
 }
 
 // EvacuateCgroupsAt moves processes in root/cgroup.procs into root/runner

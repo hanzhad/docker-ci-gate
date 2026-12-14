@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestDefaultConfigValues(t *testing.T) {
@@ -440,6 +442,121 @@ func TestConfigPackageHasNoExcludedTerms(t *testing.T) {
 			if strings.Contains(text, term) {
 				t.Fatalf("%s unexpectedly contains excluded term %q", name, term)
 			}
+		}
+	}
+}
+
+func TestRuntimeProfileConstantsAndMethods(t *testing.T) {
+	if RuntimeKataDragonball != "kata-dragonball" {
+		t.Fatalf("RuntimeKataDragonball = %q, want kata-dragonball", RuntimeKataDragonball)
+	}
+	if RuntimeKataVZ != "kata-vz" {
+		t.Fatalf("RuntimeKataVZ = %q, want kata-vz", RuntimeKataVZ)
+	}
+	if RuntimeSysbox != "sysbox" {
+		t.Fatalf("RuntimeSysbox = %q, want sysbox", RuntimeSysbox)
+	}
+	if OCIRuntimeKataDragonball != "io.containerd.kata-rs.v2" {
+		t.Fatalf("OCIRuntimeKataDragonball = %q", OCIRuntimeKataDragonball)
+	}
+	if OCIRuntimeKataVZ != "io.containerd.kata.v2" {
+		t.Fatalf("OCIRuntimeKataVZ = %q", OCIRuntimeKataVZ)
+	}
+	if OCIRuntimeSysbox != "sysbox-runc" {
+		t.Fatalf("OCIRuntimeSysbox = %q", OCIRuntimeSysbox)
+	}
+
+	def := DefaultConfig()
+	if def.RuntimeProfile != RuntimeKataDragonball {
+		t.Fatalf("DefaultConfig().RuntimeProfile = %q, want %q", def.RuntimeProfile, RuntimeKataDragonball)
+	}
+	if got := def.EffectiveRuntimeProfile(); got != RuntimeKataDragonball {
+		t.Fatalf("DefaultConfig().EffectiveRuntimeProfile() = %q, want %q", got, RuntimeKataDragonball)
+	}
+
+	cases := []struct {
+		profile   RuntimeProfile
+		wantValid bool
+		wantOCI   string
+		wantEff   RuntimeProfile
+	}{
+		{"", false, OCIRuntimeKataDragonball, RuntimeKataDragonball},
+		{RuntimeKataDragonball, true, OCIRuntimeKataDragonball, RuntimeKataDragonball},
+		{RuntimeKataVZ, true, OCIRuntimeKataVZ, RuntimeKataVZ},
+		{RuntimeSysbox, true, OCIRuntimeSysbox, RuntimeSysbox},
+		{RuntimeProfile("runc"), false, "", RuntimeProfile("runc")},
+		{RuntimeProfile("kata-qemu"), false, "", RuntimeProfile("kata-qemu")},
+	}
+	for _, tc := range cases {
+		if got := tc.profile.IsValid(); got != tc.wantValid {
+			t.Errorf("RuntimeProfile(%q).IsValid() = %v, want %v", tc.profile, got, tc.wantValid)
+		}
+		if tc.wantOCI != "" {
+			if got := tc.profile.OCIRuntime(); got != tc.wantOCI {
+				t.Errorf("RuntimeProfile(%q).OCIRuntime() = %q, want %q", tc.profile, got, tc.wantOCI)
+			}
+		}
+		cfg := Config{RuntimeProfile: tc.profile}
+		if got := cfg.EffectiveRuntimeProfile(); got != tc.wantEff {
+			t.Errorf("Config{RuntimeProfile:%q}.EffectiveRuntimeProfile() = %q, want %q", tc.profile, got, tc.wantEff)
+		}
+	}
+}
+
+func TestRuntimeProfileYAMLRoundTripAndValidation(t *testing.T) {
+	// Omitting runtime_profile preserves default kata-dragonball.
+	omitted, err := Parse([]byte("host_tag: testbox\n"))
+	if err != nil {
+		t.Fatalf("Parse(omitted) error = %v", err)
+	}
+	if omitted.RuntimeProfile != RuntimeKataDragonball {
+		t.Fatalf("omitted RuntimeProfile = %q, want %q", omitted.RuntimeProfile, RuntimeKataDragonball)
+	}
+
+	for _, profile := range []RuntimeProfile{RuntimeKataDragonball, RuntimeKataVZ, RuntimeSysbox} {
+		t.Run(string(profile), func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.RuntimeProfile = profile
+			raw, err := yaml.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("yaml.Marshal() error = %v", err)
+			}
+			if !strings.Contains(string(raw), "runtime_profile: "+string(profile)) {
+				t.Fatalf("marshaled YAML missing runtime_profile %q:\n%s", profile, string(raw))
+			}
+
+			parsed, err := Parse(raw)
+			if err != nil {
+				t.Fatalf("Parse(round-trip) error = %v", err)
+			}
+			if parsed.RuntimeProfile != profile {
+				t.Fatalf("round-trip RuntimeProfile = %q, want %q", parsed.RuntimeProfile, profile)
+			}
+			if parsed.EffectiveRuntimeProfile() != profile {
+				t.Fatalf("EffectiveRuntimeProfile() = %q, want %q", parsed.EffectiveRuntimeProfile(), profile)
+			}
+		})
+	}
+
+	// Empty RuntimeProfile on Config validates and defaults via EffectiveRuntimeProfile.
+	emptyProfileCfg := DefaultConfig()
+	emptyProfileCfg.RuntimeProfile = ""
+	if err := emptyProfileCfg.Validate(); err != nil {
+		t.Fatalf("Validate() with empty RuntimeProfile error = %v", err)
+	}
+	if got := emptyProfileCfg.EffectiveRuntimeProfile(); got != RuntimeKataDragonball {
+		t.Fatalf("EffectiveRuntimeProfile() = %q, want %q", got, RuntimeKataDragonball)
+	}
+
+	// Unknown runtime_profile values are rejected by both Validate and Parse.
+	for _, bad := range []string{"runc", "kata-qemu", "unknown"} {
+		cfg := DefaultConfig()
+		cfg.RuntimeProfile = RuntimeProfile(bad)
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate() accepted unknown runtime_profile %q", bad)
+		}
+		if _, err := Parse([]byte("runtime_profile: " + bad + "\n")); err == nil {
+			t.Errorf("Parse() accepted unknown runtime_profile %q", bad)
 		}
 	}
 }

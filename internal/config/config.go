@@ -26,6 +26,21 @@ const (
 	SlotMega   SlotClass = "mega"
 )
 
+// RuntimeProfile selects the sandbox runtime profile for runner pods.
+type RuntimeProfile string
+
+const (
+	RuntimeKataDragonball RuntimeProfile = "kata-dragonball"
+	RuntimeKataVZ         RuntimeProfile = "kata-vz"
+	RuntimeSysbox         RuntimeProfile = "sysbox"
+)
+
+const (
+	OCIRuntimeKataDragonball = "io.containerd.kata-rs.v2"
+	OCIRuntimeKataVZ         = "io.containerd.kata.v2"
+	OCIRuntimeSysbox         = "sysbox-runc"
+)
+
 // SlotSpec defines capacity and runtime limits for one slot class.
 type SlotSpec struct {
 	Count             int `yaml:"count"`
@@ -58,6 +73,7 @@ type Paths struct {
 // Config holds the full ci-gate configuration.
 type Config struct {
 	HostTag                 string               `yaml:"host_tag"`
+	RuntimeProfile          RuntimeProfile       `yaml:"runtime_profile"`
 	Repos                   []string             `yaml:"repos"`
 	Slots                   SlotsConfig          `yaml:"slots"`
 	LabelAliases            map[string]SlotClass `yaml:"label_aliases"`
@@ -122,6 +138,7 @@ func DefaultConfig() Config {
 	megaCPUs := max(numCPU-2, 1)
 
 	return Config{
+		RuntimeProfile: RuntimeKataDragonball,
 		Slots: SlotsConfig{
 			Little: SlotSpec{
 				Count:          2,
@@ -235,6 +252,38 @@ func syncDerivedPaths(cfg *Config, defaultPaths Paths, defaultSock string) {
 	}
 }
 
+// IsValid reports whether p is a supported runtime profile.
+func (p RuntimeProfile) IsValid() bool {
+	switch p {
+	case RuntimeKataDragonball, RuntimeKataVZ, RuntimeSysbox:
+		return true
+	default:
+		return false
+	}
+}
+
+// OCIRuntime returns the Docker OCI runtime name for p.
+func (p RuntimeProfile) OCIRuntime() string {
+	switch p {
+	case "", RuntimeKataDragonball:
+		return OCIRuntimeKataDragonball
+	case RuntimeKataVZ:
+		return OCIRuntimeKataVZ
+	case RuntimeSysbox:
+		return OCIRuntimeSysbox
+	default:
+		return ""
+	}
+}
+
+// EffectiveRuntimeProfile returns c.RuntimeProfile or RuntimeKataDragonball when empty.
+func (c Config) EffectiveRuntimeProfile() RuntimeProfile {
+	if c.RuntimeProfile == "" {
+		return RuntimeKataDragonball
+	}
+	return c.RuntimeProfile
+}
+
 func isValidSlotClass(class SlotClass) bool {
 	switch class {
 	case SlotLittle, SlotBig, SlotMega:
@@ -325,6 +374,10 @@ func (c Config) MaxBusyFor(class SlotClass) time.Duration {
 // Validate checks slot counts, resource limits, repository names, and alias targets.
 func (c Config) Validate() error {
 	var errs []error
+
+	if c.RuntimeProfile != "" && !c.RuntimeProfile.IsValid() {
+		errs = append(errs, fmt.Errorf("invalid runtime_profile %q", c.RuntimeProfile))
+	}
 
 	if c.Slots.Big.Count < 1 {
 		errs = append(errs, fmt.Errorf("slots.big.count must be >= 1 (got %d)", c.Slots.Big.Count))

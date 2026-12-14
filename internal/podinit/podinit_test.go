@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -261,4 +262,226 @@ func TestLazyDockerProxyRetriesAfterFailedStart(t *testing.T) {
 	if starts.Load() != 2 {
 		t.Fatalf("expected exactly 2 start attempts, got %d", starts.Load())
 	}
+}
+
+func TestConfigFromEnvRuntimeProfile(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{name: "unset defaults to kata-dragonball", val: "", want: "kata-dragonball"},
+		{name: "whitespace defaults to kata-dragonball", val: "   ", want: "kata-dragonball"},
+		{name: "kata-dragonball", val: "kata-dragonball", want: "kata-dragonball"},
+		{name: "kata-vz", val: "kata-vz", want: "kata-vz"},
+		{name: "sysbox trimmed", val: " sysbox ", want: "sysbox"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ConfigFromEnv(func(k string) string {
+				if k == "CI_RUNTIME_PROFILE" {
+					return tc.val
+				}
+				return ""
+			})
+			if cfg.RuntimeProfile != tc.want {
+				t.Fatalf("RuntimeProfile = %q, want %q", cfg.RuntimeProfile, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnsureEphemeralDir(t *testing.T) {
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "nested", "ephemeral")
+	cfg := PodConfig{EphemeralDir: target}
+
+	if err := EnsureEphemeralDir(cfg); err != nil {
+		t.Fatalf("EnsureEphemeralDir() error = %v", err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatalf("Stat(%q) error = %v", target, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%q is not a directory", target)
+	}
+
+	// Idempotent when directory already exists.
+	if err := EnsureEphemeralDir(cfg); err != nil {
+		t.Fatalf("EnsureEphemeralDir() second call error = %v", err)
+	}
+
+	// Fails when parent path is a regular file.
+	fileParent := filepath.Join(tmp, "file-parent")
+	if err := os.WriteFile(fileParent, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureEphemeralDir(PodConfig{EphemeralDir: filepath.Join(fileParent, "ephemeral")}); err == nil {
+		t.Fatalf("expected EnsureEphemeralDir() to fail when parent is a regular file")
+	}
+}
+
+func TestRunRuntimeProfileValidationAndDispatch(t *testing.T) {
+	origPrepare := PrepareRuntime
+	t.Cleanup(func() { PrepareRuntime = origPrepare })
+
+	for _, bad := range []string{"unknown", "runc", "kata-qemu"} {
+		t.Run("rejects-"+bad, func(t *testing.T) {
+			called := false
+			PrepareRuntime = func(context.Context, PodConfig) error {
+				called = true
+				return nil
+			}
+			err := Run(context.Background(), PodConfig{
+				JITConfig:      "jit-token",
+				RuntimeProfile: bad,
+			})
+			if err == nil {
+				t.Fatalf("Run() succeeded for unknown RuntimeProfile %q", bad)
+			}
+			if called {
+				t.Fatalf("PrepareRuntime must not be called for unknown RuntimeProfile %q", bad)
+			}
+		})
+	}
+
+	sentinel := errors.New("stop-after-prepare")
+	for _, profile := range []string{"", "kata-dragonball", "kata-vz", "sysbox"} {
+		t.Run("dispatches-"+profile, func(t *testing.T) {
+			var gotCfg PodConfig
+			PrepareRuntime = func(_ context.Context, cfg PodConfig) error {
+				gotCfg = cfg
+				return sentinel
+			}
+			err := Run(context.Background(), PodConfig{
+				JITConfig:      "jit-token",
+				RuntimeProfile: profile,
+			})
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("Run() error = %v, want errors.Is(sentinel)", err)
+			}
+			if gotCfg.RuntimeProfile != profile {
+				t.Fatalf("PrepareRuntime got RuntimeProfile = %q, want %q", gotCfg.RuntimeProfile, profile)
+			}
+		})
+	}
+}
+
+func TestPrepareRuntimeBranching(t *testing.T) {
+	if err := PrepareRuntime(context.Background(), PodConfig{RuntimeProfile: "runc"}); err == nil {
+		t.Fatalf("PrepareRuntime() accepted unknown profile")
+	}
+
+	runBranch := func(t *testing.T, profile string, failStep string) ([]string, string, error) {
+		t.Helper()
+		var steps []string
+		var gotEvacProfile string
+		stepErr := errors.New("boom-" + failStep)
+
+		err := prepareRuntimeWith(
+			PodConfig{RuntimeProfile: profile, EphemeralDir: t.TempDir()},
+			func() error {
+				steps = append(steps, "PrepareKataFS")
+				if failStep == "PrepareKataFS" {
+					return stepErr
+				}
+				return nil
+			},
+			func(PodConfig) error {
+				steps = append(steps, "SetupEphemeralExt4")
+				if failStep == "SetupEphemeralExt4" {
+					return stepErr
+				}
+				return nil
+			},
+			func(PodConfig) error {
+				steps = append(steps, "EnsureEphemeralDir")
+				if failStep == "EnsureEphemeralDir" {
+					return stepErr
+				}
+				return nil
+			},
+			func(PodConfig) error {
+				steps = append(steps, "MountSeedOverlays")
+				if failStep == "MountSeedOverlays" {
+					return stepErr
+				}
+				return nil
+			},
+			func(p string) error {
+				steps = append(steps, "EvacuateCgroupsForProfile")
+				gotEvacProfile = p
+				if failStep == "EvacuateCgroupsForProfile" {
+					return stepErr
+				}
+				return nil
+			},
+		)
+		return steps, gotEvacProfile, err
+	}
+
+	for _, profile := range []string{"", "kata-dragonball", "kata-vz"} {
+		t.Run("kata-profile-"+profile, func(t *testing.T) {
+			steps, evacProfile, err := runBranch(t, profile, "")
+			if err != nil {
+				t.Fatalf("prepareRuntimeWith(%q) error = %v", profile, err)
+			}
+			wantSteps := []string{"PrepareKataFS", "SetupEphemeralExt4", "MountSeedOverlays", "EvacuateCgroupsForProfile"}
+			if !slices.Equal(steps, wantSteps) {
+				t.Fatalf("steps = %v, want %v", steps, wantSteps)
+			}
+			if profile == "" {
+				if evacProfile != "" && evacProfile != "kata-dragonball" {
+					t.Fatalf("evacProfile = %q, want empty or kata-dragonball", evacProfile)
+				}
+			} else if evacProfile != profile {
+				t.Fatalf("evacProfile = %q, want %q", evacProfile, profile)
+			}
+		})
+	}
+
+	t.Run("sysbox-skips-katafs-and-ext4", func(t *testing.T) {
+		steps, evacProfile, err := runBranch(t, "sysbox", "")
+		if err != nil {
+			t.Fatalf("prepareRuntimeWith(sysbox) error = %v", err)
+		}
+		wantSteps := []string{"EnsureEphemeralDir", "MountSeedOverlays", "EvacuateCgroupsForProfile"}
+		if !slices.Equal(steps, wantSteps) {
+			t.Fatalf("steps = %v, want %v", steps, wantSteps)
+		}
+		if evacProfile != "sysbox" {
+			t.Fatalf("evacProfile = %q, want sysbox", evacProfile)
+		}
+	})
+
+	t.Run("unknown-profile-fails-fast", func(t *testing.T) {
+		steps, _, err := runBranch(t, "runc", "")
+		if err == nil {
+			t.Fatalf("expected error for unknown profile")
+		}
+		if len(steps) != 0 {
+			t.Fatalf("expected zero steps on unknown profile, got %v", steps)
+		}
+	})
+
+	t.Run("propagates-step-errors", func(t *testing.T) {
+		steps, _, err := runBranch(t, "kata-vz", "SetupEphemeralExt4")
+		if err == nil {
+			t.Fatalf("expected SetupEphemeralExt4 error")
+		}
+		want := []string{"PrepareKataFS", "SetupEphemeralExt4"}
+		if !slices.Equal(steps, want) {
+			t.Fatalf("steps = %v, want %v", steps, want)
+		}
+
+		steps, _, err = runBranch(t, "sysbox", "EnsureEphemeralDir")
+		if err == nil {
+			t.Fatalf("expected EnsureEphemeralDir error")
+		}
+		wantSysbox := []string{"EnsureEphemeralDir"}
+		if !slices.Equal(steps, wantSysbox) {
+			t.Fatalf("sysbox steps = %v, want %v", steps, wantSysbox)
+		}
+	})
 }
