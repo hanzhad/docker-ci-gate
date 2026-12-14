@@ -1857,6 +1857,10 @@ case "${1:-}" in
   autoswitch) shift; cmd_autoswitch "$@" ;;
   watch)   shift; cmd_watch "$@" ;;
   unwatch) shift; cmd_unwatch "$@" ;;
+  mcp)
+    shift
+    exec python3 -B "$SCRIPT_DIR/mcp/ci_runner_mcp.py" "$@"
+    ;;
   ""|-h|--help|help) usage ;;
   *) usage >&2; exit 64 ;;
 esac
