@@ -204,16 +204,21 @@ def main(argv: list[str] | None = None) -> int:
                 "config": {"mcpServers": {SERVER_NAME: server_entry}},
             }
 
+        confirmed_mcp: set[str] = set()
         for client_name, cfg_path in (("claude", home / ".claude.json"), ("cursor", home / ".cursor" / "mcp.json")):
             if client_name not in selected:
                 continue
             snippets[client_name] = {"path": str(cfg_path), "config": {"mcpServers": {SERVER_NAME: server_entry}}}
             merge_plan = _plan_mcp_json_merge(cfg_path, server_entry)
-            if merge_plan is None:
-                continue
-            if args.check or args.dry_run or client_name != "claude":
-                planned_writes.append(merge_plan)
-            elif args.write_mcp or args.yes or (not args.json and _confirm_write(cfg_path)):
+            if args.check or args.dry_run:
+                if merge_plan is not None:
+                    planned_writes.append(merge_plan)
+            elif args.write_mcp or args.yes:
+                confirmed_mcp.add(client_name)
+                if merge_plan is not None:
+                    planned_writes.append(merge_plan)
+            elif not args.json and merge_plan is not None and _confirm_write(cfg_path):
+                confirmed_mcp.add(client_name)
                 planned_writes.append(merge_plan)
 
         if not args.check and not args.dry_run:
@@ -243,8 +248,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  changed: {path}")
             for path in removed:
                 print(f"  removed: {path}")
-            if "claude" in snippets and not (args.write_mcp or args.yes):
-                print(json.dumps(snippets["claude"]["config"], indent=2, ensure_ascii=False))
+            for client_name in ("claude", "cursor"):
+                if client_name in snippets and client_name not in confirmed_mcp:
+                    print(f"{client_name} snippet ({snippets[client_name]['path']}):")
+                    print(json.dumps(snippets[client_name]["config"], indent=2, ensure_ascii=False))
 
         return 1 if args.check and (changed or removed) else 0
     except InstallError as exc:
