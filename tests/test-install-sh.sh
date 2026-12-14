@@ -425,20 +425,33 @@ mock_docker
 run_installer --skip-compose
 check "docker build fallback exits 0" rc_zero
 check "docker build fallback invokes docker run with golang:1.25" called '^docker run .*golang:1\.25'
+check "docker build fallback runs as host user" called "^docker run .*--user[= ]$(id -u):$(id -g)"
 check "docker build fallback installs executable binary" is_exec_file "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
 check "docker build fallback symlinks ~/.local/bin/ci-gate" is_symlink_to "$HOME_DIR/.local/bin/ci-gate" "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
 
 # ==============================================================================
-# 8. Starter config preservation when already present
+# 8. Starter config preservation and runtime_profile reconciliation
 # ==============================================================================
 fresh
 mock_uname Linux 6.8.0-generic x86_64
 mock_docker
 mkdir -p "$HOME_DIR/.config/ci-gate"
 printf 'host_tag: keep-existing\nruntime_profile: kata-dragonball\n' > "$HOME_DIR/.config/ci-gate/config.yaml"
-run_installer --bin-path "$PREBUILT" --profile sysbox --skip-compose
+run_installer --bin-path "$PREBUILT" --skip-compose
 check "existing config run exits 0" rc_zero
 check "existing config is not overwritten" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^host_tag: keep-existing$'
+check "existing config reconciles runtime_profile for setup" called '^ci-gate setup .*--profile[= ]kata-dragonball'
+
+fresh
+mock_uname Linux 6.8.0-generic x86_64
+mock_docker
+mkdir -p "$HOME_DIR/.config/ci-gate"
+printf 'host_tag: keep-existing\nruntime_profile: kata-dragonball\n' > "$HOME_DIR/.config/ci-gate/config.yaml"
+run_installer --bin-path "$PREBUILT" --profile sysbox --skip-compose
+check "mismatched --profile against existing config exits non-zero" rc_nonzero
+check "mismatched --profile reports mismatch error" out_has 'mismatch'
+check "mismatched --profile preserves existing config" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^host_tag: keep-existing$'
+check "mismatched --profile does not run ci-gate setup" not_called '^ci-gate setup'
 
 # ==============================================================================
 # 9. docker compose step vs --skip-compose

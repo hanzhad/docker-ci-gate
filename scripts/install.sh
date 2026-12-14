@@ -7,6 +7,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 DRY_RUN=0
 PROFILE=""
+PROFILE_EXPLICIT=0
 LIMA_NAME="ci-gate"
 BIN_PATH=""
 SKIP_VM=0
@@ -61,11 +62,13 @@ parse_args() {
         [ "$#" -ge 2 ] || die "--profile requires a value"
         [ -n "$2" ] && [[ "$2" != -* ]] || die "--profile requires a value"
         PROFILE="$2"
+        PROFILE_EXPLICIT=1
         shift 2
         ;;
       --profile=*)
         PROFILE="${1#--profile=}"
         [ -n "$PROFILE" ] || die "--profile requires a value"
+        PROFILE_EXPLICIT=1
         shift
         ;;
       --lima-name)
@@ -262,14 +265,16 @@ install_binary() {
     esac
     log "building ci-gate with docker golang:1.25 ($goos/$goarch)"
     docker run --rm \
+      --user "$(id -u):$(id -g)" \
       -v "$REPO_ROOT:/src:ro" \
       -v "$DATA_BIN_DIR:/out" \
       -w /src \
       -e CGO_ENABLED=0 \
       -e "GOOS=$goos" \
       -e "GOARCH=$goarch" \
-      -e GOCACHE=/tmp/gocache \
-      -e GOPATH=/tmp/gopath \
+      -e HOME=/tmp \
+      -e GOCACHE=/tmp/go-build \
+      -e GOMODCACHE=/tmp/go-mod \
       golang:1.25 \
       go build -o /out/ci-gate ./cmd/ci-gate
     chmod 0755 "$DATA_BIN_PATH"
@@ -299,6 +304,41 @@ setup_darwin_vm() {
   else
     log "creating Lima instance '$LIMA_NAME' from $tpl"
     limactl start --tty=false --name="$LIMA_NAME" "$tpl"
+  fi
+}
+
+read_existing_config_profile() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  local line val
+  line=$(grep -E '^[[:space:]]*runtime_profile:[[:space:]]*' "$CONFIG_FILE" | head -n 1 || true)
+  [ -n "$line" ] || return 0
+  val=${line#*:}
+  val=${val%%#*}
+  val=$(printf '%s' "$val" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"(.*)"$/\1/; s/^'\''(.*)'\''$/\1/')
+  printf '%s\n' "$val"
+}
+
+reconcile_config_profile() {
+  local existing
+  existing=$(read_existing_config_profile)
+  [ -n "$existing" ] || return 0
+
+  case "$existing" in
+    kata-dragonball|kata-vz|sysbox) ;;
+    *)
+      die "existing config $CONFIG_FILE has invalid runtime_profile '$existing' (expected kata-dragonball, kata-vz, or sysbox)"
+      ;;
+  esac
+
+  if [ "$PROFILE_EXPLICIT" -eq 1 ]; then
+    if [ "$PROFILE" != "$existing" ]; then
+      die "profile mismatch: --profile '$PROFILE' conflicts with runtime_profile '$existing' in $CONFIG_FILE (pass --profile $existing or update $CONFIG_FILE)"
+    fi
+  else
+    if [ "$PLATFORM" = "darwin" ] && [ "$existing" = "kata-dragonball" ]; then
+      die "existing config $CONFIG_FILE sets runtime_profile 'kata-dragonball', which is not supported on macOS; update $CONFIG_FILE to kata-vz or sysbox"
+    fi
+    PROFILE="$existing"
   fi
 }
 
@@ -377,6 +417,8 @@ main() {
   CONFIG_DIR="$CONFIG_HOME/ci-gate"
   CONFIG_FILE="$CONFIG_DIR/config.yaml"
   STATE_DIR="$STATE_HOME/ci-gate"
+
+  reconcile_config_profile
 
   if [ "$DRY_RUN" -eq 1 ]; then
     print_dry_run_plan
