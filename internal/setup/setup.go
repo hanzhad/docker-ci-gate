@@ -8,8 +8,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 
+	"github.com/hanzhad/docker-ci-gate/internal/config"
 	"github.com/hanzhad/docker-ci-gate/internal/network"
 )
 
@@ -34,6 +36,12 @@ const (
 	DefaultKataRuntimeType = "io.containerd.kata-rs.v2"
 	// DefaultKeepaliveTaskName is the Windows scheduled task registered by windows/install-tasks.ps1.
 	DefaultKeepaliveTaskName = "ci-runner keepalive"
+	// DefaultKernelReleasePath is the default procfs path for the Linux kernel release.
+	DefaultKernelReleasePath = "/proc/sys/kernel/osrelease"
+	// DefaultDockerDataRoot is the default Docker data-root directory.
+	DefaultDockerDataRoot = "/var/lib/docker"
+	// DefaultLimaInstance is the default Lima VM instance name on macOS.
+	DefaultLimaInstance = "ci-gate"
 )
 
 // DefaultKataConfigPaths lists standard locations for the Kata Dragonball TOML config.
@@ -72,6 +80,13 @@ type Options struct {
 	FS                   FS
 	RunCmd               CommandRunner
 	IsWSL                func() bool
+	GOOS                 string
+	GOARCH               string
+	RuntimeProfile       config.RuntimeProfile
+	KernelReleasePath    string
+	DockerDataRoot       string
+	LimaInstance         string
+	PinVaultWrap         string
 	KVMPath              string
 	WSLConfPath          string
 	DockerDaemonJSONPath string
@@ -114,7 +129,7 @@ func defaultIsWSL(fsys FS) bool {
 	return strings.Contains(lower, "microsoft") || strings.Contains(lower, "wsl")
 }
 
-// Run executes all WSL2 Kata 4.4 host readiness checks and returns a Report.
+// Run executes host readiness checks for the configured OS and runtime profile.
 func Run(ctx context.Context, opts Options) Report {
 	fsys := opts.FS
 	if fsys == nil {
@@ -128,6 +143,27 @@ func Run(ctx context.Context, opts Options) Report {
 	if isWSL == nil {
 		isWSL = func() bool { return defaultIsWSL(fsys) }
 	}
+
+	goos := strings.TrimSpace(opts.GOOS)
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := strings.TrimSpace(opts.GOARCH)
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+
+	if opts.RuntimeProfile != "" && !opts.RuntimeProfile.IsValid() {
+		return BuildReport([]CheckResult{
+			{
+				Name:        "runtime_profile",
+				Status:      StatusFail,
+				Detail:      fmt.Sprintf("unknown runtime profile %q", opts.RuntimeProfile),
+				Remediation: "Set runtime_profile to kata-dragonball, kata-vz, or sysbox.",
+			},
+		})
+	}
+
 	kvmPath := strings.TrimSpace(opts.KVMPath)
 	if kvmPath == "" {
 		kvmPath = DefaultKVMPath
@@ -148,17 +184,89 @@ func Run(ctx context.Context, opts Options) Report {
 	if keepaliveTask == "" {
 		keepaliveTask = DefaultKeepaliveTaskName
 	}
+	kernelReleasePath := strings.TrimSpace(opts.KernelReleasePath)
+	if kernelReleasePath == "" {
+		kernelReleasePath = DefaultKernelReleasePath
+	}
+	limaInstance := strings.TrimSpace(opts.LimaInstance)
+	if limaInstance == "" {
+		limaInstance = strings.TrimSpace(os.Getenv("CI_GATE_LIMA_INSTANCE"))
+	}
+	if limaInstance == "" {
+		limaInstance = DefaultLimaInstance
+	}
+	pinVaultWrap := strings.TrimSpace(opts.PinVaultWrap)
+	if pinVaultWrap == "" {
+		pinVaultWrap = strings.TrimSpace(os.Getenv("PIN_VAULT_WRAP"))
+	}
+	_ = goarch
+	_ = limaInstance
 
-	checks := []CheckResult{
-		checkKVM(fsys, kvmPath),
-		checkWSLSystemd(fsys, wslConfPath),
-		checkDockerKataRuntime(fsys, daemonJSONPath),
-		checkKataDragonballConfig(fsys, kataPaths),
-		checkFirewallPrereqs(ctx, fsys, runCmd, daemonJSONPath),
-		checkWindowsKeepaliveTask(ctx, isWSL(), runCmd, keepaliveTask),
+	if goos != "linux" {
+		if goos == "darwin" {
+			return BuildReport([]CheckResult{
+				{
+					Name:        "host_os",
+					Status:      StatusFail,
+					Detail:      "macOS readiness checks are not enabled in this build",
+					Remediation: "Run ci-gate setup inside Linux or WSL2.",
+				},
+				checkWSLSystemd(fsys, false, wslConfPath),
+				checkWindowsKeepaliveTask(ctx, false, runCmd, keepaliveTask),
+			})
+		}
+		return BuildReport([]CheckResult{
+			{
+				Name:        "host_os",
+				Status:      StatusFail,
+				Detail:      fmt.Sprintf("unsupported host OS %q", goos),
+				Remediation: "Run ci-gate setup inside WSL2, Linux, or macOS.",
+			},
+			checkWSLSystemd(fsys, false, wslConfPath),
+			checkWindowsKeepaliveTask(ctx, false, runCmd, keepaliveTask),
+		})
 	}
 
-	return BuildReport(checks)
+	profile := opts.RuntimeProfile
+	if profile == "" {
+		profile = config.RuntimeKataDragonball
+	}
+	wslActive := isWSL()
+
+	switch profile {
+	case config.RuntimeKataVZ:
+		return BuildReport([]CheckResult{
+			checkKVM(fsys, kvmPath),
+			checkWSLSystemd(fsys, wslActive, wslConfPath),
+			checkDockerKataRuntime(fsys, daemonJSONPath, config.OCIRuntimeKataVZ),
+			checkFirewallPrereqs(ctx, fsys, runCmd, daemonJSONPath),
+			checkWindowsKeepaliveTask(ctx, wslActive, runCmd, keepaliveTask),
+		})
+	case config.RuntimeSysbox:
+		checks := []CheckResult{
+			checkKVMSkippedForSysbox(),
+			checkWSLSystemd(fsys, wslActive, wslConfPath),
+			checkLinuxKernelVersion(ctx, fsys, runCmd, kernelReleasePath),
+			checkSysboxVersion(ctx, runCmd),
+			checkDockerSysboxRuntime(ctx, fsys, runCmd, daemonJSONPath),
+			checkDockerFSFtype(ctx, fsys, runCmd, daemonJSONPath, opts.DockerDataRoot),
+			checkFirewallPrereqs(ctx, fsys, runCmd, daemonJSONPath),
+			checkWindowsKeepaliveTask(ctx, wslActive, runCmd, keepaliveTask),
+		}
+		if !wslActive {
+			checks = append(checks, checkPinVaultWrap(fsys, goos, pinVaultWrap))
+		}
+		return BuildReport(checks)
+	default:
+		return BuildReport([]CheckResult{
+			checkKVM(fsys, kvmPath),
+			checkWSLSystemd(fsys, wslActive, wslConfPath),
+			checkDockerKataRuntime(fsys, daemonJSONPath, config.OCIRuntimeKataDragonball),
+			checkKataDragonballConfig(fsys, kataPaths),
+			checkFirewallPrereqs(ctx, fsys, runCmd, daemonJSONPath),
+			checkWindowsKeepaliveTask(ctx, wslActive, runCmd, keepaliveTask),
+		})
+	}
 }
 
 // BuildReport computes OK from a slice of CheckResult items.
@@ -234,8 +342,15 @@ func checkKVM(fsys FS, path string) CheckResult {
 	}
 }
 
-func checkWSLSystemd(fsys FS, path string) CheckResult {
+func checkWSLSystemd(fsys FS, isWSL bool, path string) CheckResult {
 	const name = "wsl_systemd"
+	if !isWSL {
+		return CheckResult{
+			Name:   name,
+			Status: StatusSkip,
+			Detail: "non-WSL environment detected; skipping /etc/wsl.conf systemd check",
+		}
+	}
 	data, err := fsys.ReadFile(path)
 	if err != nil {
 		return CheckResult{
@@ -288,6 +403,7 @@ func hasWSLBootSystemd(content string) bool {
 }
 
 type dockerDaemonConfig struct {
+	DataRoot        string `json:"data-root"`
 	FirewallBackend string `json:"firewall-backend"`
 	Runtimes        map[string]struct {
 		RuntimeType string `json:"runtimeType"`
@@ -295,15 +411,18 @@ type dockerDaemonConfig struct {
 	} `json:"runtimes"`
 }
 
-func checkDockerKataRuntime(fsys FS, path string) CheckResult {
+func checkDockerKataRuntime(fsys FS, path, expectedRuntimeType string) CheckResult {
 	const name = "docker_kata_runtime"
+	if strings.TrimSpace(expectedRuntimeType) == "" {
+		expectedRuntimeType = DefaultKataRuntimeType
+	}
 	data, err := fsys.ReadFile(path)
 	if err != nil {
 		return CheckResult{
 			Name:        name,
 			Status:      StatusFail,
 			Detail:      fmt.Sprintf("read %s: %v", path, err),
-			Remediation: "Configure /etc/docker/daemon.json with runtimeType \"io.containerd.kata-rs.v2\" and restart dockerd.",
+			Remediation: fmt.Sprintf("Configure /etc/docker/daemon.json with runtimeType %q and restart dockerd.", expectedRuntimeType),
 		}
 	}
 	var cfg dockerDaemonConfig
@@ -312,24 +431,24 @@ func checkDockerKataRuntime(fsys FS, path string) CheckResult {
 			Name:        name,
 			Status:      StatusFail,
 			Detail:      fmt.Sprintf("parse %s: %v", path, err),
-			Remediation: "Fix JSON syntax in /etc/docker/daemon.json and add runtimeType \"io.containerd.kata-rs.v2\".",
+			Remediation: fmt.Sprintf("Fix JSON syntax in /etc/docker/daemon.json and add runtimeType %q.", expectedRuntimeType),
 		}
 	}
 	for rtName, rt := range cfg.Runtimes {
-		if strings.TrimSpace(rt.RuntimeType) == DefaultKataRuntimeType ||
-			strings.TrimSpace(rtName) == DefaultKataRuntimeType {
+		if strings.TrimSpace(rt.RuntimeType) == expectedRuntimeType ||
+			strings.TrimSpace(rtName) == expectedRuntimeType {
 			return CheckResult{
 				Name:   name,
 				Status: StatusPass,
-				Detail: fmt.Sprintf("%s registers %s (runtime %q)", path, DefaultKataRuntimeType, rtName),
+				Detail: fmt.Sprintf("%s registers %s (runtime %q)", path, expectedRuntimeType, rtName),
 			}
 		}
 	}
 	return CheckResult{
 		Name:        name,
 		Status:      StatusFail,
-		Detail:      fmt.Sprintf("%s is missing runtime entry %s", path, DefaultKataRuntimeType),
-		Remediation: "Add '\"runtimes\": {\"kata\": {\"runtimeType\": \"io.containerd.kata-rs.v2\"}}' to /etc/docker/daemon.json and restart dockerd.",
+		Detail:      fmt.Sprintf("%s is missing runtime entry %s", path, expectedRuntimeType),
+		Remediation: fmt.Sprintf("Add '\"runtimes\": {\"kata\": {\"runtimeType\": %q}}' to /etc/docker/daemon.json and restart dockerd.", expectedRuntimeType),
 	}
 }
 
