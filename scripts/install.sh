@@ -10,8 +10,17 @@ PROFILE=""
 PROFILE_EXPLICIT=0
 LIMA_NAME="ci-gate"
 BIN_PATH=""
+GUEST_BIN_PATH=""
+GUEST_TMP_DIR=""
 SKIP_VM=0
 SKIP_COMPOSE=0
+
+cleanup() {
+  if [ -n "${GUEST_TMP_DIR:-}" ] && [ -d "$GUEST_TMP_DIR" ]; then
+    rm -rf "$GUEST_TMP_DIR"
+  fi
+}
+trap cleanup EXIT
 
 log() {
   printf '[install] %s\n' "$*"
@@ -33,6 +42,7 @@ Options:
   --profile <profile>        Override runtime profile: kata-dragonball, kata-vz, or sysbox.
   --lima-name <name>         Set the macOS Lima VM name (default: ci-gate).
   --bin-path <path>          Install a prebuilt ci-gate binary instead of building.
+  --guest-bin-path <path>    Stage a prebuilt Linux arm64 ci-gate binary into the macOS Lima VM.
   --skip-vm                  Skip Homebrew Lima installation and VM startup on macOS.
   --skip-compose             Skip docker compose startup on Linux and WSL2.
   -h, --help                 Show this help text and exit.
@@ -93,6 +103,17 @@ parse_args() {
         [ -n "$BIN_PATH" ] || die "--bin-path requires a value"
         shift
         ;;
+      --guest-bin-path)
+        [ "$#" -ge 2 ] || die "--guest-bin-path requires a value"
+        [ -n "$2" ] || die "--guest-bin-path requires a value"
+        GUEST_BIN_PATH="$2"
+        shift 2
+        ;;
+      --guest-bin-path=*)
+        GUEST_BIN_PATH="${1#--guest-bin-path=}"
+        [ -n "$GUEST_BIN_PATH" ] || die "--guest-bin-path requires a value"
+        shift
+        ;;
       *)
         die "unknown argument: $1"
         ;;
@@ -110,6 +131,10 @@ validate_args() {
 
   if [ -n "$BIN_PATH" ]; then
     [ -f "$BIN_PATH" ] && [ -r "$BIN_PATH" ] || die "--bin-path does not exist or is unreadable: $BIN_PATH"
+  fi
+
+  if [ -n "$GUEST_BIN_PATH" ]; then
+    [ -f "$GUEST_BIN_PATH" ] && [ -r "$GUEST_BIN_PATH" ] || die "--guest-bin-path does not exist or is unreadable: $GUEST_BIN_PATH"
   fi
 
   case "$LIMA_NAME" in
@@ -221,6 +246,15 @@ print_dry_run_plan() {
         log "would run: brew install lima"
       fi
       log "would run: limactl start --tty=false --name=$LIMA_NAME $tpl"
+      if [ -n "$GUEST_BIN_PATH" ]; then
+        log "would stage Linux arm64 binary from $GUEST_BIN_PATH into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-gate"
+      elif command -v go >/dev/null 2>&1; then
+        log "would cross-build Linux arm64 ci-gate with local go and stage into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-gate"
+      elif command -v docker >/dev/null 2>&1; then
+        log "would cross-build Linux arm64 ci-gate with docker golang:1.25 and stage into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-gate"
+      else
+        log "would skip Linux arm64 guest binary staging (neither --guest-bin-path, go, nor docker is available)"
+      fi
     fi
   fi
 
@@ -307,6 +341,49 @@ setup_darwin_vm() {
   fi
 }
 
+stage_darwin_guest_binary() {
+  local src_bin=""
+  local remote_tmp="/tmp/ci-gate.install.$$"
+
+  if [ -n "$GUEST_BIN_PATH" ]; then
+    src_bin="$GUEST_BIN_PATH"
+    log "staging prebuilt Linux arm64 binary from $src_bin into Lima VM '$LIMA_NAME'"
+  elif command -v go >/dev/null 2>&1; then
+    GUEST_TMP_DIR=$(mktemp -d)
+    src_bin="$GUEST_TMP_DIR/ci-gate"
+    log "cross-building Linux arm64 ci-gate with local Go toolchain for Lima VM '$LIMA_NAME'"
+    (
+      cd "$REPO_ROOT"
+      GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$src_bin" ./cmd/ci-gate
+    )
+  elif command -v docker >/dev/null 2>&1; then
+    GUEST_TMP_DIR=$(mktemp -d)
+    src_bin="$GUEST_TMP_DIR/ci-gate"
+    log "cross-building Linux arm64 ci-gate with docker golang:1.25 for Lima VM '$LIMA_NAME'"
+    docker run --rm \
+      --user "$(id -u):$(id -g)" \
+      -v "$REPO_ROOT:/src:ro" \
+      -v "$GUEST_TMP_DIR:/out" \
+      -w /src \
+      -e CGO_ENABLED=0 \
+      -e GOOS=linux \
+      -e GOARCH=arm64 \
+      -e HOME=/tmp \
+      -e GOCACHE=/tmp/go-build \
+      -e GOMODCACHE=/tmp/go-mod \
+      golang:1.25 \
+      go build -o /out/ci-gate ./cmd/ci-gate
+  else
+    log "warning: skipping Linux arm64 guest binary staging (provide --guest-bin-path, or install go or docker)"
+    return 0
+  fi
+
+  limactl copy "$src_bin" "${LIMA_NAME}:${remote_tmp}"
+  limactl shell "$LIMA_NAME" -- sudo install -m 0755 "$remote_tmp" /usr/local/bin/ci-gate
+  limactl shell "$LIMA_NAME" -- rm -f "$remote_tmp" >/dev/null 2>&1 || true
+  log "staged /usr/local/bin/ci-gate inside Lima VM '$LIMA_NAME'"
+}
+
 read_existing_config_profile() {
   [ -f "$CONFIG_FILE" ] || return 0
   local line val
@@ -384,6 +461,7 @@ run_setup_check() {
 
 start_compose_stack() {
   command -v docker >/dev/null 2>&1 || die "docker is required for compose startup; pass --skip-compose to skip"
+  docker compose version >/dev/null 2>&1 || die "docker compose plugin is unavailable. Install docker-compose-plugin or re-run with --skip-compose"
   mkdir -p "$STATE_DIR"
 
   local docker_gid="999"
@@ -429,6 +507,7 @@ main() {
 
   if [ "$PLATFORM" = "darwin" ] && [ "$SKIP_VM" -eq 0 ]; then
     setup_darwin_vm
+    stage_darwin_guest_binary
   fi
 
   write_starter_config
