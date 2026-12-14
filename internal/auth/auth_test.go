@@ -11,10 +11,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func okTmpfs(_ string) error {
@@ -430,5 +432,382 @@ func TestParseTokenExpirationFormats(t *testing.T) {
 		if got := parseTokenExpiration(tc.in); got != tc.want {
 			t.Errorf("parseTokenExpiration(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func configureDummyPlatformUnlock(t *testing.T, client *UnlockClient) {
+	t.Helper()
+	switch runtime.GOOS {
+	case "darwin":
+		script := filepath.Join(t.TempDir(), "fake-limactl.sh")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("WriteFile fake limactl failed: %v", err)
+		}
+		client.LimaCommand = script
+	case "windows":
+		script := filepath.Join(t.TempDir(), "fake-wsl.cmd")
+		if err := os.WriteFile(script, []byte("@echo off\r\nexit /b 0\r\n"), 0o700); err != nil {
+			t.Fatalf("WriteFile fake wsl failed: %v", err)
+		}
+		client.WSLCommand = script
+	}
+}
+
+func TestBuildLimaUnlockArgs(t *testing.T) {
+	cases := []struct {
+		name     string
+		envInst  string
+		instance string
+		binary   string
+		owner    string
+		wait     bool
+		timeout  time.Duration
+		ghURL    string
+		want     []string
+	}{
+		{
+			name: "defaults-without-env",
+			want: []string{"shell", "ci-gate", "--", "ci-gate", "unlock", "--stdin"},
+		},
+		{
+			name:    "env-instance-and-flags",
+			envInst: "ci-gate-sysbox",
+			owner:   "octo-user",
+			wait:    true,
+			timeout: 300 * time.Second,
+			want:    []string{"shell", "ci-gate-sysbox", "--", "ci-gate", "unlock", "--stdin", "--owner", "octo-user", "--wait", "--timeout", "5m0s"},
+		},
+		{
+			name:     "explicit-instance-binary-and-url",
+			envInst:  "ci-gate-sysbox",
+			instance: "custom-vm",
+			binary:   "/usr/local/bin/ci-gate",
+			owner:    "octo",
+			timeout:  45 * time.Second,
+			ghURL:    " http://127.0.0.1:18080 ",
+			want:     []string{"shell", "custom-vm", "--", "/usr/local/bin/ci-gate", "unlock", "--stdin", "--owner", "octo", "--timeout", "45s", "--github-url", "http://127.0.0.1:18080"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CI_GATE_LIMA_INSTANCE", tc.envInst)
+			got := BuildLimaUnlockArgs(tc.instance, tc.binary, tc.owner, tc.wait, tc.timeout, tc.ghURL)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("BuildLimaUnlockArgs = %v, want %v", got, tc.want)
+			}
+			for _, arg := range got {
+				if strings.Contains(arg, "synthetic-pat") {
+					t.Fatalf("BuildLimaUnlockArgs leaked token in arg %q", arg)
+				}
+			}
+		})
+	}
+}
+
+func TestUnlockUnwrapFalseSkipsPinVaultWrap(t *testing.T) {
+	const secret = "synthetic-pat-plain-0001"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+	t.Setenv("PIN_VAULT_WRAP", exe)
+
+	var seenAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{"login":"octo"}`)
+	}))
+	defer srv.Close()
+
+	patDir := filepath.Join(t.TempDir(), "pat.d")
+	client := &UnlockClient{
+		PATDir:        patDir,
+		GitHubBaseURL: srv.URL,
+		TmpfsChecker:  okTmpfs,
+		WrapRunner: func(context.Context, string, []string, []byte) ([]byte, error) {
+			t.Fatal("WrapRunner must not be invoked when Unwrap is false")
+			return nil, nil
+		},
+	}
+	configureDummyPlatformUnlock(t, client)
+
+	if err := client.Unlock(context.Background(), UnlockOptions{
+		Owner:  "octo",
+		Unwrap: false,
+		Stdin:  strings.NewReader("  " + secret + "\n"),
+	}); err != nil {
+		t.Fatalf("Unlock(Unwrap=false) failed: %v", err)
+	}
+
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		if seenAuth != "Bearer "+secret {
+			t.Fatalf("Authorization = %q, want Bearer <token>", seenAuth)
+		}
+		store := NewPATStore(patDir, WithTmpfsChecker(okTmpfs))
+		got, err := store.GetToken("octo")
+		if err != nil {
+			t.Fatalf("GetToken(octo) failed: %v", err)
+		}
+		if got != secret {
+			t.Fatalf("stored token = %q, want %q", got, secret)
+		}
+	}
+}
+
+func TestUnlockUnwrapTruePassesRawBytesAndScrubs(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+
+	rawPayload := []byte("  \n\x00\x01synthetic-wrapped-blob-0001\r\n\t  ")
+	const unwrappedSecret = "synthetic-pat-unwrapped-0001"
+
+	cases := []struct {
+		name        string
+		wrapCommand string
+		envWrap     string
+	}{
+		{name: "explicit-wrap-command", wrapCommand: exe},
+		{name: "env-pin-vault-wrap", envWrap: exe},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PIN_VAULT_WRAP", tc.envWrap)
+
+			var seenAuth string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seenAuth = r.Header.Get("Authorization")
+				_, _ = io.WriteString(w, `{"login":"octo"}`)
+			}))
+			defer srv.Close()
+
+			var gotExe string
+			var gotArgs []string
+			var gotStdinCopy []byte
+			var rawInputRef []byte
+
+			patDir := filepath.Join(t.TempDir(), "pat.d")
+			client := &UnlockClient{
+				PATDir:        patDir,
+				GitHubBaseURL: srv.URL,
+				TmpfsChecker:  okTmpfs,
+				WrapCommand:   tc.wrapCommand,
+				WrapRunner: func(_ context.Context, cmdExe string, args []string, stdin []byte) ([]byte, error) {
+					gotExe = cmdExe
+					gotArgs = append([]string(nil), args...)
+					gotStdinCopy = append([]byte(nil), stdin...)
+					rawInputRef = stdin
+					return []byte("  " + unwrappedSecret + "\r\n"), nil
+				},
+			}
+			configureDummyPlatformUnlock(t, client)
+
+			if err := client.Unlock(context.Background(), UnlockOptions{
+				Owner:  "octo",
+				Unwrap: true,
+				Stdin:  bytes.NewReader(rawPayload),
+			}); err != nil {
+				t.Fatalf("Unlock(Unwrap=true) failed: %v", err)
+			}
+
+			if gotExe != exe {
+				t.Fatalf("WrapRunner exe = %q, want %q", gotExe, exe)
+			}
+			if !reflect.DeepEqual(gotArgs, []string{"unwrap"}) {
+				t.Fatalf("WrapRunner args = %v, want [unwrap]", gotArgs)
+			}
+			if !bytes.Equal(gotStdinCopy, rawPayload) {
+				t.Fatalf("WrapRunner stdin = %q, want exact untrimmed raw bytes %q", gotStdinCopy, rawPayload)
+			}
+			if len(rawInputRef) != len(rawPayload) || !bytes.Equal(rawInputRef, make([]byte, len(rawPayload))) {
+				t.Fatal("raw wrapped input buffer was not scrubbed after WrapRunner execution")
+			}
+
+			if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+				if seenAuth != "Bearer "+unwrappedSecret {
+					t.Fatalf("Authorization = %q, want Bearer <unwrapped>", seenAuth)
+				}
+				store := NewPATStore(patDir, WithTmpfsChecker(okTmpfs))
+				got, err := store.GetToken("octo")
+				if err != nil {
+					t.Fatalf("GetToken(octo) failed: %v", err)
+				}
+				if got != unwrappedSecret {
+					t.Fatalf("stored token = %q, want %q", got, unwrappedSecret)
+				}
+			}
+		})
+	}
+}
+
+func TestUnlockUnwrapTrueWhitespaceOnlyAndBoundarySizes(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+	const unwrappedSecret = "synthetic-pat-boundary-0002"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"login":"octo"}`)
+	}))
+	defer srv.Close()
+
+	wsPayload := []byte("   \n\t ")
+	var wsGot []byte
+	client := &UnlockClient{
+		PATDir:        filepath.Join(t.TempDir(), "pat.d"),
+		GitHubBaseURL: srv.URL,
+		TmpfsChecker:  okTmpfs,
+		WrapCommand:   exe,
+		WrapRunner: func(_ context.Context, _ string, _ []string, stdin []byte) ([]byte, error) {
+			wsGot = append([]byte(nil), stdin...)
+			return []byte(unwrappedSecret), nil
+		},
+	}
+	configureDummyPlatformUnlock(t, client)
+	if err := client.Unlock(context.Background(), UnlockOptions{
+		Owner:  "octo",
+		Unwrap: true,
+		Stdin:  bytes.NewReader(wsPayload),
+	}); err != nil {
+		t.Fatalf("Unlock(Unwrap=true) with whitespace payload failed: %v", err)
+	}
+	if !bytes.Equal(wsGot, wsPayload) {
+		t.Fatalf("whitespace wrapped stdin = %q, want %q", wsGot, wsPayload)
+	}
+
+	maxPayload := bytes.Repeat([]byte("w"), maxWrappedStdinBytes)
+	var maxGotLen int
+	client.WrapRunner = func(_ context.Context, _ string, _ []string, stdin []byte) ([]byte, error) {
+		maxGotLen = len(stdin)
+		return []byte(unwrappedSecret), nil
+	}
+	if err := client.Unlock(context.Background(), UnlockOptions{
+		Owner:  "octo",
+		Unwrap: true,
+		Stdin:  bytes.NewReader(maxPayload),
+	}); err != nil {
+		t.Fatalf("Unlock(Unwrap=true) at maxWrappedStdinBytes failed: %v", err)
+	}
+	if maxGotLen != maxWrappedStdinBytes {
+		t.Fatalf("WrapRunner stdin len = %d, want %d", maxGotLen, maxWrappedStdinBytes)
+	}
+}
+
+func TestUnlockUnwrapTrueRejectionsAndRedaction(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty-stdin", data: nil},
+		{name: "oversized-stdin", data: bytes.Repeat([]byte("x"), maxWrappedStdinBytes+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &UnlockClient{
+				PATDir:       filepath.Join(t.TempDir(), "pat.d"),
+				TmpfsChecker: okTmpfs,
+				WrapCommand:  exe,
+				WrapRunner: func(context.Context, string, []string, []byte) ([]byte, error) {
+					t.Fatalf("WrapRunner must not be called for %s", tc.name)
+					return nil, nil
+				},
+			}
+			if err := client.Unlock(context.Background(), UnlockOptions{
+				Unwrap: true,
+				Stdin:  bytes.NewReader(tc.data),
+			}); err == nil {
+				t.Fatalf("%s succeeded, want error", tc.name)
+			}
+		})
+	}
+
+	cmdCases := []struct {
+		name string
+		cmd  string
+	}{
+		{name: "empty-wrap-command", cmd: ""},
+		{name: "missing-wrap-command", cmd: filepath.Join(t.TempDir(), "missing-wrap")},
+		{name: "directory-wrap-command", cmd: t.TempDir()},
+	}
+	if runtime.GOOS != "windows" {
+		nonExec := filepath.Join(t.TempDir(), "non-exec-wrap")
+		if err := os.WriteFile(nonExec, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile nonExec failed: %v", err)
+		}
+		cmdCases = append(cmdCases, struct {
+			name string
+			cmd  string
+		}{name: "non-executable-wrap-command", cmd: nonExec})
+	}
+	for _, tc := range cmdCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PIN_VAULT_WRAP", "")
+			client := &UnlockClient{
+				PATDir:       filepath.Join(t.TempDir(), "pat.d"),
+				TmpfsChecker: okTmpfs,
+				WrapCommand:  tc.cmd,
+			}
+			if err := client.Unlock(context.Background(), UnlockOptions{
+				Unwrap: true,
+				Stdin:  strings.NewReader("wrapped-payload"),
+			}); err == nil {
+				t.Fatalf("%s succeeded, want error", tc.name)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stdout []byte
+	}{
+		{name: "empty-unwrapped-stdout", stdout: []byte("  \n\t ")},
+		{name: "oversized-unwrapped-stdout", stdout: bytes.Repeat([]byte("a"), maxStdinTokenBytes+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &UnlockClient{
+				PATDir:       filepath.Join(t.TempDir(), "pat.d"),
+				TmpfsChecker: okTmpfs,
+				WrapCommand:  exe,
+				WrapRunner: func(context.Context, string, []string, []byte) ([]byte, error) {
+					return tc.stdout, nil
+				},
+			}
+			if err := client.Unlock(context.Background(), UnlockOptions{
+				Unwrap: true,
+				Stdin:  strings.NewReader("wrapped-payload"),
+			}); err == nil {
+				t.Fatalf("%s succeeded, want error", tc.name)
+			}
+		})
+	}
+
+	const wrappedSecret = "synthetic-wrapped-secret-9999"
+	var logBuf bytes.Buffer
+	client := &UnlockClient{
+		PATDir:       filepath.Join(t.TempDir(), "pat.d"),
+		TmpfsChecker: okTmpfs,
+		WrapCommand:  exe,
+		LogWriter:    &logBuf,
+		WrapRunner: func(context.Context, string, []string, []byte) ([]byte, error) {
+			return nil, errors.New("unwrap command exited 1")
+		},
+	}
+	err = client.Unlock(context.Background(), UnlockOptions{
+		Unwrap: true,
+		Stdin:  strings.NewReader(wrappedSecret),
+	})
+	if err == nil {
+		t.Fatal("expected error from failing WrapRunner, got nil")
+	}
+	if strings.Contains(err.Error(), wrappedSecret) || strings.Contains(logBuf.String(), wrappedSecret) {
+		t.Fatal("WrapRunner failure leaked wrapped payload")
 	}
 }
