@@ -32,6 +32,13 @@ rc_nonzero() { [ "$RC" -ne 0 ]; }
 out_has() { printf '%s\n' "$OUT" | grep -Eq -- "$1"; }
 called() { grep -Eq -- "$1" "$CALLS"; }
 not_called() { ! grep -Eq -- "$1" "$CALLS"; }
+called_before() {
+  local first=$1 second=$2
+  local l1 l2
+  l1=$(grep -nE -- "$first" "$CALLS" | head -n 1 | cut -d: -f1)
+  l2=$(grep -nE -- "$second" "$CALLS" | head -n 1 | cut -d: -f1)
+  [ -n "$l1" ] && [ -n "$l2" ] && [ "$l1" -lt "$l2" ]
+}
 file_has() { [ -f "$1" ] && grep -Eq -- "$2" "$1"; }
 is_exec_file() { [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ]; }
 is_symlink_to() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
@@ -471,6 +478,136 @@ run_installer --bin-path "$PREBUILT" --skip-compose
 check "--skip-compose exits 0" rc_zero
 check "--skip-compose skips docker compose" not_called '^docker compose'
 check "--skip-compose still invokes ci-gate setup" called '^ci-gate setup .*--profile[= ]sysbox'
+
+# ==============================================================================
+# 10. macOS Lima guest binary staging (--guest-bin-path, cross-build, --skip-vm)
+# ==============================================================================
+mock_go_with_env() {
+  cat > "$MOCKBIN/go" <<'EOF'
+#!/usr/bin/env bash
+printf 'go_env GOOS=%s GOARCH=%s CGO_ENABLED=%s\n' "${GOOS:-}" "${GOARCH:-}" "${CGO_ENABLED:-}" >> "$CALLS"
+printf 'go %s\n' "$*" >> "$CALLS"
+if [ "${1:-}" = "build" ]; then
+  out_arg=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-o" ]; then
+      out_arg="$arg"
+      prev=""
+      continue
+    fi
+    case "$arg" in
+      -o) prev="-o" ;;
+      -o=*) out_arg="${arg#-o=}" ;;
+    esac
+  done
+  if [ -n "$out_arg" ]; then
+    mkdir -p "$(dirname "$out_arg")"
+    cat > "$out_arg" <<'STUB'
+#!/usr/bin/env bash
+printf 'ci-gate %s\n' "$*" >> "$CALLS"
+STUB
+    chmod +x "$out_arg"
+  fi
+fi
+exit 0
+EOF
+  chmod +x "$MOCKBIN/go"
+}
+
+# 10a. --help documents --guest-bin-path and argument validation rejects bad values
+fresh
+mock_uname Darwin 24.0.0 arm64
+mock_sysctl "Apple M3 Pro" 1
+run_installer --help
+check "--help documents --guest-bin-path" out_has '--guest-bin-path'
+
+run_installer --guest-bin-path
+check "missing --guest-bin-path value exits non-zero" rc_nonzero
+
+run_installer --guest-bin-path "$T/does-not-exist"
+check "non-existent --guest-bin-path exits non-zero" rc_nonzero
+
+# 10b. --guest-bin-path stages provided Linux arm64 binary into Lima VM before ci-gate setup without go build
+fresh
+mock_uname Darwin 24.0.0 arm64
+mock_sysctl "Apple M3 Pro" 1
+mock_limactl
+mock_go_with_env
+GUEST_BIN="$T/prebuilt-ci-gate-linux-arm64"
+cp "$PREBUILT" "$GUEST_BIN"
+run_installer --bin-path "$PREBUILT" --guest-bin-path "$GUEST_BIN"
+check "Darwin --guest-bin-path exits 0" rc_zero
+check "Darwin --guest-bin-path does not invoke go build" not_called '^go build '
+check "Darwin --guest-bin-path copies binary into Lima VM" called "^limactl copy .*${GUEST_BIN}.*ci-gate:"
+check "Darwin --guest-bin-path installs binary to /usr/local/bin/ci-gate inside Lima VM" called '^limactl shell .*ci-gate.*sudo install -m 0755 .* /usr/local/bin/ci-gate'
+check "Darwin --guest-bin-path copies guest binary before ci-gate setup" called_before '^limactl copy ' '^ci-gate setup '
+check "Darwin --guest-bin-path installs guest binary before ci-gate setup" called_before '^limactl shell .*sudo install -m 0755 .* /usr/local/bin/ci-gate' '^ci-gate setup '
+
+# 10c. Without --guest-bin-path on macOS, cross-builds linux/arm64 and stages into Lima VM before ci-gate setup
+fresh
+mock_uname Darwin 24.0.0 arm64
+mock_sysctl "Apple M3 Pro" 1
+mock_limactl
+mock_go_with_env
+run_installer --bin-path "$PREBUILT"
+check "Darwin guest cross-build exits 0" rc_zero
+check "Darwin guest cross-build sets GOOS=linux GOARCH=arm64 CGO_ENABLED=0" called '^go_env GOOS=linux GOARCH=arm64 CGO_ENABLED=0$'
+check "Darwin guest cross-build invokes go build" called '^go build '
+check "Darwin guest cross-build copies binary into Lima VM" called '^limactl copy .*ci-gate:'
+check "Darwin guest cross-build installs binary to /usr/local/bin/ci-gate inside Lima VM" called '^limactl shell .*ci-gate.*sudo install -m 0755 .* /usr/local/bin/ci-gate'
+check "Darwin guest cross-build copies guest binary before ci-gate setup" called_before '^limactl copy ' '^ci-gate setup '
+check "Darwin guest cross-build installs guest binary before ci-gate setup" called_before '^limactl shell .*sudo install -m 0755 .* /usr/local/bin/ci-gate' '^ci-gate setup '
+
+# 10d. --skip-vm on macOS skips guest binary staging into Lima VM
+fresh
+mock_uname Darwin 24.0.0 arm64
+mock_sysctl "Apple M3 Pro" 1
+mock_limactl
+mock_go_with_env
+GUEST_BIN="$T/prebuilt-ci-gate-linux-arm64"
+cp "$PREBUILT" "$GUEST_BIN"
+run_installer --bin-path "$PREBUILT" --guest-bin-path "$GUEST_BIN" --skip-vm
+check "Darwin --skip-vm with --guest-bin-path exits 0" rc_zero
+check "Darwin --skip-vm skips limactl copy" not_called '^limactl copy'
+check "Darwin --skip-vm skips limactl shell" not_called '^limactl shell'
+check "Darwin --skip-vm skips guest go build" not_called '^go build '
+
+# ==============================================================================
+# 11. Linux/WSL2 docker compose plugin check
+# ==============================================================================
+mock_docker_without_compose() {
+  cat > "$MOCKBIN/docker" <<'EOF'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >> "$CALLS"
+if [ "${1:-}" = "compose" ]; then
+  printf "docker: 'compose' is not a docker command.\n" >&2
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x "$MOCKBIN/docker"
+}
+
+# 11a. Missing docker-compose-plugin fails with clear remediation and does not invoke docker compose up
+fresh
+mock_uname Linux 6.8.0-generic x86_64
+mock_docker_without_compose
+run_installer --bin-path "$PREBUILT"
+check "missing docker compose plugin exits non-zero" rc_nonzero
+check "missing docker compose plugin checks docker compose version" called '^docker compose version'
+check "missing docker compose plugin mentions docker-compose-plugin" out_has 'docker-compose-plugin'
+check "missing docker compose plugin mentions --skip-compose" out_has '--skip-compose'
+check "missing docker compose plugin does not invoke docker compose up" not_called '^docker compose .*-f .*up'
+
+# 11b. --skip-compose succeeds even when docker compose plugin is missing
+fresh
+mock_uname Linux 6.8.0-generic x86_64
+mock_docker_without_compose
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "missing docker compose plugin with --skip-compose exits 0" rc_zero
+check "missing docker compose plugin with --skip-compose skips docker compose" not_called '^docker compose'
+check "missing docker compose plugin with --skip-compose still runs ci-gate setup" called '^ci-gate setup .*--profile[= ]sysbox'
 
 printf '\npassed: %d, failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
