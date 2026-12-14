@@ -168,6 +168,7 @@
 # the setup with URLs.
 # END-USAGE
 set -euo pipefail
+if { true >&1; } 2>/dev/null; then exec 3>&1; fi
 
 # Kept for `install`, which says whether ~/.local/bin is on the PATH it was
 # started from; the PATH below is the one every command here runs with.
@@ -216,7 +217,9 @@ GH_VERSION_FALLBACK=2.97.0
 FLAG_JSON=""
 die() {
   if [ -n "${FLAG_JSON:-}" ]; then
-    python3 -c 'import json,sys; print(json.dumps({"schema": 1, "ok": False, "error": sys.argv[1]}))' "$*"
+    local err_out=1
+    { true >&3; } 2>/dev/null && err_out=3
+    python3 -c 'import json,sys; print(json.dumps({"schema": 1, "ok": False, "error": sys.argv[1]}))' "$*" >&"$err_out"
   fi
   printf '✗ %s\n' "$*" >&2
   exit 1
@@ -844,9 +847,9 @@ unlock_wait_start() {
   # stays on the caller's stdin, stdout or stderr, so a caller reading our
   # output gets EOF at once.
   if command -v setsid >/dev/null 2>&1; then
-    printf '%s' "$token" | setsid "$BASH" "$SCRIPT_PATH" "${args[@]}" >/dev/null 2>&1
+    printf '%s' "$token" | setsid "$BASH" "$SCRIPT_PATH" "${args[@]}" >/dev/null 2>&1 3>&-
   else
-    printf '%s' "$token" | ( trap '' HUP; exec "$BASH" "$SCRIPT_PATH" "${args[@]}" ) >/dev/null 2>&1
+    printf '%s' "$token" | ( trap '' HUP; exec "$BASH" "$SCRIPT_PATH" "${args[@]}" ) >/dev/null 2>&1 3>&-
   fi
 }
 
@@ -893,7 +896,7 @@ unlock_waiter() {
   local token
   token=$(cat)
   [ -n "$token" ] || exit 1
-  unlock_wait_for_gate </dev/null >/dev/null 2>&1 &
+  unlock_wait_for_gate </dev/null >/dev/null 2>&1 3>&- &
 }
 
 unlock_wait_for_gate() {
@@ -1106,7 +1109,8 @@ resolve_repo() {
 
 cmd_adopt() {
   parse_flags "$@"
-  local path=${POSITIONAL_ARGS[0]:?adopt needs a checkout path or owner/repo}
+  [ -n "${POSITIONAL_ARGS[0]:-}" ] || die "adopt needs a checkout path or owner/repo"
+  local path=${POSITIONAL_ARGS[0]}
   need_gh
   local repo meta visibility archived
   repo=$(resolve_repo "$path")
@@ -1127,7 +1131,7 @@ print(d.get("visibility",""), str(d.get("isArchived",False)).lower())' <<<"$meta
   gh repo edit "$repo" --remove-topic "$OLD_DOCKER_TOPIC" >/dev/null 2>&1 || true
   rm -f "$STATE_ROOT/cache/registry"
   if [ -n "$FLAG_JSON" ]; then
-    (cmd_sync) >/dev/null 2>&1 || true
+    (FLAG_JSON="" cmd_sync) >/dev/null 2>&1 || true
     local report_out=""
     report_out=$(repo_report "$repo" "$(label_of)" 2>/dev/null || true)
     python3 -c 'import json,sys
@@ -1139,7 +1143,7 @@ for line in sys.stdin.read().splitlines():
 print(json.dumps({"schema": 1, "ok": True, "repo": repo, "adopted": True, "warnings": warnings}))' "$repo" <<<"$report_out"
   else
     ok "$repo is in the registry — nothing kept warm; a runner is raised when work is queued for it"
-    (cmd_sync) >/dev/null 2>&1 || true
+    (FLAG_JSON="" cmd_sync) >/dev/null 2>&1 || true
     note "it still runs on GitHub until: ci-runner.sh on <owner/repo>"
     # What the repository still needs, read from GitHub and written nowhere. Its
     # findings are advice: adopting succeeded, so they do not change the status.
@@ -1150,14 +1154,15 @@ print(json.dumps({"schema": 1, "ok": True, "repo": repo, "adopted": True, "warni
 
 cmd_forget() {
   parse_flags "$@"
-  local path=${POSITIONAL_ARGS[0]:?forget needs a checkout path or owner/repo}
+  [ -n "${POSITIONAL_ARGS[0]:-}" ] || die "forget needs a checkout path or owner/repo"
+  local path=${POSITIONAL_ARGS[0]}
   need_gh
   local repo; repo=$(resolve_repo "$path")
   gh repo edit "$repo" --remove-topic "$TOPIC" >/dev/null
   gh repo edit "$repo" --remove-topic "$COLD_TOPIC" >/dev/null 2>&1 || true
   gh repo edit "$repo" --remove-topic "$OLD_DOCKER_TOPIC" >/dev/null 2>&1 || true
   rm -f "$STATE_ROOT/cache/registry"
-  (cmd_sync) >/dev/null 2>&1 || true
+  (FLAG_JSON="" cmd_sync) >/dev/null 2>&1 || true
   if [ -n "$FLAG_JSON" ]; then
     python3 -c 'import json,sys; print(json.dumps({"schema": 1, "ok": True, "repo": sys.argv[1], "adopted": False}))' "$repo"
   else
@@ -1423,7 +1428,8 @@ cmd_on() {
   if [ -n "$FLAG_ALL" ]; then
     target="--all"
   else
-    target=${POSITIONAL_ARGS[0]:?on needs a checkout path, owner/repo or --all}
+    [ -n "${POSITIONAL_ARGS[0]:-}" ] || die "on needs a checkout path, owner/repo or --all"
+    target=${POSITIONAL_ARGS[0]}
   fi
   need_gh
   local repo repos label online refused=0 entries="" line out=1
@@ -1496,7 +1502,8 @@ cmd_off() {
   if [ -n "$FLAG_ALL" ]; then
     target="--all"
   else
-    target=${POSITIONAL_ARGS[0]:?off needs a checkout path, owner/repo or --all}
+    [ -n "${POSITIONAL_ARGS[0]:-}" ] || die "off needs a checkout path, owner/repo or --all"
+    target=${POSITIONAL_ARGS[0]}
   fi
   need_gh
   local repo repos out=1 entries=""
@@ -1640,7 +1647,8 @@ cmd_status() {
     cmd_status_json
     return
   fi
-  local path=${POSITIONAL_ARGS[0]:?status needs a checkout path or owner/repo}
+  [ -n "${POSITIONAL_ARGS[0]:-}" ] || die "status needs a checkout path or owner/repo"
+  local path=${POSITIONAL_ARGS[0]}
   need_gh
   local repo slug label value gate remaining destination defer
   repo=$(resolve_repo "$path"); slug=$(slug_of "$repo"); label=$(label_of); gate=$GATE_NAME
