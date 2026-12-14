@@ -2016,7 +2016,6 @@ case "${1:-}" in
   forget)  shift; cmd_forget "$@" ;;
   list)    shift; cmd_list "$@" ;;
   sync)    shift; cmd_sync "$@" ;;
-  mcp)     shift; exec python3 -B "$SCRIPT_DIR/mcp/ci_runner_mcp.py" "$@" ;;
   autoswitch) shift; cmd_autoswitch "$@" ;;
   watch)   shift; cmd_watch "$@" ;;
   unwatch) shift; cmd_unwatch "$@" ;;
