@@ -28,6 +28,7 @@ import (
 	"github.com/hanzhad/docker-ci-gate/internal/network"
 	"github.com/hanzhad/docker-ci-gate/internal/registry"
 	"github.com/hanzhad/docker-ci-gate/internal/setup"
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -36,15 +37,16 @@ var (
 )
 
 type cliDeps struct {
-	defaultSocketPath string
-	defaultTCPAddr    string
-	defaultTokenFile  string
-	defaultPATDir     string
-	defaultGitHubURL  string
-	httpTimeout       time.Duration
-	tmpfsChecker      auth.TmpfsChecker
-	setupChecker      func(context.Context) setup.Report
-	firewallInstaller func(context.Context, setup.FirewallInstallOptions) error
+	defaultSocketPath    string
+	defaultTCPAddr       string
+	defaultTokenFile     string
+	defaultPATDir        string
+	defaultGitHubURL     string
+	httpTimeout          time.Duration
+	tmpfsChecker         auth.TmpfsChecker
+	setupChecker         func(context.Context) setup.Report
+	setupCheckerWithOpts func(context.Context, setup.Options) setup.Report
+	firewallInstaller    func(context.Context, setup.FirewallInstallOptions) error
 }
 
 func defaultCLIDeps() cliDeps {
@@ -165,7 +167,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  status        Show current gate status")
 	_, _ = fmt.Fprintln(w, "  pause         Pause spawning new runner containers")
 	_, _ = fmt.Fprintln(w, "  resume        Resume spawning runner containers")
-	_, _ = fmt.Fprintln(w, "  setup         Check WSL2 Kata 4.4 host readiness and print remediation")
+	_, _ = fmt.Fprintln(w, "  setup         Check host readiness for the active profile and print remediation")
 	_, _ = fmt.Fprintln(w, "  doctor        Check host readiness, config, and Control API /v2/health")
 	_, _ = fmt.Fprintln(w, "  mcp           Run the stdio MCP server (ci_status, ci_doctor, ci_job_logs)")
 	_, _ = fmt.Fprintln(w, "  version       Print version and commit information")
@@ -224,7 +226,7 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 
 	patStore := auth.NewPATStore(cfg.Paths.PATDir)
 	forgeClient := forge.NewGitHubAdapter(patStore)
-	dockerClient := daemon.NewCLIDockerClient(daemon.WithDockerImage(runnerImage))
+	dockerClient := newDaemonDockerClient(cfg, runnerImage)
 
 	podNetMgr := daemon.NewDockerPodNetworkManager(
 		network.NewManager(nil),
@@ -237,13 +239,7 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	if hostStateDir := strings.TrimSpace(os.Getenv("CI_GATE_STATE_DIR")); hostStateDir != "" {
 		gitSeedMgr.WithHostScratchRoot(filepath.Join(hostStateDir, "scratch"))
 	}
-	opts := []daemon.Option{
-		daemon.WithBuildInfo(version, commit),
-		daemon.WithLogger(logf),
-		daemon.WithRunnerImage(runnerImage),
-		daemon.WithPodNetwork(podNetMgr),
-		daemon.WithGitSeed(gitSeedMgr),
-	}
+	opts := newDaemonOptions(cfg, runnerImage, logf, podNetMgr, gitSeedMgr)
 	if regCacheDir := strings.TrimSpace(os.Getenv("CI_REGISTRY_CACHE_DIR")); regCacheDir != "" {
 		capBytes := int64(registry.DefaultCacheCapGB) << 30
 		if rawGB := strings.TrimSpace(os.Getenv("CI_REGISTRY_CACHE_CAP_GB")); rawGB != "" {
@@ -295,6 +291,40 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	return shutErr
 }
 
+func newDaemonDockerClient(cfg config.Config, runnerImage string) *daemon.CLIDockerClient {
+	profile := cfg.EffectiveRuntimeProfile()
+	return daemon.NewCLIDockerClient(
+		daemon.WithDockerImage(runnerImage),
+		daemon.WithDockerRuntimeProfile(profile),
+		daemon.WithRuntime(profile.OCIRuntime()),
+	)
+}
+
+func newDaemonOptions(
+	cfg config.Config,
+	runnerImage string,
+	logf func(string, ...any),
+	podNetMgr daemon.PodNetworkManager,
+	gitSeedMgr daemon.GitSeedManager,
+) []daemon.Option {
+	profile := cfg.EffectiveRuntimeProfile()
+	opts := []daemon.Option{
+		daemon.WithBuildInfo(version, commit),
+		daemon.WithRunnerImage(runnerImage),
+		daemon.WithRuntimeProfile(profile),
+	}
+	if logf != nil {
+		opts = append(opts, daemon.WithLogger(logf))
+	}
+	if podNetMgr != nil {
+		opts = append(opts, daemon.WithPodNetwork(podNetMgr))
+	}
+	if gitSeedMgr != nil {
+		opts = append(opts, daemon.WithGitSeed(gitSeedMgr))
+	}
+	return opts
+}
+
 func loadDaemonAPIToken(path string) (auth.APIToken, error) {
 	tok, err := auth.LoadAPIToken(path)
 	if err == nil {
@@ -313,6 +343,8 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 	var useStdin bool
 	var wait bool
 	var waitWorker bool
+	var unwrap bool
+	var wrapCmd string
 	var owner string
 	var timeoutRaw string
 	var patDir string
@@ -321,6 +353,8 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 	fs.BoolVar(&useStdin, "stdin", false, "Read PAT from stdin")
 	fs.BoolVar(&wait, "wait", false, "Wait for readiness and store PAT asynchronously")
 	fs.BoolVar(&waitWorker, "wait-worker", false, "Internal detached unlock worker")
+	fs.BoolVar(&unwrap, "unwrap", false, "Unwrap stdin payload via PIN_VAULT_WRAP before validation")
+	fs.StringVar(&wrapCmd, "wrap-cmd", "", "Override PIN_VAULT_WRAP executable path")
 	fs.StringVar(&owner, "owner", "", "Target GitHub owner/org (defaults to GET /user login)")
 	fs.StringVar(&timeoutRaw, "timeout", auth.DefaultUnlockTimeout.String(), "Timeout for --wait retries")
 	fs.StringVar(&patDir, "pat-dir", deps.defaultPATDir, "PAT directory")
@@ -332,6 +366,9 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 	if fs.NArg() > 0 {
 		return errors.New("PAT must be supplied via stdin, not as positional arguments")
 	}
+	if waitWorker && (unwrap || strings.TrimSpace(wrapCmd) != "") {
+		return errors.New("--wait-worker cannot be combined with --unwrap or --wrap-cmd")
+	}
 
 	timeout, err := parseDurationOrSeconds(timeoutRaw)
 	if err != nil {
@@ -342,6 +379,7 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 		PATDir:        patDir,
 		GitHubBaseURL: githubURL,
 		TmpfsChecker:  deps.tmpfsChecker,
+		WrapCommand:   strings.TrimSpace(wrapCmd),
 		LogWriter:     stderr,
 	}
 
@@ -349,6 +387,7 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 		Owner:   owner,
 		Wait:    wait,
 		Timeout: timeout,
+		Unwrap:  unwrap,
 		Stdin:   stdin,
 	}
 
@@ -636,6 +675,51 @@ func runResumeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	return nil
 }
 
+func runSetupCheck(ctx context.Context, deps cliDeps, opts setup.Options) setup.Report {
+	if deps.setupCheckerWithOpts != nil {
+		return deps.setupCheckerWithOpts(ctx, opts)
+	}
+	if deps.setupChecker != nil {
+		return deps.setupChecker(ctx)
+	}
+	return setup.Run(ctx, opts)
+}
+
+func validateProfileFlag(raw string) (config.RuntimeProfile, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	profile := config.RuntimeProfile(trimmed)
+	if !profile.IsValid() {
+		return "", fmt.Errorf("invalid --profile %q: expected kata-dragonball, kata-vz, or sysbox", trimmed)
+	}
+	return profile, nil
+}
+
+func loadConfigWithProfilePresence(path string) (config.Config, bool, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return config.Config{}, false, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, false, nil
+	}
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return cfg, false, nil
+	}
+	val, ok := raw["runtime_profile"]
+	if !ok || val == nil {
+		return cfg, false, nil
+	}
+	if s, isStr := val.(string); isStr && strings.TrimSpace(s) == "" {
+		return cfg, false, nil
+	}
+	return cfg, true, nil
+}
+
 func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -643,9 +727,13 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	var asJSON bool
 	var printFirewall bool
 	var installFirewall bool
+	var profileRaw string
+	var configPath string
 	fs.BoolVar(&asJSON, "json", false, "Print readiness report as JSON")
 	fs.BoolVar(&printFirewall, "print-firewall", false, "Print the firewall script and systemd unit to stdout")
 	fs.BoolVar(&installFirewall, "install-firewall", false, "Install and enable ci-gate-firewall.service (requires root)")
+	fs.StringVar(&profileRaw, "profile", "", "Runtime profile (kata-dragonball, kata-vz, sysbox)")
+	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -658,6 +746,11 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	}
 	if asJSON && (printFirewall || installFirewall) {
 		return errors.New("--json cannot be combined with --print-firewall or --install-firewall")
+	}
+
+	profileOverride, err := validateProfileFlag(profileRaw)
+	if err != nil {
+		return err
 	}
 
 	if printFirewall {
@@ -677,12 +770,35 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 		return nil
 	}
 
-	var report setup.Report
-	if deps.setupChecker != nil {
-		report = deps.setupChecker(ctx)
-	} else {
-		report = setup.Run(ctx, setup.Options{})
+	var checks []setup.CheckResult
+	var opts setup.Options
+	if strings.TrimSpace(configPath) != "" {
+		cfg, hasProfile, err := loadConfigWithProfilePresence(configPath)
+		if err != nil {
+			checks = append(checks, setup.CheckResult{
+				Name:        "config",
+				Status:      setup.StatusFail,
+				Detail:      fmt.Sprintf("load %s: %v", configPath, err),
+				Remediation: "Fix configuration errors in the config.yaml file passed to --config.",
+			})
+		} else {
+			checks = append(checks, setup.CheckResult{
+				Name:   "config",
+				Status: setup.StatusPass,
+				Detail: fmt.Sprintf("loaded %s (%d repos)", configPath, len(cfg.Repos)),
+			})
+			if hasProfile {
+				opts.RuntimeProfile = cfg.RuntimeProfile
+			}
+		}
 	}
+	if profileOverride != "" {
+		opts.RuntimeProfile = profileOverride
+	}
+
+	hostReport := runSetupCheck(ctx, deps, opts)
+	checks = append(checks, hostReport.Checks...)
+	report := setup.BuildReport(checks)
 
 	if err := writeSetupReport(stdout, report, asJSON); err != nil {
 		return err
@@ -699,9 +815,11 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 
 	var asJSON bool
 	var configPath string
+	var profileRaw string
 	var tFlags controlTransportFlags
 	fs.BoolVar(&asJSON, "json", false, "Print doctor report as JSON")
 	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
+	fs.StringVar(&profileRaw, "profile", "", "Runtime profile override (kata-dragonball, kata-vz, sysbox)")
 	registerTransportFlags(fs, &tFlags)
 
 	if err := fs.Parse(args); err != nil {
@@ -711,12 +829,18 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 
+	profileOverride, err := validateProfileFlag(profileRaw)
+	if err != nil {
+		return err
+	}
+
 	ctx := context.Background()
 	effectiveDeps := deps
 	var checks []setup.CheckResult
+	var opts setup.Options
 
 	if strings.TrimSpace(configPath) != "" {
-		cfg, err := config.Load(configPath)
+		cfg, hasProfile, err := loadConfigWithProfilePresence(configPath)
 		if err != nil {
 			checks = append(checks, setup.CheckResult{
 				Name:        "config",
@@ -730,6 +854,9 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 				Status: setup.StatusPass,
 				Detail: fmt.Sprintf("loaded %s (%d repos)", configPath, len(cfg.Repos)),
 			})
+			if hasProfile {
+				opts.RuntimeProfile = cfg.RuntimeProfile
+			}
 			if strings.TrimSpace(cfg.ControlSocket) != "" {
 				effectiveDeps.defaultSocketPath = strings.TrimSpace(cfg.ControlSocket)
 			}
@@ -741,13 +868,11 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 			}
 		}
 	}
-
-	var hostReport setup.Report
-	if deps.setupChecker != nil {
-		hostReport = deps.setupChecker(ctx)
-	} else {
-		hostReport = setup.Run(ctx, setup.Options{})
+	if profileOverride != "" {
+		opts.RuntimeProfile = profileOverride
 	}
+
+	hostReport := runSetupCheck(ctx, effectiveDeps, opts)
 	checks = append(checks, hostReport.Checks...)
 
 	client, err := resolveControlClient(tFlags, effectiveDeps)

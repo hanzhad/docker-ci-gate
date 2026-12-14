@@ -1309,9 +1309,10 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 			if dockerClient.Image != "ci-runner:v2" {
 				t.Fatalf("dockerClient.Image = %q, want ci-runner:v2", dockerClient.Image)
 			}
-			args := dockerClient.BuildRunArgs(daemon.RunPodSpec{
+			args, err := dockerClient.BuildRunArgs(daemon.RunPodSpec{
 				Name:      "pod-1",
 				Repo:      "acme/demo",
+				JITConfig: "jit-test",
 				JobID:     1,
 				RunnerID:  "r-1",
 				SlotClass: config.SlotLittle,
@@ -1321,6 +1322,9 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 				Network:   "net-1",
 				IPv4:      "10.200.0.2",
 			})
+			if err != nil {
+				t.Fatalf("BuildRunArgs: %v", err)
+			}
 			joined := strings.Join(args, " ")
 			if !strings.Contains(joined, "--runtime "+tc.wantOCI) {
 				t.Fatalf("BuildRunArgs missing --runtime %s: %v", tc.wantOCI, args)
