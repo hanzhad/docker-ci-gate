@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "docker-ci-gate": {
+      "command": "ci-runner",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

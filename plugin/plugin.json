@@ -1,0 +1,8 @@
+{
+  "name": "docker-ci-gate",
+  "version": "1.0.0",
+  "description": "Manage ephemeral Docker self-hosted GitHub Actions runners behind a tmpfs credential gate.",
+  "skills": [
+    "skills/docker-ci-gate"
+  ]
+}

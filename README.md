@@ -3,81 +3,90 @@
 [![CI](https://github.com/hanzhad/docker-ci-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/hanzhad/docker-ci-gate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Single-use Docker self-hosted GitHub Actions runners behind a `tmpfs` credential gate — outbound-only, zero warm runners, and zero long-lived tokens exposed to PR code.
+Run single-use Docker self-hosted GitHub Actions runners behind a `tmpfs` credential gate.
 
 ## Why
 
-Running GitHub Actions on your own hardware usually forces an ugly trade-off: either long-lived runner containers hold your PAT and share state between PRs, or you expose inbound webhooks over a tunnel.
+- **`ci-gate` (~30 MB):** Holds the GitHub PAT in `tmpfs` RAM, polls repositories outbound, and mints single-use JIT tokens. It never runs repository code.
+- **`ci-runner` (`--rm`):** Starts only for queued jobs, uses one single-use credential, shares the machine CPU budget (`--cpu-shares`), and exits.
 
-`docker-ci-gate` splits the problem into two containers:
+## Platform Support
 
-- **`ci-gate` (always on, ~30 MB):** holds the GitHub PAT strictly in `tmpfs` RAM (never written to disk, locked after every reboot until unlocked via `stdin` or [`pin-vault`](https://github.com/hanzhad/pin-vault)), polls registered repositories outbound, and mints single-use JIT runner tokens. It never executes repository code.
-- **`ci-runner` (ephemeral `--rm`):** spawned only when GitHub has a queued job, receives a single-use credential good for one job, runs under a shared machine-wide core budget (`--cpu-shares`), and exits.
-
-## Architecture
-
-```mermaid
-flowchart LR
-  GH["GitHub Actions Queue"] <-- "Outbound polling (no tunnel/port)" --> Gate["ci-gate (tmpfs PAT in RAM)"]
-  Unlock["pin-vault / stdin unlock"] -->|RAM-only PAT| Gate
-  Gate -->|"Spawn --rm + JIT token"| Little["ci-runner (little: lint/unit)"]
-  Gate -->|"Spawn --rm + JIT token"| Big["ci-runner (big: e2e/build)"]
-```
+| Platform | Mode | Install Command |
+| --- | --- | --- |
+| `Linux / VPS` | Local gate and runners | `python3 scripts/install.py local` |
+| `macOS` | Local Docker or SSH | `python3 scripts/install.py local` |
+| `Windows via SSH` | Remote `ssh -T` client | `python3 scripts/install.py --ssh mybox` |
 
 ## Quick Start
 
 ```sh
-# 1. Build images (ci-runner:local + ci-gate:local) and install ~/.local/bin/ci-runner
 ./ci-runner.sh install --budget 10 --host mybox
-
-# 2. Register repositories this machine serves
 ./ci-runner.sh adopt owner/repo
-
-# 3. Start the gate and unlock it with a fine-grained PAT via stdin
 ./ci-runner.sh up
 printf '%s\n' "$GITHUB_GATE_PAT" | ./ci-runner.sh unlock --stdin
-
-# 4. Switch a repository's workflows to run locally and inspect status
-./ci-runner.sh on owner/repo
-./ci-runner.sh status
-./ci-runner.sh doctor
+./ci-runner.sh on owner/repo --json
+./ci-runner.sh status --json
 ```
 
-> **Note on `unlock`:** `ci-runner.sh unlock` without `--stdin` reads from `pbpaste` (macOS only). On Linux and Windows/WSL, pass `--stdin` or wire [`pin-vault`](https://github.com/hanzhad/pin-vault) as your receiver.
+Pass `--stdin` to `unlock` on Linux and Windows, or use [`pin-vault`](https://github.com/hanzhad/pin-vault).
 
-## Runner Classes & Core Budget
+## CLI `--json` Contracts
 
-Two classes share one machine-wide budget in cores via `--cpu-shares` (so idle capacity is never wasted, while contended jobs get proportional CPU):
+- `ci-runner status [target] --json`: Gate state, budget, and repository switch state.
+- `ci-runner list --json`: Adopted repositories and `CI_RUNNER` state.
+- `ci-runner adopt <target> --json` / `forget <target> --json`: Register or remove a repository.
+- `ci-runner on <target> --json` / `off <target> --json`: Toggle local vs GitHub-hosted runners.
+- `ci-runner budget [N --big-cap M | --reset] --json`: Read, update, or reset live budget.
+- `ci-runner pause --json` / `resume --json`: Pause or resume runner scheduling.
 
-| Class | Label | Intended Workload |
+## Plugin & MCP Setup
+
+```sh
+python3 scripts/install.py local --client all --yes
+python3 scripts/install.py --ssh mybox --client all --yes
+```
+
+**Antigravity** (`~/.gemini/config/plugins/docker-ci-gate/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "docker-ci-gate": { "command": "ci-runner", "args": ["mcp"] }
+  }
+}
+```
+
+**Claude Code** (`~/.claude.json`) and **Cursor** (`~/.cursor/mcp.json`) over SSH:
+
+```json
+{
+  "mcpServers": {
+    "docker-ci-gate": {
+      "command": "ssh",
+      "args": ["-T", "-o", "BatchMode=yes", "mybox", "ci-runner", "mcp"]
+    }
+  }
+}
+```
+
+## Approval Matrix & Security
+
+| Policy | Tools / Commands | Scope |
 | --- | --- | --- |
-| `little` | `self-hosted, Linux, X64, little` | Lint, typecheck, unit tests |
-| `big` | `self-hosted, Linux, X64, big` | Browser e2e, heavy builds |
-| `now` | `..., now` | Preempts normal queue when urgent |
-| `mega` | `..., mega` | Drains other runners and takes the full machine budget |
+| `allow` | `ci_status`, `ci_list` | Read-only gate and repository checks. |
+| `ask` | `ci_adopt`, `ci_on`, `ci_off`, `ci_budget`, `ci_pause_resume` | Registry, routing, budget, and schedule mutations. |
+| CLI-only | `unlock`, `redeploy`, `install`, `build`, `seed`, `up`, `down`, `drain`, `purge` | Never exposed via MCP. Run in an owner terminal. |
 
-## Documentation & Tests
+## Verification & Docs
 
-- [Architecture & Scheduling](docs/architecture.md) — `cpu-shares` vs `--cpus`, `mega` draining, outbound-only networking, per-repo volume `flock`, and `status.schema.json`.
-- [Operations Runbook](docs/operations.md) — PAT permissions, switching workflows via `CI_RUNNER` repo vars, Windows/WSL keepalive, `watch` autoswitch, multi-machine `--defer`, and troubleshooting.
-- [Security Policy](SECURITY.md) & [Contributing](CONTRIBUTING.md)
+See [Architecture](docs/architecture.md), [Operations](docs/operations.md), [Security](SECURITY.md), and [Contributing](CONTRIBUTING.md).
 
-```bash
-python3 -m unittest discover -s tests -v
+```sh
+python3 -B -m unittest discover -s tests -v
 bash tests/test-ci-runner-images-blockers.sh
 bash tests/test-ci-runner-cli-status.sh
 bash tests/test-ci-runner-gate-scheduler.sh
-python3 scripts/scan.py --tree .
-python3 scripts/scan.py --history
+python3 -B scripts/scan.py --tree .
+python3 -B scripts/scan.py --history
 ```
-
-## Local Agentic Engineering Stack
-
-| Repository | Role |
-| --- | --- |
-| [`agent-dev-slots`](https://github.com/hanzhad/agent-dev-slots) | Isolated, leased dev containers for parallel coding agents |
-| [`pin-vault`](https://github.com/hanzhad/pin-vault) | PIN-protected, machine-bound credential vault with `stdin` daemon unlock |
-| [`docker-ci-gate`](https://github.com/hanzhad/docker-ci-gate) *(this repo)* | Single-use Docker GitHub Actions runners behind a tmpfs credential gate |
-| [`pr-auto-review`](https://github.com/hanzhad/pr-auto-review) | Sandboxed continuous PR auto-reviewer across repositories |
-| [`pr-gate`](https://github.com/hanzhad/pr-gate) | Deterministic zero-dependency PR merge gate and NDJSON watcher |
-| [`ops-console`](https://github.com/hanzhad/ops-console) | Local operations console for slots, CI gate queue, and GitHub API quota |
