@@ -933,3 +933,412 @@ func TestCLIAndLauncherHaveNoExcludedTerms(t *testing.T) {
 		}
 	}
 }
+
+func writeCLIWrapScript(t *testing.T, unwrapped string) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "pin-vault-wrap")
+	body := `#!/bin/sh
+if [ "$1" != "unwrap" ]; then
+  echo "unexpected subcommand: $1" >&2
+  exit 2
+fi
+got=$(cat)
+if [ "$got" != "wrapped-secret-payload" ]; then
+  echo "unexpected wrapped stdin" >&2
+  exit 3
+fi
+printf '%s\n' "` + unwrapped + `"
+`
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatalf("WriteFile wrap script failed: %v", err)
+	}
+	return script
+}
+
+func TestCLIUnlockUnwrapFlagsAndWaitWorkerGuard(t *testing.T) {
+	const unwrappedSecret = "synthetic-pat-cli-unwrap-0001"
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+unwrappedSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"login":"AcmeOrg"}`)
+	}))
+	defer gh.Close()
+
+	wrapScript := writeCLIWrapScript(t, unwrappedSecret)
+
+	// 1. --unwrap + --wrap-cmd unwraps stdin and stores token.
+	patDir := filepath.Join(t.TempDir(), "pat.d")
+	deps := cliDeps{
+		defaultPATDir:    patDir,
+		defaultGitHubURL: gh.URL,
+		tmpfsChecker:     func(string) error { return nil },
+	}
+	var stdout, stderr bytes.Buffer
+	code := runCLI(
+		[]string{"unlock", "--stdin", "--unwrap", "--wrap-cmd", wrapScript, "--pat-dir", patDir, "--github-url", gh.URL},
+		strings.NewReader("wrapped-secret-payload"),
+		&stdout,
+		&stderr,
+		deps,
+	)
+	if code != 0 {
+		t.Fatalf("unlock --unwrap --wrap-cmd failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "unlocked" {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+	store := auth.NewPATStore(patDir, auth.WithTmpfsChecker(deps.tmpfsChecker))
+	got, err := store.GetToken("acmeorg")
+	if err != nil {
+		t.Fatalf("GetToken(acmeorg) failed: %v", err)
+	}
+	if got != unwrappedSecret {
+		t.Fatalf("stored token = %q, want %q", got, unwrappedSecret)
+	}
+
+	// 2. --unwrap without --wrap-cmd uses PIN_VAULT_WRAP env var.
+	patDirEnv := filepath.Join(t.TempDir(), "pat-env.d")
+	t.Setenv("PIN_VAULT_WRAP", wrapScript)
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI(
+		[]string{"unlock", "--stdin", "--unwrap", "--pat-dir", patDirEnv, "--github-url", gh.URL},
+		strings.NewReader("wrapped-secret-payload"),
+		&stdout,
+		&stderr,
+		deps,
+	)
+	if code != 0 {
+		t.Fatalf("unlock --unwrap via PIN_VAULT_WRAP failed: code=%d stderr=%s", code, stderr.String())
+	}
+
+	// 3. --wait-worker rejects --unwrap and --wrap-cmd.
+	for _, args := range [][]string{
+		{"unlock", "--wait-worker", "--unwrap"},
+		{"unlock", "--wait-worker", "--wrap-cmd", wrapScript},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI(args, strings.NewReader(""), &stdout, &stderr, deps)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for %v, got 0", args)
+		}
+		if !strings.Contains(stderr.String(), "wait-worker") {
+			t.Fatalf("expected wait-worker error for %v, got %q", args, stderr.String())
+		}
+	}
+
+	// 4. Bare --wait-worker fails cleanly without fd 3/4 (or unsupported on darwin/windows).
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"unlock", "--wait-worker"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code == 0 {
+		t.Fatal("expected non-zero exit for bare --wait-worker")
+	}
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && !strings.Contains(stderr.String(), "only supported on unix") {
+		t.Fatalf("expected non-unix error on %s, got %q", runtime.GOOS, stderr.String())
+	}
+}
+
+func TestCLISetupProfileAndConfigFlags(t *testing.T) {
+	dir := t.TempDir()
+	readyReport := setup.BuildReport([]setup.CheckResult{
+		{Name: "runtime", Status: setup.StatusPass, Detail: "ready"},
+	})
+
+	var called bool
+	var gotOpts setup.Options
+	deps := defaultCLIDeps()
+	deps.setupCheckerWithOpts = func(_ context.Context, opts setup.Options) setup.Report {
+		called = true
+		gotOpts = opts
+		return readyReport
+	}
+
+	// 1. Invalid --profile fails before invoking setupCheckerWithOpts.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"setup", "--profile", "podman", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for invalid --profile, got %d", code)
+	}
+	if called {
+		t.Fatal("setupCheckerWithOpts must not be called on invalid --profile")
+	}
+
+	// 2. --profile sysbox passes RuntimeSysbox to setupCheckerWithOpts.
+	called = false
+	gotOpts = setup.Options{}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"setup", "--profile", "sysbox", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !called {
+		t.Fatalf("setup --profile sysbox failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if gotOpts.RuntimeProfile != config.RuntimeSysbox {
+		t.Fatalf("setup opts.RuntimeProfile = %q, want %q", gotOpts.RuntimeProfile, config.RuntimeSysbox)
+	}
+
+	// 3. --config with explicit runtime_profile: kata-vz propagates kata-vz.
+	cfgVZ := filepath.Join(dir, "config-vz.yaml")
+	if err := os.WriteFile(cfgVZ, []byte("runtime_profile: kata-vz\nrepos:\n  - acme/demo\n"), 0o600); err != nil {
+		t.Fatalf("write config-vz.yaml: %v", err)
+	}
+	called = false
+	gotOpts = setup.Options{}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"setup", "--config", cfgVZ, "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !called {
+		t.Fatalf("setup --config kata-vz failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if gotOpts.RuntimeProfile != config.RuntimeKataVZ {
+		t.Fatalf("setup opts.RuntimeProfile = %q, want %q", gotOpts.RuntimeProfile, config.RuntimeKataVZ)
+	}
+
+	// 4. --profile overrides --config runtime_profile.
+	called = false
+	gotOpts = setup.Options{}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"setup", "--config", cfgVZ, "--profile", "sysbox", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !called {
+		t.Fatalf("setup --config + --profile override failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if gotOpts.RuntimeProfile != config.RuntimeSysbox {
+		t.Fatalf("setup override opts.RuntimeProfile = %q, want %q", gotOpts.RuntimeProfile, config.RuntimeSysbox)
+	}
+
+	// 5. --config omitting runtime_profile leaves opts.RuntimeProfile empty (darwin chip auto-selection).
+	cfgOmit := filepath.Join(dir, "config-omit.yaml")
+	if err := os.WriteFile(cfgOmit, []byte("host_tag: mac-mini\nrepos:\n  - acme/demo\n"), 0o600); err != nil {
+		t.Fatalf("write config-omit.yaml: %v", err)
+	}
+	called = false
+	gotOpts = setup.Options{RuntimeProfile: config.RuntimeKataDragonball}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"setup", "--config", cfgOmit, "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !called {
+		t.Fatalf("setup --config omit failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if gotOpts.RuntimeProfile != "" {
+		t.Fatalf("setup opts.RuntimeProfile = %q, want empty when omitted in YAML", gotOpts.RuntimeProfile)
+	}
+
+	// 6. Missing or invalid --config includes failing config check in setup.Report and exits 1.
+	badYAML := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badYAML, []byte("unknown_key: true\n"), 0o600); err != nil {
+		t.Fatalf("write bad.yaml: %v", err)
+	}
+	for _, badPath := range []string{filepath.Join(dir, "missing.yaml"), badYAML} {
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{"setup", "--config", badPath, "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 1 {
+			t.Fatalf("expected exit 1 for bad --config %s, got %d", badPath, code)
+		}
+		var rep setup.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("decode setup --config failure JSON (%s): %v (raw=%q)", badPath, err, stdout.String())
+		}
+		if rep.OK {
+			t.Fatalf("expected Report.OK=false for bad --config %s", badPath)
+		}
+		foundFailConfig := false
+		for _, c := range rep.Checks {
+			if c.Name == "config" && c.Status == setup.StatusFail {
+				foundFailConfig = true
+			}
+		}
+		if !foundFailConfig {
+			t.Fatalf("expected failing config check for %s, got %+v", badPath, rep.Checks)
+		}
+	}
+}
+
+func TestCLIDoctorProfileAndConfigFlags(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "api.sock")
+	ctrl := &cliTestController{snapshot: newCLITestSnapshot("doctor-prof-ver")}
+	srv, err := control.NewServer(ctrl, control.Options{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	readyReport := setup.BuildReport([]setup.CheckResult{
+		{Name: "runtime", Status: setup.StatusPass, Detail: "ready"},
+	})
+	var called bool
+	var gotOpts setup.Options
+	deps := defaultCLIDeps()
+	deps.defaultSocketPath = sockPath
+	deps.setupCheckerWithOpts = func(_ context.Context, opts setup.Options) setup.Report {
+		called = true
+		gotOpts = opts
+		return readyReport
+	}
+
+	// 1. Invalid --profile fails before invoking setupCheckerWithOpts.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "--profile", "invalid-prof", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for invalid doctor --profile, got %d", code)
+	}
+	if called {
+		t.Fatal("setupCheckerWithOpts must not be called on invalid doctor --profile")
+	}
+
+	// 2. doctor --profile sysbox passes RuntimeSysbox.
+	called = false
+	gotOpts = setup.Options{}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "--profile", "sysbox", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !called {
+		t.Fatalf("doctor --profile sysbox failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if gotOpts.RuntimeProfile != config.RuntimeSysbox {
+		t.Fatalf("doctor opts.RuntimeProfile = %q, want %q", gotOpts.RuntimeProfile, config.RuntimeSysbox)
+	}
+
+	// 3. doctor --config with runtime_profile: kata-vz uses kata-vz.
+	cfgVZ := filepath.Join(dir, "doctor-vz.yaml")
+	if err := os.WriteFile(cfgVZ, []byte("runtime_profile: kata-vz\ncontrol_socket: "+sockPath+"\nrepos:\n  - acme/demo\n"), 0o600); err != nil {
+		t.Fatalf("write doctor-vz.yaml: %v", err)
+	}
+	called = false
+	gotOpts = setup.Options{}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "--config", cfgVZ, "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !called {
+		t.Fatalf("doctor --config kata-vz failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if gotOpts.RuntimeProfile != config.RuntimeKataVZ {
+		t.Fatalf("doctor opts.RuntimeProfile = %q, want %q", gotOpts.RuntimeProfile, config.RuntimeKataVZ)
+	}
+
+	// 4. doctor --config + --profile sysbox overrides config profile.
+	called = false
+	gotOpts = setup.Options{}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "--config", cfgVZ, "--profile", "sysbox", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !called {
+		t.Fatalf("doctor --config + --profile override failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if gotOpts.RuntimeProfile != config.RuntimeSysbox {
+		t.Fatalf("doctor override opts.RuntimeProfile = %q, want %q", gotOpts.RuntimeProfile, config.RuntimeSysbox)
+	}
+
+	// 5. doctor --config omitting runtime_profile leaves opts.RuntimeProfile empty.
+	cfgOmit := filepath.Join(dir, "doctor-omit.yaml")
+	if err := os.WriteFile(cfgOmit, []byte("control_socket: "+sockPath+"\nrepos:\n  - acme/demo\n"), 0o600); err != nil {
+		t.Fatalf("write doctor-omit.yaml: %v", err)
+	}
+	called = false
+	gotOpts = setup.Options{RuntimeProfile: config.RuntimeKataDragonball}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "--config", cfgOmit, "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !called {
+		t.Fatalf("doctor --config omit failed: code=%d called=%t stderr=%s", code, called, stderr.String())
+	}
+	if gotOpts.RuntimeProfile != "" {
+		t.Fatalf("doctor opts.RuntimeProfile = %q, want empty when omitted in YAML", gotOpts.RuntimeProfile)
+	}
+}
+
+func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
+	cases := []struct {
+		name        string
+		profile     config.RuntimeProfile
+		wantProfile config.RuntimeProfile
+		wantOCI     string
+	}{
+		{
+			name:        "empty-defaults-to-dragonball",
+			profile:     "",
+			wantProfile: config.RuntimeKataDragonball,
+			wantOCI:     config.OCIRuntimeKataDragonball,
+		},
+		{
+			name:        "kata-vz",
+			profile:     config.RuntimeKataVZ,
+			wantProfile: config.RuntimeKataVZ,
+			wantOCI:     config.OCIRuntimeKataVZ,
+		},
+		{
+			name:        "sysbox",
+			profile:     config.RuntimeSysbox,
+			wantProfile: config.RuntimeSysbox,
+			wantOCI:     config.OCIRuntimeSysbox,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.RuntimeProfile = tc.profile
+			cfg.Paths.StateDir = t.TempDir()
+			cfg.Paths.PauseFile = filepath.Join(cfg.Paths.StateDir, "paused")
+			cfg.Paths.PATDir = filepath.Join(cfg.Paths.StateDir, "pat.d")
+
+			dockerClient := newDaemonDockerClient(cfg, "ci-runner:v2")
+			if dockerClient.RuntimeProfile != tc.wantProfile {
+				t.Fatalf("dockerClient.RuntimeProfile = %q, want %q", dockerClient.RuntimeProfile, tc.wantProfile)
+			}
+			if dockerClient.Runtime != tc.wantOCI {
+				t.Fatalf("dockerClient.Runtime = %q, want %q", dockerClient.Runtime, tc.wantOCI)
+			}
+			if dockerClient.Image != "ci-runner:v2" {
+				t.Fatalf("dockerClient.Image = %q, want ci-runner:v2", dockerClient.Image)
+			}
+			args := dockerClient.BuildRunArgs(daemon.RunPodSpec{
+				Name:      "pod-1",
+				Repo:      "acme/demo",
+				JobID:     1,
+				RunnerID:  "r-1",
+				SlotClass: config.SlotLittle,
+				JobClass:  config.SlotLittle,
+				CPUs:      2,
+				MemoryMiB: 2048,
+				Network:   "net-1",
+				IPv4:      "10.200.0.2",
+			})
+			joined := strings.Join(args, " ")
+			if !strings.Contains(joined, "--runtime "+tc.wantOCI) {
+				t.Fatalf("BuildRunArgs missing --runtime %s: %v", tc.wantOCI, args)
+			}
+			if !strings.Contains(joined, "CI_RUNTIME_PROFILE="+string(tc.wantProfile)) {
+				t.Fatalf("BuildRunArgs missing CI_RUNTIME_PROFILE=%s: %v", tc.wantProfile, args)
+			}
+
+			patStore := auth.NewPATStore(cfg.Paths.PATDir, auth.WithTmpfsChecker(func(string) error { return nil }))
+			forgeClient := forge.NewGitHubAdapter(patStore)
+			opts := newDaemonOptions(cfg, "ci-runner:v2", nil, nil, nil)
+			d, err := daemon.NewDaemon(cfg, forgeClient, dockerClient, patStore, opts...)
+			if err != nil {
+				t.Fatalf("NewDaemon failed: %v", err)
+			}
+			if d == nil {
+				t.Fatal("NewDaemon returned nil daemon")
+			}
+		})
+	}
+}
