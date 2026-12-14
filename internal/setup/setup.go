@@ -40,8 +40,6 @@ const (
 	DefaultKernelReleasePath = "/proc/sys/kernel/osrelease"
 	// DefaultDockerDataRoot is the default Docker data-root directory.
 	DefaultDockerDataRoot = "/var/lib/docker"
-	// DefaultLimaInstance is the default Lima VM instance name on macOS.
-	DefaultLimaInstance = "ci-gate"
 )
 
 // DefaultKataConfigPaths lists standard locations for the Kata Dragonball TOML config.
@@ -81,11 +79,9 @@ type Options struct {
 	RunCmd               CommandRunner
 	IsWSL                func() bool
 	GOOS                 string
-	GOARCH               string
 	RuntimeProfile       config.RuntimeProfile
 	KernelReleasePath    string
 	DockerDataRoot       string
-	LimaInstance         string
 	PinVaultWrap         string
 	KVMPath              string
 	WSLConfPath          string
@@ -148,10 +144,6 @@ func Run(ctx context.Context, opts Options) Report {
 	if goos == "" {
 		goos = runtime.GOOS
 	}
-	goarch := strings.TrimSpace(opts.GOARCH)
-	if goarch == "" {
-		goarch = runtime.GOARCH
-	}
 
 	if opts.RuntimeProfile != "" && !opts.RuntimeProfile.IsValid() {
 		return BuildReport([]CheckResult{
@@ -188,19 +180,10 @@ func Run(ctx context.Context, opts Options) Report {
 	if kernelReleasePath == "" {
 		kernelReleasePath = DefaultKernelReleasePath
 	}
-	limaInstance := strings.TrimSpace(opts.LimaInstance)
-	if limaInstance == "" {
-		limaInstance = strings.TrimSpace(os.Getenv("CI_GATE_LIMA_INSTANCE"))
-	}
-	if limaInstance == "" {
-		limaInstance = DefaultLimaInstance
-	}
 	pinVaultWrap := strings.TrimSpace(opts.PinVaultWrap)
 	if pinVaultWrap == "" {
 		pinVaultWrap = strings.TrimSpace(os.Getenv("PIN_VAULT_WRAP"))
 	}
-	_ = goarch
-	_ = limaInstance
 
 	if goos != "linux" {
 		if goos == "darwin" {
