@@ -79,9 +79,11 @@ type Options struct {
 	RunCmd               CommandRunner
 	IsWSL                func() bool
 	GOOS                 string
+	GOARCH               string
 	RuntimeProfile       config.RuntimeProfile
 	KernelReleasePath    string
 	DockerDataRoot       string
+	LimaInstance         string
 	PinVaultWrap         string
 	KVMPath              string
 	WSLConfPath          string
@@ -144,6 +146,10 @@ func Run(ctx context.Context, opts Options) Report {
 	if goos == "" {
 		goos = runtime.GOOS
 	}
+	goarch := strings.TrimSpace(opts.GOARCH)
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
 
 	if opts.RuntimeProfile != "" && !opts.RuntimeProfile.IsValid() {
 		return BuildReport([]CheckResult{
@@ -187,16 +193,8 @@ func Run(ctx context.Context, opts Options) Report {
 
 	if goos != "linux" {
 		if goos == "darwin" {
-			return BuildReport([]CheckResult{
-				{
-					Name:        "host_os",
-					Status:      StatusFail,
-					Detail:      "macOS readiness checks are not enabled in this build",
-					Remediation: "Run ci-gate setup inside Linux or WSL2.",
-				},
-				checkWSLSystemd(fsys, false, wslConfPath),
-				checkWindowsKeepaliveTask(ctx, false, runCmd, keepaliveTask),
-			})
+			instance := resolveLimaInstance(opts.LimaInstance)
+			return runDarwinChecks(ctx, fsys, runCmd, goarch, opts.RuntimeProfile, instance, wslConfPath, keepaliveTask)
 		}
 		return BuildReport([]CheckResult{
 			{

@@ -1,0 +1,60 @@
+# Lima template for Apple M3/M4 macOS hosts running ci-gate with Kata Containers (vz).
+vmType: "vz"
+arch: "aarch64"
+nestedVirtualization: true
+cpus: 4
+memory: "8GiB"
+disk: "80GiB"
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+
+# Disable all host filesystem sharing into the guest VM.
+mounts: []
+
+portForwards:
+  - guestIP: "127.0.0.1"
+    guestPort: 47291
+    hostIP: "127.0.0.1"
+    hostPort: 47291
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends ca-certificates curl gnupg iptables jq kmod
+
+      if ! command -v docker >/dev/null 2>&1; then
+        curl -fsSL https://get.docker.com | sh
+      fi
+
+      mkdir -p /etc/docker
+      cat <<'EOF' > /etc/docker/daemon.json
+      {
+        "firewall-backend": "iptables",
+        "runtimes": {
+          "kata": {
+            "runtimeType": "io.containerd.kata.v2"
+          }
+        }
+      }
+      EOF
+
+      echo "xt_physdev" > /etc/modules-load.d/ci-gate.conf
+      modprobe xt_physdev || true
+
+      mkdir -p /run/gate
+      if ! grep -q " /run/gate " /etc/fstab; then
+        echo "tmpfs /run/gate tmpfs rw,nosuid,nodev,mode=0755 0 0" >> /etc/fstab
+      fi
+      mountpoint -q /run/gate || mount /run/gate
+
+      systemctl enable --now docker
+
+      if [ ! -x /usr/local/bin/ci-gate ]; then
+        echo "ci-gate: install Linux arm64 ci-gate binary to /usr/local/bin/ci-gate" >&2
+      fi
