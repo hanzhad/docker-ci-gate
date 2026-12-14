@@ -1,20 +1,22 @@
 # Operations Runbook (v2)
 
-This runbook covers WSL2 host prerequisites, startup, RAM-only PAT unlock, and verification for `ci-gate` v2.
+This runbook covers host prerequisites, configuration, RAM-only PAT unlock, verification, and `delivery-gate` integration for `ci-gate` v2.
 
-## 1. One-Time WSL2 Host Prerequisites
+## 1. Host Prerequisites by Runtime Profile
 
-### Enable KVM and Systemd
+Select one runtime profile for your host:
+
+- `kata-dragonball`: WSL2 or Linux with `/dev/kvm` and Kata Containers `4.4.0`.
+- `sysbox`: Native Linux or VPS without KVM (`kernel >= 6.3`, `Sysbox >= 0.7.2`), or Apple M1/M2 via Lima.
+- `kata-vz`: Apple M3/M4 macOS (`darwin`) via Lima `vz`.
+
+### WSL2 + Kata 4.4.0 (`kata-dragonball`)
 
 1. Add `nestedVirtualization=true` under `[wsl2]` in `%USERPROFILE%\.wslconfig`.
 2. Add `[boot]` and `systemd=true` to `/etc/wsl.conf`.
 3. Run `wsl --shutdown` from PowerShell to restart WSL2.
 4. Verify `/dev/kvm` exists and is readable and writable by your user.
-
-### Configure Kata Containers 4.4.0 (Dragonball)
-
-1. Install Kata Containers 4.4.0 with the Dragonball hypervisor.
-2. Register `io.containerd.kata-rs.v2` in `/etc/docker/daemon.json`:
+5. Install Kata Containers `4.4.0` with the Dragonball hypervisor and register `io.containerd.kata-rs.v2` in `/etc/docker/daemon.json`:
 
 ```json
 {
@@ -26,27 +28,42 @@ This runbook covers WSL2 host prerequisites, startup, RAM-only PAT unlock, and v
 }
 ```
 
-3. Set `default_maxmemory = 0` and `default_maxvcpus = 0` under `[hypervisor.dragonball]` in `/etc/kata-containers/configuration.toml` (and `/etc/kata-containers/configuration-dragonball.toml` if present).
-4. Restart Docker:
-
-```sh
-sudo systemctl restart docker
-```
-
-### Register the Windows Keepalive Logon Task
-
-WSL2 shuts down when no Windows process holds it open. Run this command from PowerShell once:
+6. Set `default_maxmemory = 0` and `default_maxvcpus = 0` under `[hypervisor.dragonball]` in `/etc/kata-containers/configuration.toml` (and `/etc/kata-containers/configuration-dragonball.toml` if present).
+7. Run `sudo systemctl restart docker`.
+8. Register the Windows keepalive logon task once from PowerShell:
 
 ```powershell
 .\windows\install-tasks.ps1
 ```
 
-### Install the Pod Isolation Firewall Service
+### Native Linux and VPS Without KVM (`sysbox`)
+
+1. Verify your Linux kernel is `6.3` or newer (`uname -r`).
+2. Install Sysbox `0.7.2` or newer (`sysbox-runc --version`) and register `sysbox-runc` in `/etc/docker/daemon.json`:
+
+```json
+{
+  "firewall-backend": "iptables",
+  "runtimes": {
+    "sysbox-runc": {
+      "path": "/usr/bin/sysbox-runc"
+    }
+  }
+}
+```
+
+3. Verify the Docker `data-root` uses `ext4`, `btrfs`, `zfs`, or `xfs` formatted with `ftype=1`.
+4. Run `sudo systemctl restart docker`.
+5. Run `ci-gate setup --profile sysbox` after installing the firewall service below.
+
+`ci-gate setup --profile sysbox` skips `/dev/kvm`, `wsl_systemd`, and `windows_keepalive_task` checks outside WSL2.
+
+### Install the Pod Isolation Firewall Service (Linux and WSL2)
 
 > [!WARNING]
-> Ensure Docker uses the `iptables` firewall backend, `ufw` and `firewalld` are inactive, and `xt_physdev` is available before you enable the firewall service.
+> Verify Docker uses the `iptables` firewall backend, `ufw` and `firewalld` are inactive, and `xt_physdev` is loaded before enabling the firewall service.
 
-1. Inspect the generated script and systemd unit without root:
+1. Inspect the generated firewall script and systemd unit without root:
 
 ```sh
 ci-gate setup --print-firewall
@@ -58,14 +75,28 @@ ci-gate setup --print-firewall
 sudo ci-gate setup --install-firewall
 ```
 
-3. Run `ci-gate setup` to verify all host prerequisites pass.
+3. Run `ci-gate setup` (or `ci-gate setup --profile sysbox`) to confirm all host checks pass.
+
+### macOS Apple Silicon via Lima (`kata-vz` and `sysbox`)
+
+> [!WARNING]
+> Keep `mounts: []` empty in the Lima configuration. Never mount macOS host directories into the runner VM.
+
+1. Install Lima (`limactl`) on your Apple Silicon (`arm64`) Mac.
+2. Create the VM using the template for your chip:
+   - **Apple M3/M4 (`kata-vz`):** `limactl start --name=ci-gate lima/ci-gate-kata-vz.yaml` (`vmType: "vz"`, `nestedVirtualization: true`, `io.containerd.kata.v2`).
+   - **Apple M1/M2 (`sysbox`):** `limactl start --name=ci-gate lima/ci-gate-sysbox.yaml` (`vmType: "vz"`, `nestedVirtualization: false`, `sysbox-runc >= 0.7.2`).
+3. Both templates forward guest `127.0.0.1:47291` to host `127.0.0.1:47291` and install `/usr/local/bin/ci-gate` inside the guest.
+4. Export `CI_GATE_LIMA_INSTANCE` if your instance name differs from `ci-gate`.
+5. Run `ci-gate setup` on macOS to verify `lima_cli`, `macos_chip_profile`, `lima_instance`, `lima_no_mounts`, and `lima_guest_runtime`.
 
 ## 2. Configuration and Startup
 
-1. Create `~/.config/ci-gate/config.yaml`:
+1. Create `~/.config/ci-gate/config.yaml` (or inside your Lima guest for macOS):
 
 ```yaml
 host_tag: my-host
+runtime_profile: kata-dragonball
 repos:
   - acme/demo
 slots:
@@ -81,7 +112,9 @@ slots:
     count: 0
 ```
 
-2. Export the host Docker socket GID and state directory, then build and start the stack:
+Set `runtime_profile` to `kata-dragonball`, `kata-vz`, or `sysbox`. When omitted, `config.yaml` defaults to `kata-dragonball`, while `ci-gate setup` and `ci-gate doctor` auto-select `kata-vz` or `sysbox` by chip on macOS.
+
+2. Export the Docker socket GID and state directory, then start the stack:
 
 ```sh
 export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
@@ -90,37 +123,58 @@ export CI_GATE_STATE_DIR="$HOME/.local/state/ci-gate"
 docker compose up -d --build
 ```
 
-`docker-compose.yml` mounts `/run/gate` as `tmpfs`, exposes the Control API on `127.0.0.1:47291`, and starts `ci-gate`, `ci-egress`, and `ci-registry`.
+`docker-compose.yml` mounts `/run/gate` as `tmpfs`, binds the Control API on `127.0.0.1:47291`, and starts `ci-gate`, `ci-egress`, and `ci-registry`. Set `CI_REGISTRY_CACHE_CAP_GB` to override the pull-through cache size limit.
 
 ## 3. Token Permissions and RAM-Only Unlock
 
 Create a fine-grained GitHub PAT per owner or organization with these permissions:
 
-- **Administration:** Read & Write (registers ephemeral self-hosted JIT runners).
+- **Administration:** Read & Write (registers single-use JIT runners).
 - **Actions:** Read & Write (polls queued workflow jobs).
 - **Metadata:** Read-only (required by GitHub API).
-- **Contents:** Read (optional; enables bare git mirror seeding, skipped cleanly if omitted).
+- **Contents:** Read (optional; enables bare git mirror seeding).
 
-Unlock the gate after startup or reboot so the PAT lives only in RAM-only `tmpfs` (`/run/gate/pat.d`):
+### Direct `stdin` Unlock
+
+Unlock the gate after startup or reboot so the PAT stays only in `tmpfs` RAM (`/run/gate/pat.d`):
 
 ```sh
 printf '%s\n' "$GITHUB_GATE_PAT" | ci-gate unlock --owner <owner> --stdin
 ```
 
-For unattended reboot recovery behind a single PIN, pair `ci-gate` with [`pin-vault`](https://github.com/hanzhad/pin-vault). Configure `ci-gate unlock --owner <owner> --stdin` as the `pin-vault` receiver command so tokens never touch disk.
+On macOS (`darwin`), `ci-gate unlock --stdin` forwards stdin via `limactl shell <instance> -- ci-gate unlock --stdin`. It omits the token from arguments and environment variables.
+
+### Wrapped Unlock with `pin-vault` and `PIN_VAULT_WRAP`
+
+For unattended reboot recovery behind a PIN, pair `ci-gate` with [`pin-vault`](https://github.com/hanzhad/pin-vault).
+
+- **Plaintext pipe:** Configure `pin-vault` to pipe the unwrapped PAT to `ci-gate unlock --owner <owner> --stdin`.
+- **Wrapped blob (`--unwrap`):** Export `PIN_VAULT_WRAP=/path/to/pin-vault` or pass `--wrap-cmd <path>`. Pipe up to `64` KiB of wrapped data into `ci-gate unlock --owner <owner> --stdin --unwrap`. `ci-gate` runs `<wrap-cmd> unwrap` directly without a shell and scrubs buffers immediately.
+
+> [!WARNING]
+> Never combine `--unwrap` or `--wrap-cmd` with `--wait-worker`. Keep wrapped payloads off disk and terminal logs.
 
 ## 4. Verification and Troubleshooting
 
-Run these commands to verify host readiness, daemon health, and scheduling:
+Run these commands to verify readiness, control reachability, and active pods:
 
-- `ci-gate setup`: checks `/dev/kvm`, `/etc/wsl.conf`, Kata 4.4.0 Dragonball config, firewall prerequisites, and the Windows keepalive task.
-- `ci-gate doctor`: runs host readiness checks, validates `config.yaml` (with `--config`), and probes Control API `/v2/health`.
-- `ci-gate status`: prints lock state, pause state, slot utilization (`little`, `big`, `mega`), active pods, and queue depth.
-- `docker compose logs -f ci-gate`: streams daemon polling, scheduling, and pod lifecycle logs.
+- `ci-gate setup [--profile <profile>] [--config <path>]`: validates host prerequisites (`--profile` overrides `runtime_profile`).
+- `ci-gate doctor [--profile <profile>] [--config <path>]`: checks host readiness, validates `config.yaml`, and probes Control API `/v2/health`.
+- `ci-gate status [--json]`: prints lock state, pause state, `little`/`big`/`mega` slot usage, active pods, queue items, and rate limits (`status.v2.schema.json`).
+- `ci-gate pause` / `ci-gate resume`: pauses or resumes new pod launches without killing active jobs.
+- `docker compose logs -f ci-gate`: streams polling, scheduling, and pod lifecycle logs.
 
 ### Inner `docker compose` Services and `NO_PROXY`
 
-Runner pods route outbound HTTP and HTTPS traffic through `ci-egress` via `HTTP_PROXY` and `HTTPS_PROXY`.
+Runner pods route outbound HTTP and HTTPS requests through `ci-egress` using `HTTP_PROXY` and `HTTPS_PROXY`.
 
 - Non-HTTP TCP services (such as Postgres or Redis) bypass `HTTP_PROXY` automatically.
-- HTTP clients inside a job that target bare inner `docker compose` service names (for example `http://api:8080`) route to `ci-egress` unless excluded. Add each bare service hostname to `NO_PROXY` (or unset `HTTP_PROXY` and `HTTPS_PROXY` for that client).
+- HTTP clients inside a job that target inner `docker compose` service names (for example `http://api:8080`) route to `ci-egress` unless excluded. Add each bare service hostname to `NO_PROXY` or unset `HTTP_PROXY` and `HTTPS_PROXY` for that client.
+
+## 5. Integrating with `delivery-gate`
+
+`docker-ci-gate` serves repository workflows targeted by [`delivery-gate`](https://github.com/hanzhad/delivery-gate) without exposing forge write tokens inside runner containers.
+
+- **Runner routing:** Target self-hosted jobs at `little`, `big`, `mega`, or legacy `local-docker-light`, `local-docker`, and `local-docker-mega` labels.
+- **Live queue inspection:** Run `delivery-gate <PR> --watch` on the host. Use `ci-gate status --json` (`status.v2.schema.json`) or `ci-gate mcp` (`ci_status`, `ci_doctor`, `ci_job_logs`) to inspect queue pressure.
+- **Security boundary:** `delivery-gate` coordinates pull request gates on the host, while `ci-gate` schedules untrusted workflow steps inside single-use sandboxes.
