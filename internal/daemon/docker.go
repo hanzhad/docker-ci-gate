@@ -224,9 +224,14 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		return nil, fmt.Errorf("invalid runtime profile %q", profile)
 	}
 
+	clientProfile := c.RuntimeProfile
+	if clientProfile == "" {
+		clientProfile = config.RuntimeKataDragonball
+	}
+
 	runtimeName := strings.TrimSpace(spec.Runtime)
 	if runtimeName == "" {
-		if spec.RuntimeProfile != "" {
+		if spec.RuntimeProfile != "" && spec.RuntimeProfile != clientProfile {
 			runtimeName = spec.RuntimeProfile.OCIRuntime()
 		} else if strings.TrimSpace(c.Runtime) != "" {
 			runtimeName = strings.TrimSpace(c.Runtime)
