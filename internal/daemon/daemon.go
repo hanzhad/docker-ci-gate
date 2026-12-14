@@ -76,6 +76,15 @@ func WithRunnerImage(image string) Option {
 	}
 }
 
+// WithRuntimeProfile overrides the runtime profile propagated to spawned runner pods.
+func WithRuntimeProfile(profile config.RuntimeProfile) Option {
+	return func(d *Daemon) {
+		if profile.IsValid() {
+			d.runtimeProfile = profile
+		}
+	}
+}
+
 // WithPodNetwork configures per-pod /29 network allocation and orphan sweeping.
 func WithPodNetwork(mgr PodNetworkManager) Option {
 	return func(d *Daemon) {
@@ -122,6 +131,7 @@ type Daemon struct {
 	version              string
 	commit               string
 	runnerImage          string
+	runtimeProfile       config.RuntimeProfile
 	podNet               PodNetworkManager
 	gitSeed              GitSeedManager
 	registryCache        RegistryCacheCapper
@@ -160,6 +170,7 @@ func NewDaemon(
 		version:             "dev",
 		commit:              "unknown",
 		runnerImage:         DefaultRunnerImage,
+		runtimeProfile:      cfg.EffectiveRuntimeProfile(),
 		registryCapInterval: DefaultRegistryCapInterval,
 	}
 	for _, opt := range opts {
@@ -498,8 +509,9 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		}
 
 		spec := RunPodSpec{
-			Name:        sp.RunnerName,
-			Image:       d.runnerImage,
+			Name:           sp.RunnerName,
+			Image:          d.runnerImage,
+			RuntimeProfile: d.runtimeProfile,
 			JITConfig:   jit,
 			Repo:        sp.Repo,
 			JobID:       sp.JobID,

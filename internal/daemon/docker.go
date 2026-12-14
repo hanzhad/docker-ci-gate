@@ -30,6 +30,10 @@ const (
 	DefaultRunnerImage = "ci-runner:latest"
 	// DefaultKataRuntime is the containerd Kata 4.4+ Dragonball runtime name.
 	DefaultKataRuntime = "io.containerd.kata-rs.v2"
+	// DefaultKataVZRuntime is the macOS Apple Virtualization Kata runtime name.
+	DefaultKataVZRuntime = "io.containerd.kata.v2"
+	// DefaultSysboxRuntime is the Sysbox unprivileged container runtime name.
+	DefaultSysboxRuntime = "sysbox-runc"
 	// DefaultSeedVolume is the read-only Docker volume seeded with Node and Playwright.
 	DefaultSeedVolume = "ci-runner-seed"
 	// DefaultEphemeralSizeGB is the sparse ext4 disk size allocated inside each Kata pod.
@@ -40,6 +44,7 @@ const (
 type RunPodSpec struct {
 	Name            string
 	Image           string
+	RuntimeProfile  config.RuntimeProfile
 	Runtime         string
 	JITConfig       string
 	Repo            string
@@ -74,10 +79,11 @@ type CommandRunner func(ctx context.Context, name string, args ...string) ([]byt
 
 // CLIDockerClient implements DockerClient via the docker CLI.
 type CLIDockerClient struct {
-	Image       string
-	Runtime     string
-	StopTimeout int
-	runCmd      CommandRunner
+	Image          string
+	RuntimeProfile config.RuntimeProfile
+	Runtime        string
+	StopTimeout    int
+	runCmd         CommandRunner
 }
 
 // CLIDockerOption configures a CLIDockerClient.
@@ -88,6 +94,16 @@ func WithDockerImage(image string) CLIDockerOption {
 	return func(c *CLIDockerClient) {
 		if strings.TrimSpace(image) != "" {
 			c.Image = strings.TrimSpace(image)
+		}
+	}
+}
+
+// WithDockerRuntimeProfile sets the runtime profile and its default OCI runtime.
+func WithDockerRuntimeProfile(profile config.RuntimeProfile) CLIDockerOption {
+	return func(c *CLIDockerClient) {
+		if profile.IsValid() {
+			c.RuntimeProfile = profile
+			c.Runtime = profile.OCIRuntime()
 		}
 	}
 }
@@ -122,10 +138,11 @@ func WithCommandRunner(fn CommandRunner) CLIDockerOption {
 // NewCLIDockerClient constructs a CLIDockerClient with Kata 4.4 defaults.
 func NewCLIDockerClient(opts ...CLIDockerOption) *CLIDockerClient {
 	c := &CLIDockerClient{
-		Image:       DefaultRunnerImage,
-		Runtime:     DefaultKataRuntime,
-		StopTimeout: DefaultStopTimeoutSeconds,
-		runCmd:      defaultCommandRunner,
+		Image:          DefaultRunnerImage,
+		RuntimeProfile: config.RuntimeKataDragonball,
+		Runtime:        DefaultKataRuntime,
+		StopTimeout:    DefaultStopTimeoutSeconds,
+		runCmd:         defaultCommandRunner,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -136,8 +153,11 @@ func NewCLIDockerClient(opts ...CLIDockerOption) *CLIDockerClient {
 	if strings.TrimSpace(c.Image) == "" {
 		c.Image = DefaultRunnerImage
 	}
+	if !c.RuntimeProfile.IsValid() {
+		c.RuntimeProfile = config.RuntimeKataDragonball
+	}
 	if strings.TrimSpace(c.Runtime) == "" {
-		c.Runtime = DefaultKataRuntime
+		c.Runtime = c.RuntimeProfile.OCIRuntime()
 	}
 	if c.runCmd == nil {
 		c.runCmd = defaultCommandRunner
@@ -193,12 +213,31 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		jobClass = spec.SlotClass
 	}
 
+	profile := spec.RuntimeProfile
+	if profile == "" {
+		profile = c.RuntimeProfile
+	}
+	if profile == "" {
+		profile = config.RuntimeKataDragonball
+	}
+	if !profile.IsValid() {
+		return nil, fmt.Errorf("invalid runtime profile %q", profile)
+	}
+
+	clientProfile := c.RuntimeProfile
+	if clientProfile == "" {
+		clientProfile = config.RuntimeKataDragonball
+	}
+
 	runtimeName := strings.TrimSpace(spec.Runtime)
 	if runtimeName == "" {
-		runtimeName = c.Runtime
-	}
-	if runtimeName == "" {
-		runtimeName = DefaultKataRuntime
+		if spec.RuntimeProfile != "" && spec.RuntimeProfile != clientProfile {
+			runtimeName = spec.RuntimeProfile.OCIRuntime()
+		} else if strings.TrimSpace(c.Runtime) != "" {
+			runtimeName = strings.TrimSpace(c.Runtime)
+		} else {
+			runtimeName = profile.OCIRuntime()
+		}
 	}
 
 	seedVolume := strings.TrimSpace(spec.SeedVolume)
@@ -217,13 +256,17 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		"--runtime", runtimeName,
 		"--name", spec.Name,
 		"--stop-timeout", strconv.Itoa(stopTimeout),
-		"--cap-add=ALL",
-		"--security-opt", "seccomp=unconfined",
-		"--security-opt", "apparmor=unconfined",
-		"--device-cgroup-rule", "b 7:* rwm",
-		"--device-cgroup-rule", "c 10:237 rwm",
-		"--sysctl", "net.ipv4.ip_forward=1",
 	}
+	if profile != config.RuntimeSysbox {
+		args = append(args,
+			"--cap-add=ALL",
+			"--security-opt", "seccomp=unconfined",
+			"--security-opt", "apparmor=unconfined",
+			"--device-cgroup-rule", "b 7:* rwm",
+			"--device-cgroup-rule", "c 10:237 rwm",
+		)
+	}
+	args = append(args, "--sysctl", "net.ipv4.ip_forward=1")
 	if spec.CPUs > 0 {
 		args = append(args, "--cpus", strconv.Itoa(spec.CPUs))
 	}
@@ -243,6 +286,7 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		"--label", fmt.Sprintf("%s=%s", LabelJobClass, jobClass),
 		"--label", fmt.Sprintf("%s=%s", LabelRepo, spec.Repo),
 		"--label", fmt.Sprintf("%s=%d", LabelJobID, spec.JobID),
+		"--env", fmt.Sprintf("CI_RUNTIME_PROFILE=%s", profile),
 		"--env", fmt.Sprintf("JITCONFIG=%s", spec.JITConfig),
 		"--env", fmt.Sprintf("CI_CPUS=%d", spec.CPUs),
 		"--env", fmt.Sprintf("CI_REPO=%s", spec.Repo),
