@@ -309,6 +309,108 @@ func TestRunFirewallPrereqChecks(t *testing.T) {
 			t.Fatalf("unexpected firewall check: %+v", c)
 		}
 	})
+
+	t.Run("xt_physdev_usr_sbin_modprobe_fallback", func(t *testing.T) {
+		fsys := newReadyFakeFS()
+		delete(fsys.stats, "/sys/module/xt_physdev")
+		fsys.files["/proc/modules"] = "overlay 16384 1 - Live 0x0\n"
+		var modprobeCalls []string
+		r := Run(context.Background(), Options{
+			GOOS: "linux",
+			FS:   fsys,
+			RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				switch name {
+				case "modprobe":
+					modprobeCalls = append(modprobeCalls, name)
+					return nil, errors.New("exec: \"modprobe\": executable file not found in $PATH")
+				case "/usr/sbin/modprobe":
+					modprobeCalls = append(modprobeCalls, name)
+					if len(args) != 2 || args[0] != "--dry-run" || args[1] != "xt_physdev" {
+						t.Fatalf("unexpected args for %s: %v", name, args)
+					}
+					return nil, nil
+				case "/sbin/modprobe":
+					modprobeCalls = append(modprobeCalls, name)
+					return nil, nil
+				default:
+					return readyRunner(ctx, name, args...)
+				}
+			},
+			IsWSL: func() bool { return false },
+		})
+		c := findCheck(t, r, "firewall_prereqs")
+		if c.Status != StatusPass {
+			t.Fatalf("expected firewall_prereqs pass via /usr/sbin/modprobe, got: %+v", c)
+		}
+		if got := strings.Join(modprobeCalls, ","); got != "modprobe,/usr/sbin/modprobe" {
+			t.Fatalf("expected modprobe then /usr/sbin/modprobe (without /sbin/modprobe), got: %v", modprobeCalls)
+		}
+	})
+
+	t.Run("xt_physdev_sbin_modprobe_fallback", func(t *testing.T) {
+		fsys := newReadyFakeFS()
+		delete(fsys.stats, "/sys/module/xt_physdev")
+		fsys.files["/proc/modules"] = "overlay 16384 1 - Live 0x0\n"
+		var modprobeCalls []string
+		r := Run(context.Background(), Options{
+			GOOS: "linux",
+			FS:   fsys,
+			RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				switch name {
+				case "modprobe", "/usr/sbin/modprobe":
+					modprobeCalls = append(modprobeCalls, name)
+					return nil, errors.New("not found")
+				case "/sbin/modprobe":
+					modprobeCalls = append(modprobeCalls, name)
+					if len(args) != 2 || args[0] != "--dry-run" || args[1] != "xt_physdev" {
+						t.Fatalf("unexpected args for %s: %v", name, args)
+					}
+					return nil, nil
+				default:
+					return readyRunner(ctx, name, args...)
+				}
+			},
+			IsWSL: func() bool { return false },
+		})
+		c := findCheck(t, r, "firewall_prereqs")
+		if c.Status != StatusPass {
+			t.Fatalf("expected firewall_prereqs pass via /sbin/modprobe, got: %+v", c)
+		}
+		if got := strings.Join(modprobeCalls, ","); got != "modprobe,/usr/sbin/modprobe,/sbin/modprobe" {
+			t.Fatalf("expected modprobe, /usr/sbin/modprobe, /sbin/modprobe in order, got: %v", modprobeCalls)
+		}
+	})
+
+	t.Run("xt_physdev_all_modprobe_paths_fail", func(t *testing.T) {
+		fsys := newReadyFakeFS()
+		delete(fsys.stats, "/sys/module/xt_physdev")
+		fsys.files["/proc/modules"] = "overlay 16384 1 - Live 0x0\n"
+		var modprobeCalls []string
+		r := Run(context.Background(), Options{
+			GOOS: "linux",
+			FS:   fsys,
+			RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				switch name {
+				case "modprobe", "/usr/sbin/modprobe", "/sbin/modprobe":
+					modprobeCalls = append(modprobeCalls, name)
+					return []byte("modprobe: FATAL: Module xt_physdev not found"), errors.New("exit status 1")
+				default:
+					return readyRunner(ctx, name, args...)
+				}
+			},
+			IsWSL: func() bool { return false },
+		})
+		if r.OK {
+			t.Fatal("expected OK=false when all modprobe paths fail")
+		}
+		c := findCheck(t, r, "firewall_prereqs")
+		if c.Status != StatusFail || !strings.Contains(c.Detail, "xt_physdev") {
+			t.Fatalf("expected firewall_prereqs fail with xt_physdev detail, got: %+v", c)
+		}
+		if got := strings.Join(modprobeCalls, ","); got != "modprobe,/usr/sbin/modprobe,/sbin/modprobe" {
+			t.Fatalf("expected all three modprobe paths tried in order, got: %v", modprobeCalls)
+		}
+	})
 }
 
 func TestRunWindowsKeepaliveTaskMissingOnWSL(t *testing.T) {

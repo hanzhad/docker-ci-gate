@@ -579,8 +579,10 @@ func hasXTPhysdevSupport(ctx context.Context, fsys FS, runCmd CommandRunner) boo
 			}
 		}
 	}
-	if _, err := runCmd(ctx, "modprobe", "--dry-run", "xt_physdev"); err == nil {
-		return true
+	for _, bin := range []string{"modprobe", "/usr/sbin/modprobe", "/sbin/modprobe"} {
+		if _, err := runCmd(ctx, bin, "--dry-run", "xt_physdev"); err == nil {
+			return true
+		}
 	}
 	return false
 }
