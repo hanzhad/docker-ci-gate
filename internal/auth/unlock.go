@@ -9,6 +9,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -23,6 +26,8 @@ const (
 
 	defaultRetryInterval = 1 * time.Second
 	maxStdinTokenBytes   = 16 * 1024
+	maxWrappedStdinBytes = 64 * 1024
+	maxWrapStderrBytes   = 4096
 
 	ackOK   byte = 1
 	ackFail byte = 0
@@ -41,6 +46,11 @@ type UnlockClient struct {
 	RetryInterval time.Duration
 	WSLCommand    string
 	WSLBinary     string
+	LimaCommand   string
+	LimaInstance  string
+	LimaBinary    string
+	WrapCommand   string
+	WrapRunner    func(ctx context.Context, exe string, args []string, stdin []byte) ([]byte, error)
 	LogWriter     io.Writer
 }
 
@@ -49,6 +59,7 @@ type UnlockOptions struct {
 	Owner   string
 	Wait    bool
 	Timeout time.Duration
+	Unwrap  bool
 	Stdin   io.Reader
 }
 
@@ -56,8 +67,8 @@ type githubUserResponse struct {
 	Login string `json:"login"`
 }
 
-// Unlock reads a PAT strictly from stdin, validates it against GitHub GET /user,
-// and stores it in PATStore (or delegates to the platform wait/WSL worker).
+// Unlock reads a PAT strictly from stdin, optionally unwraps it via PIN_VAULT_WRAP,
+// validates it against GitHub GET /user, and stores it in PATStore.
 func (c *UnlockClient) Unlock(ctx context.Context, opts UnlockOptions) error {
 	var normOwner string
 	if opts.Owner != "" {
@@ -78,13 +89,121 @@ func (c *UnlockClient) Unlock(ctx context.Context, opts UnlockOptions) error {
 		stdin = os.Stdin
 	}
 
-	tokenBytes, err := readTokenFromStdin(stdin)
+	var tokenBytes []byte
+	var err error
+	if opts.Unwrap {
+		tokenBytes, err = c.unwrapTokenFromStdin(ctx, stdin)
+	} else {
+		tokenBytes, err = readTokenFromStdin(stdin)
+	}
 	if err != nil {
 		return err
 	}
 	defer scrubBytes(tokenBytes)
 
 	return c.unlockPlatform(ctx, tokenBytes, normOwner, opts.Wait, timeout)
+}
+
+func (c *UnlockClient) unwrapTokenFromStdin(ctx context.Context, r io.Reader) ([]byte, error) {
+	rawInput, err := readRawStdin(r, maxWrappedStdinBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer scrubBytes(rawInput)
+
+	exe, err := c.resolveWrapCommand()
+	if err != nil {
+		return nil, err
+	}
+
+	runner := c.WrapRunner
+	if runner == nil {
+		runner = runWrapCommand
+	}
+
+	unwrapped, err := runner(ctx, exe, []string{"unwrap"}, rawInput)
+	scrubBytes(rawInput)
+	if err != nil {
+		scrubBytes(unwrapped)
+		wrapErr := fmt.Errorf("unwrap stdin token: %w", err)
+		c.logRedactedError(wrapErr)
+		return nil, wrapErr
+	}
+	defer scrubBytes(unwrapped)
+
+	return readTokenFromStdin(bytes.NewReader(unwrapped))
+}
+
+func (c *UnlockClient) resolveWrapCommand() (string, error) {
+	raw := strings.TrimSpace(c.WrapCommand)
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("PIN_VAULT_WRAP"))
+	}
+	if raw == "" {
+		return "", fmt.Errorf("%w: PIN_VAULT_WRAP is not set", errPermanentUnlock)
+	}
+
+	resolved := raw
+	hasSep := strings.ContainsRune(raw, filepath.Separator) || strings.ContainsRune(raw, '/') || strings.ContainsRune(raw, '\\')
+	if !hasSep {
+		var err error
+		resolved, err = exec.LookPath(raw)
+		if err != nil {
+			return "", fmt.Errorf("%w: locate wrap command %q: %v", errPermanentUnlock, raw, err)
+		}
+	}
+
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("%w: stat wrap command %q: %v", errPermanentUnlock, resolved, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%w: wrap command %q is a directory", errPermanentUnlock, resolved)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		return "", fmt.Errorf("%w: wrap command %q is not executable", errPermanentUnlock, resolved)
+	}
+	return resolved, nil
+}
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (w *limitedBuffer) Write(p []byte) (int, error) {
+	if w.limit > 0 && w.buf.Len() < w.limit {
+		remain := w.limit - w.buf.Len()
+		if len(p) > remain {
+			_, _ = w.buf.Write(p[:remain])
+		} else {
+			_, _ = w.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func runWrapCommand(ctx context.Context, exe string, args []string, stdin []byte) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Stdin = bytes.NewReader(stdin)
+	stdout := &limitedBuffer{limit: maxStdinTokenBytes + 1}
+	stderr := &limitedBuffer{limit: maxWrapStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	if err := cmd.Run(); err != nil {
+		scrubBytes(stdout.buf.Bytes())
+		msg := strings.TrimSpace(stderr.buf.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+
+	out := make([]byte, stdout.buf.Len())
+	copy(out, stdout.buf.Bytes())
+	scrubBytes(stdout.buf.Bytes())
+	return out, nil
 }
 
 // ValidateAndStore validates tokenBytes against GET /user and writes the token
@@ -234,6 +353,25 @@ func (c *UnlockClient) logRedactedError(err error) {
 		return
 	}
 	_, _ = fmt.Fprintf(c.logWriter(), "unlock error: %v\n", err)
+}
+
+func readRawStdin(r io.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("%w: invalid stdin byte limit", errPermanentUnlock)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+	if err != nil {
+		scrubBytes(raw)
+		return nil, fmt.Errorf("read wrapped payload from stdin: %w", err)
+	}
+	if len(raw) > maxBytes {
+		scrubBytes(raw)
+		return nil, fmt.Errorf("%w: wrapped payload exceeds %d bytes", errPermanentUnlock, maxBytes)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: empty wrapped payload on stdin", errPermanentUnlock)
+	}
+	return raw, nil
 }
 
 func readTokenFromStdin(r io.Reader) ([]byte, error) {

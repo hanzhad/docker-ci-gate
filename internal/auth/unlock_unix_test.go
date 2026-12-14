@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && !darwin
 
 package auth
 
@@ -493,3 +493,164 @@ func TestUnlockWaitRetriesRateLimited403ThenSucceeds(t *testing.T) {
 	}
 }
 
+func writeUnixWrapScript(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	script := `#!/bin/sh
+if [ "$1" != "unwrap" ]; then
+  echo "unexpected subcommand: $1" >&2
+  exit 2
+fi
+if [ -n "$CI_GATE_TEST_WRAP_IN" ]; then
+  cat > "$CI_GATE_TEST_WRAP_IN"
+else
+  cat >/dev/null
+fi
+if [ -n "$CI_GATE_TEST_WRAP_STDERR" ]; then
+  printf '%s\n' "$CI_GATE_TEST_WRAP_STDERR" >&2
+fi
+if [ -n "$CI_GATE_TEST_WRAP_OUT_FILE" ]; then
+  cat "$CI_GATE_TEST_WRAP_OUT_FILE"
+fi
+exit "${CI_GATE_TEST_WRAP_EXIT:-0}"
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatalf("WriteFile wrap script failed: %v", err)
+	}
+	return path
+}
+
+func TestUnlockUnixUnwrapFalseIgnoresPinVaultWrapEnv(t *testing.T) {
+	const secret = "synthetic-pat-unix-plain-0001"
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "wrap-was-called")
+	failScript := filepath.Join(dir, "fail-wrap.sh")
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\ntouch \""+marker+"\"\nexit 99\n"), 0o700); err != nil {
+		t.Fatalf("WriteFile fail-wrap failed: %v", err)
+	}
+	t.Setenv("PIN_VAULT_WRAP", failScript)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"login":"octo"}`)
+	}))
+	defer srv.Close()
+
+	patDir := filepath.Join(t.TempDir(), "pat.d")
+	client := &UnlockClient{
+		PATDir:        patDir,
+		GitHubBaseURL: srv.URL,
+		TmpfsChecker:  okTmpfs,
+	}
+
+	if err := client.Unlock(context.Background(), UnlockOptions{
+		Owner:  "octo",
+		Unwrap: false,
+		Stdin:  strings.NewReader(secret + "\n"),
+	}); err != nil {
+		t.Fatalf("Unlock(Unwrap=false) failed: %v", err)
+	}
+
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("PIN_VAULT_WRAP script was invoked when Unwrap is false")
+	}
+
+	store := NewPATStore(patDir, WithTmpfsChecker(okTmpfs))
+	got, err := store.GetToken("octo")
+	if err != nil {
+		t.Fatalf("GetToken(octo) failed: %v", err)
+	}
+	if got != secret {
+		t.Fatalf("stored token = %q, want %q", got, secret)
+	}
+}
+
+func TestUnlockUnixUnwrapTrueRealSubprocessAndPathLookup(t *testing.T) {
+	binDir := t.TempDir()
+	writeUnixWrapScript(t, binDir, "pin-vault-wrap")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PIN_VAULT_WRAP", "pin-vault-wrap")
+
+	workDir := t.TempDir()
+	inCapture := filepath.Join(workDir, "stdin.bin")
+	outFile := filepath.Join(workDir, "stdout.txt")
+	const unwrappedSecret = "synthetic-pat-unix-unwrap-0002"
+	if err := os.WriteFile(outFile, []byte("  "+unwrappedSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile outFile failed: %v", err)
+	}
+	t.Setenv("CI_GATE_TEST_WRAP_IN", inCapture)
+	t.Setenv("CI_GATE_TEST_WRAP_OUT_FILE", outFile)
+	t.Setenv("CI_GATE_TEST_WRAP_EXIT", "0")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+unwrappedSecret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"login":"octo"}`)
+	}))
+	defer srv.Close()
+
+	rawWrapped := []byte(" \n\x00\x02synthetic-wrapped-unix-payload\t ")
+	patDir := filepath.Join(t.TempDir(), "pat.d")
+	var logBuf bytes.Buffer
+	client := &UnlockClient{
+		PATDir:        patDir,
+		GitHubBaseURL: srv.URL,
+		TmpfsChecker:  okTmpfs,
+		LogWriter:     &logBuf,
+	}
+
+	if err := client.Unlock(context.Background(), UnlockOptions{
+		Owner:  "octo",
+		Unwrap: true,
+		Stdin:  bytes.NewReader(rawWrapped),
+	}); err != nil {
+		t.Fatalf("Unlock(Unwrap=true) via PATH failed: %v (logs: %s)", err, logBuf.String())
+	}
+
+	gotIn, err := os.ReadFile(inCapture)
+	if err != nil {
+		t.Fatalf("ReadFile stdin capture failed: %v", err)
+	}
+	if !bytes.Equal(gotIn, rawWrapped) {
+		t.Fatalf("subprocess stdin = %q, want %q", gotIn, rawWrapped)
+	}
+
+	store := NewPATStore(patDir, WithTmpfsChecker(okTmpfs))
+	gotTok, err := store.GetToken("octo")
+	if err != nil {
+		t.Fatalf("GetToken(octo) failed: %v", err)
+	}
+	if gotTok != unwrappedSecret {
+		t.Fatalf("stored token = %q, want %q", gotTok, unwrappedSecret)
+	}
+
+	if err := os.WriteFile(outFile, bytes.Repeat([]byte("b"), maxStdinTokenBytes+1), 0o600); err != nil {
+		t.Fatalf("WriteFile oversized outFile failed: %v", err)
+	}
+	if err := client.Unlock(context.Background(), UnlockOptions{
+		Owner:  "octo",
+		Unwrap: true,
+		Stdin:  bytes.NewReader(rawWrapped),
+	}); err == nil {
+		t.Fatal("Unlock succeeded with oversized unwrapped stdout, want error")
+	}
+
+	if err := os.WriteFile(outFile, []byte(unwrappedSecret), 0o600); err != nil {
+		t.Fatalf("WriteFile outFile failed: %v", err)
+	}
+	t.Setenv("CI_GATE_TEST_WRAP_EXIT", "1")
+	t.Setenv("CI_GATE_TEST_WRAP_STDERR", "unwrap failed cleanly")
+	logBuf.Reset()
+	err = client.Unlock(context.Background(), UnlockOptions{
+		Owner:  "octo",
+		Unwrap: true,
+		Stdin:  bytes.NewReader(rawWrapped),
+	})
+	if err == nil {
+		t.Fatal("Unlock succeeded when wrap command exited 1, want error")
+	}
+	if strings.Contains(err.Error(), "synthetic-wrapped-unix-payload") || strings.Contains(logBuf.String(), "synthetic-wrapped-unix-payload") {
+		t.Fatal("unwrap subprocess failure leaked wrapped payload")
+	}
+}
