@@ -339,6 +339,31 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertIn(non_ascii_key, raw)
                 self.assertIn(non_ascii_key, json.loads(raw)["projects"])
 
+    def test_cursor_requires_explicit_consent_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root_tmp = pathlib.Path(tmp)
+            home = root_tmp / "home"
+            home.mkdir()
+            target = root_tmp / "gemini"
+            cursor_path = home / ".cursor" / "mcp.json"
+            env = {"HOME": str(home), "USERPROFILE": str(home)}
+
+            res = self._run_install(
+                ["local", "--client", "cursor", "--target", str(target), "--json"],
+                extra_env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload.get("ok"))
+            self.assertIn("cursor", payload.get("snippets", {}))
+            self.assertTrue(payload["snippets"]["cursor"])
+            self.assertFalse(cursor_path.exists())
+            changed = payload.get("changed", [])
+            self.assertFalse(
+                any(".cursor" in str(entry) for entry in changed),
+                f"unexpected cursor write in changed={changed}",
+            )
+
 
 class DocsContractTests(unittest.TestCase):
     def test_readme_covers_three_layer_standard(self):
