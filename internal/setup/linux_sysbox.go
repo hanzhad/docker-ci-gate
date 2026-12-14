@@ -316,22 +316,47 @@ func nearestExistingDir(fsys FS, rawPath string) (string, error) {
 	}
 }
 
+func isRecognizedOverlayFS(fsType string) bool {
+	switch fsType {
+	case "ext4", "btrfs", "zfs", "xfs":
+		return true
+	default:
+		return false
+	}
+}
+
 func detectFilesystemType(ctx context.Context, runCmd CommandRunner, dir string) (string, error) {
-	if out, err := runCmd(ctx, "stat", "-f", "-c", "%T", dir); err == nil {
-		fsType := strings.ToLower(strings.TrimSpace(string(out)))
-		if fsType != "" {
-			return fsType, nil
+	statOut, statErr := runCmd(ctx, "stat", "-f", "-c", "%T", dir)
+	statType := ""
+	if statErr == nil {
+		statType = strings.ToLower(strings.TrimSpace(string(statOut)))
+		if isRecognizedOverlayFS(statType) {
+			return statType, nil
 		}
 	}
-	out, err := runCmd(ctx, "findmnt", "-n", "-o", "FSTYPE", "-T", dir)
-	if err != nil {
-		return "", err
+
+	findmntOut, findmntErr := runCmd(ctx, "findmnt", "-n", "-o", "FSTYPE", "-T", dir)
+	if findmntErr == nil {
+		findmntType := strings.ToLower(strings.TrimSpace(string(findmntOut)))
+		if findmntType != "" {
+			return findmntType, nil
+		}
 	}
-	fsType := strings.ToLower(strings.TrimSpace(string(out)))
-	if fsType == "" {
-		return "", fmt.Errorf("empty filesystem type for %s", dir)
+
+	// GNU coreutils stat prints ext2/ext3 for all 0xEF53 filesystems (including ext4).
+	if statType == "ext2/ext3" {
+		return "ext4", nil
 	}
-	return fsType, nil
+	if statType != "" {
+		return statType, nil
+	}
+	if findmntErr != nil {
+		return "", findmntErr
+	}
+	if statErr != nil {
+		return "", statErr
+	}
+	return "", fmt.Errorf("empty filesystem type for %s", dir)
 }
 
 func hasXFSFtype1(out string) bool {
