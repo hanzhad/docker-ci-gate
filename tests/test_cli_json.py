@@ -710,6 +710,32 @@ class CiRunnerJsonTests(unittest.TestCase):
         self.assertEqual(d2["schema"], 1)
         self.assertEqual(d2["repo"], "hanzhad/demo")
 
+    def test_adopt_invalid_target_prints_json_error_on_stdout(self):
+        proc = self.run_cli("adopt", "not-a-path", "--json")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(proc.stdout.strip(), f"expected JSON error on stdout; stderr={proc.stderr!r}")
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsInstance(payload.get("error"), str)
+        self.assertTrue(payload["error"])
+
+    def test_missing_target_and_status_invalid_target_print_json_error_on_stdout(self):
+        proc_adopt = self.run_cli("adopt", "--json")
+        self.assertNotEqual(proc_adopt.returncode, 0)
+        self.assertTrue(proc_adopt.stdout.strip(), f"expected JSON error on stdout; stderr={proc_adopt.stderr!r}")
+        adopt_payload = json.loads(proc_adopt.stdout)
+        self.assertFalse(adopt_payload["ok"])
+        self.assertIsInstance(adopt_payload.get("error"), str)
+        self.assertTrue(adopt_payload["error"])
+
+        proc_status = self.run_cli("status", "not-a-path", "--json")
+        self.assertNotEqual(proc_status.returncode, 0)
+        self.assertTrue(proc_status.stdout.strip(), f"expected JSON error on stdout; stderr={proc_status.stderr!r}")
+        status_payload = json.loads(proc_status.stdout)
+        self.assertFalse(status_payload["ok"])
+        self.assertIsInstance(status_payload.get("error"), str)
+        self.assertTrue(status_payload["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
