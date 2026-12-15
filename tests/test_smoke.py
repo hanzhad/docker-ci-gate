@@ -16,6 +16,17 @@ class SmokeTest(unittest.TestCase):
             self.assertTrue(callable(getattr(mod, attr, None)), f"missing {attr}")
         self.assertEqual(mod.OWN_REPO, "hanzhad/self-hosted-ci-runners")
 
+    def test_legacy_v1_tests_removed(self):
+        for rel in (
+            "tests/lib-parallel.sh",
+            "tests/test-ci-runner-cli-status.sh",
+            "tests/test-ci-runner-gate-scheduler.sh",
+        ):
+            self.assertFalse(
+                (ROOT / rel).exists(),
+                f"legacy v1 test still exists: {rel}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
