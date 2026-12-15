@@ -3,7 +3,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, v2]
   workflow_dispatch:
 
 concurrency:
@@ -26,6 +26,27 @@ jobs:
         run: bash tests/test-ci-runner-cli-status.sh
       - name: Run gate scheduler tests
         run: bash tests/test-ci-runner-gate-scheduler.sh
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Run Go race tests
+        run: go test -race ./...
+      - name: Run go vet across target OSes
+        run: |
+          go vet ./...
+          GOOS=darwin go vet ./...
+          GOOS=windows go vet ./...
+      - name: Build Go packages across OS and architecture targets
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
 
   scan:
     runs-on: ubuntu-latest

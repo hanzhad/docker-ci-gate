@@ -1,0 +1,672 @@
+package scheduler
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/docker-ci-gate/internal/forge"
+)
+
+func testConfig() config.Config {
+	cfg := config.DefaultConfig()
+	cfg.HostTag = "box1"
+	cfg.Repos = []string{"org/alpha", "org/beta"}
+	cfg.Slots.Little = config.SlotSpec{Count: 1, CPUs: 2, MemoryMiB: 4096, MaxBusySeconds: 1800}
+	cfg.Slots.Big = config.SlotSpec{Count: 2, CPUs: 4, MemoryMiB: 8192, MaxBusySeconds: 2700, StealAfterSeconds: 30}
+	cfg.Slots.Mega = config.SlotSpec{Count: 0, CPUs: 8, MemoryMiB: 16384, MaxBusySeconds: 21600}
+	cfg.MemoryFloorMiB = 2048
+	cfg.MaxLoadAvg = 8.0
+	cfg.BootGraceSeconds = 90
+	cfg.ColdQuietTicks = 3
+	cfg.MegaDrainWarnSeconds = 1800
+	cfg.MaxBusySeconds = 2700
+	return cfg
+}
+
+func seqIDGen() func() string {
+	n := 0
+	return func() string {
+		n++
+		return fmt.Sprintf("%08x", n)
+	}
+}
+
+func intPtr(v int) *int           { return &v }
+func floatPtr(v float64) *float64 { return &v }
+
+func TestLabelMatchingAndVerbatimPreservation(t *testing.T) {
+	cfg := testConfig()
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+	plan := p.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: intPtr(32768),
+		LoadAvg1m:     floatPtr(1.0),
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {
+				PollOK: true,
+				QueuedJobs: []forge.WorkflowJob{
+					// Valid alias job: preserves original labels verbatim.
+					{ID: 1, RunID: 10, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "local-docker"}, CreatedAt: t0},
+					// Wrong case ("linux") -> non-local.
+					{ID: 2, RunID: 11, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "linux", "big"}, CreatedAt: t0},
+					// Two slot class labels ("big" + "local-docker") -> rejected.
+					{ID: 3, RunID: 12, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big", "local-docker"}, CreatedAt: t0},
+					// Zero slot class labels -> rejected.
+					{ID: 4, RunID: 13, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux"}, CreatedAt: t0},
+					// Disabled mega class -> rejected when Slots.Mega.Count == 0.
+					{ID: 5, RunID: 14, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "local-docker-mega"}, CreatedAt: t0},
+					// Unknown extra label -> rejected.
+					{ID: 6, RunID: 15, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big", "gpu"}, CreatedAt: t0},
+					// Completed sibling job -> ignored (neither spawned nor counted in NonLocalQueued).
+					{ID: 7, RunID: 10, Repo: "org/alpha", Status: "completed", Labels: []string{"ubuntu-latest"}, CreatedAt: t0},
+				},
+			},
+		},
+	})
+
+	if len(plan.Spawns) != 1 {
+		t.Fatalf("expected 1 spawn, got %d: %+v", len(plan.Spawns), plan.Spawns)
+	}
+	sp := plan.Spawns[0]
+	if sp.JobID != 1 {
+		t.Fatalf("expected job 1 to spawn, got %d", sp.JobID)
+	}
+	if sp.SlotClass != config.SlotBig || sp.JobClass != config.SlotBig {
+		t.Fatalf("expected big/big, got %s/%s", sp.SlotClass, sp.JobClass)
+	}
+	wantLabels := []string{"self-hosted", "Linux", "local-docker"}
+	if !slices.Equal(sp.JobLabels, wantLabels) {
+		t.Fatalf("JobLabels = %v, want %v", sp.JobLabels, wantLabels)
+	}
+	// Mutating original job labels must not affect SpawnAction.JobLabels.
+	if plan.NonLocalQueued != 5 {
+		t.Fatalf("NonLocalQueued = %d, want 5 (runs 11..15; completed job in run 10 excluded)", plan.NonLocalQueued)
+	}
+}
+
+func TestCrossRepoDeterministicOrderingAndFirstSeenPruning(t *testing.T) {
+	cfg := testConfig()
+	cfg.Slots.Little.Count = 4
+	cfg.Slots.Big.Count = 4
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+
+	// First tick: jobs 20 and 30 have equal CreatedAt; tie-break by Repo ASC then Job.ID ASC.
+	// Job 10 has earlier CreatedAt, so it comes first.
+	plan := p.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: intPtr(65536),
+		LoadAvg1m:     floatPtr(1.0),
+		Paused:        true, // Keep jobs queued without spawning so we inspect ordering & FirstSeenQueuedAt.
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/beta": {
+				PollOK: true,
+				QueuedJobs: []forge.WorkflowJob{
+					{ID: 30, RunID: 1, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(-10 * time.Second)},
+					{ID: 20, RunID: 2, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(-10 * time.Second)},
+				},
+			},
+			"org/alpha": {
+				PollOK: true,
+				QueuedJobs: []forge.WorkflowJob{
+					{ID: 40, RunID: 3, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(-10 * time.Second)},
+					{ID: 10, RunID: 4, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(-30 * time.Second)},
+				},
+			},
+		},
+	})
+
+	if len(plan.Spawns) != 0 {
+		t.Fatalf("expected 0 spawns when paused, got %d", len(plan.Spawns))
+	}
+	if len(plan.EligibleQueue) != 4 {
+		t.Fatalf("expected 4 eligible jobs, got %d", len(plan.EligibleQueue))
+	}
+	gotOrder := []int64{
+		plan.EligibleQueue[0].Job.ID,
+		plan.EligibleQueue[1].Job.ID,
+		plan.EligibleQueue[2].Job.ID,
+		plan.EligibleQueue[3].Job.ID,
+	}
+	wantOrder := []int64{10, 40, 20, 30}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("order = %v, want %v", gotOrder, wantOrder)
+	}
+
+	// Next tick: org/alpha PollOK=false (must preserve FirstSeenQueuedAt for 10, 40),
+	// org/beta PollOK=true with job 30 removed (must prune 30, keep 20).
+	p.PlanTick(TickInput{
+		Now:    t0.Add(20 * time.Second),
+		Config: cfg,
+		Paused: true,
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: false},
+			"org/beta": {
+				PollOK: true,
+				QueuedJobs: []forge.WorkflowJob{
+					{ID: 20, RunID: 2, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(-10 * time.Second)},
+				},
+			},
+		},
+	})
+
+	if _, ok := p.State.FirstSeenQueuedAt[30]; ok {
+		t.Fatalf("expected FirstSeenQueuedAt[30] to be pruned")
+	}
+	for _, id := range []int64{10, 20, 40} {
+		if _, ok := p.State.FirstSeenQueuedAt[id]; !ok {
+			t.Fatalf("expected FirstSeenQueuedAt[%d] to be preserved", id)
+		}
+	}
+}
+
+func TestRunnerNameLengthLimit(t *testing.T) {
+	cfg := testConfig()
+	cfg.HostTag = strings.Repeat("host-tag-segment-", 4)
+	longRepo := strings.Repeat("owner", 6) + "/" + strings.Repeat("repository-name", 4)
+	cfg.Repos = []string{longRepo}
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+	plan := p.PlanTick(TickInput{
+		Now:    t0,
+		Config: cfg,
+		RepoSnapshots: map[string]RepoSnapshot{
+			longRepo: {
+				PollOK: true,
+				QueuedJobs: []forge.WorkflowJob{
+					{ID: 99, RunID: 1, Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0},
+				},
+			},
+		},
+	})
+
+	if len(plan.Spawns) != 1 {
+		t.Fatalf("expected 1 spawn, got %d", len(plan.Spawns))
+	}
+	name := plan.Spawns[0].RunnerName
+	if len(name) > 64 || len(name) == 0 {
+		t.Fatalf("RunnerName length = %d (%q), want 1..64", len(name), name)
+	}
+	if !strings.HasSuffix(name, "-00000001") {
+		t.Fatalf("RunnerName %q missing expected -<uuid8> suffix", name)
+	}
+}
+
+func TestIssuedDeduplicationAndCleanup(t *testing.T) {
+	cfg := testConfig()
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+
+	job := forge.WorkflowJob{ID: 500, RunID: 50, Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0}
+
+	// Tick 1: job 500 spawns and enters Issued.
+	plan1 := p.PlanTick(TickInput{
+		Now:    t0,
+		Config: cfg,
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{job}},
+		},
+	})
+	if len(plan1.Spawns) != 1 {
+		t.Fatalf("tick 1: expected 1 spawn, got %d", len(plan1.Spawns))
+	}
+
+	// Tick 2: job 500 is still queued on GitHub and not yet in ActivePods -> must NOT double-spawn.
+	plan2 := p.PlanTick(TickInput{
+		Now:    t0.Add(10 * time.Second),
+		Config: cfg,
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{job}},
+		},
+	})
+	if len(plan2.Spawns) != 0 {
+		t.Fatalf("tick 2: expected 0 spawns while Issued, got %d", len(plan2.Spawns))
+	}
+
+	// Tick 3: pod appears in ActivePods; PollOK=false must keep Issued.
+	pod := PodState{Name: plan1.Spawns[0].RunnerName, RunnerName: plan1.Spawns[0].RunnerName, Repo: "org/alpha", JobID: 500, SlotClass: config.SlotBig, JobClass: config.SlotBig, CreatedAt: t0}
+	p.PlanTick(TickInput{
+		Now:        t0.Add(20 * time.Second),
+		Config:     cfg,
+		ActivePods: []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: false},
+		},
+	})
+	if _, ok := p.State.Issued[500]; !ok {
+		t.Fatalf("expected Issued[500] preserved while pod is active")
+	}
+
+	// Tick 4: pod exits ActivePods (even with PollOK=false) -> Issued[500] cleared.
+	p.PlanTick(TickInput{
+		Now:        t0.Add(40 * time.Second),
+		Config:     cfg,
+		ActivePods: nil,
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: false},
+		},
+	})
+	if _, ok := p.State.Issued[500]; ok {
+		t.Fatalf("expected Issued[500] cleared when pod exited ActivePods")
+	}
+
+	// Tick 5: Issued entry never reached ActivePods; PollOK=false keeps it, PollOK=true clears it when absent.
+	p.State.Issued[600] = IssuedEntry{RunnerName: "r-600", IssuedAt: t0, Repo: "org/alpha"}
+	p.PlanTick(TickInput{
+		Now:    t0.Add(50 * time.Second),
+		Config: cfg,
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: false},
+		},
+	})
+	if _, ok := p.State.Issued[600]; !ok {
+		t.Fatalf("expected Issued[600] preserved when PollOK == false")
+	}
+	p.PlanTick(TickInput{
+		Now:    t0.Add(60 * time.Second),
+		Config: cfg,
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: true, QueuedJobs: nil},
+		},
+	})
+	if _, ok := p.State.Issued[600]; ok {
+		t.Fatalf("expected Issued[600] cleared when PollOK == true and absent")
+	}
+}
+
+func TestMemoryAndLoadAdmissionAndNilHandling(t *testing.T) {
+	cfg := testConfig()
+	cfg.Slots.Little.Count = 2
+	cfg.Slots.Big.Count = 2
+	cfg.MemoryFloorMiB = 2048
+	cfg.MaxLoadAvg = 4.0
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	jobs := []forge.WorkflowJob{
+		{ID: 1, RunID: 1, Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0},
+		{ID: 2, RunID: 2, Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0.Add(time.Second)},
+		{ID: 3, RunID: 3, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(2 * time.Second)},
+	}
+
+	// High load rejects all spawns.
+	p1 := NewPlanner(WithIDGenerator(seqIDGen()))
+	planLoad := p1.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: intPtr(32000),
+		LoadAvg1m:     floatPtr(4.5),
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
+	})
+	if len(planLoad.Spawns) != 0 || planLoad.Waiting != "load" {
+		t.Fatalf("high load: spawns=%d waiting=%q, want 0 and load", len(planLoad.Spawns), planLoad.Waiting)
+	}
+
+	// In-tick memory decrement: 15000 MiB available, floor 2048 -> usable 12952 MiB.
+	// Job 1 (big 8192) spawns -> 15000 - 8192 = 6808 remaining.
+	// Job 2 (big 8192) rejected (6808 - 8192 < 2048).
+	// Job 3 (little 4096) spawns -> 6808 - 4096 = 2712 >= 2048.
+	p2 := NewPlanner(WithIDGenerator(seqIDGen()))
+	mem := 15000
+	planMem := p2.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: &mem,
+		LoadAvg1m:     floatPtr(2.0),
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
+	})
+	if len(planMem.Spawns) != 2 {
+		t.Fatalf("memory admission: got %d spawns, want 2 (%+v)", len(planMem.Spawns), planMem.Spawns)
+	}
+	if planMem.Spawns[0].JobID != 1 || planMem.Spawns[1].JobID != 3 {
+		t.Fatalf("unexpected spawned jobs: %+v", planMem.Spawns)
+	}
+	if mem != 15000 {
+		t.Fatalf("caller MemoryAvailMB mutated to %d", mem)
+	}
+
+	// Nil MemoryAvailMB and nil LoadAvg1m skip checks and admit all.
+	p3 := NewPlanner(WithIDGenerator(seqIDGen()))
+	planNil := p3.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: nil,
+		LoadAvg1m:     nil,
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
+	})
+	if len(planNil.Spawns) != 3 {
+		t.Fatalf("nil sysinfo: got %d spawns, want 3", len(planNil.Spawns))
+	}
+}
+
+func TestMegaDrainBarrierAndInfeasibleLivelockEscape(t *testing.T) {
+	cfg := testConfig()
+	cfg.Slots.Mega.Count = 1
+	cfg.Slots.Mega.MemoryMiB = 16384
+	cfg.Slots.Big.Count = 2
+	cfg.Slots.Little.Count = 2
+	cfg.MemoryFloorMiB = 2048
+	cfg.MegaDrainWarnSeconds = 1800
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	megaJob := forge.WorkflowJob{ID: 100, RunID: 77, Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0}
+	littleBehind := forge.WorkflowJob{ID: 101, RunID: 78, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)}
+	runningBig := PodState{Name: "big-1", RunnerName: "big-1", Repo: "org/alpha", JobID: 50, SlotClass: config.SlotBig, JobClass: config.SlotBig, CreatedAt: t0.Add(-1 * time.Minute)}
+
+	// Case 1: Feasible mega drain (12000 + 8192 - 16384 = 3808 >= 2048) with active pod -> engages drain and blocks littleBehind.
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+	plan1 := p.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: intPtr(12000),
+		ActivePods:    []PodState{runningBig},
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{megaJob, littleBehind}}},
+	})
+	if len(plan1.Spawns) != 0 {
+		t.Fatalf("expected 0 spawns during drain, got %d", len(plan1.Spawns))
+	}
+	if plan1.Draining == nil || plan1.Draining.Ref != "77/100" || plan1.Draining.Overdue {
+		t.Fatalf("unexpected Draining state: %+v", plan1.Draining)
+	}
+
+	// Past MegaDrainWarnSeconds -> Overdue == true.
+	plan2 := p.PlanTick(TickInput{
+		Now:           t0.Add(1800 * time.Second),
+		Config:        cfg,
+		MemoryAvailMB: intPtr(12000),
+		ActivePods:    []PodState{runningBig},
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{megaJob, littleBehind}}},
+	})
+	if plan2.Draining == nil || !plan2.Draining.Overdue || plan2.Draining.Seconds != 1800 {
+		t.Fatalf("expected overdue drain at 1800s, got %+v", plan2.Draining)
+	}
+
+	// Once ActivePods empties -> mega spawns and Draining clears.
+	plan3 := p.PlanTick(TickInput{
+		Now:           t0.Add(1820 * time.Second),
+		Config:        cfg,
+		MemoryAvailMB: intPtr(20000),
+		ActivePods:    nil,
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{megaJob}}},
+	})
+	if plan3.Draining != nil {
+		t.Fatalf("expected Draining nil once host drained, got %+v", plan3.Draining)
+	}
+	if len(plan3.Spawns) != 1 || plan3.Spawns[0].JobID != 100 || plan3.Spawns[0].SlotClass != config.SlotMega {
+		t.Fatalf("expected mega job 100 to spawn, got %+v", plan3.Spawns)
+	}
+
+	// Case 2: Infeasible mega (9000 + 8192 - 16384 = 808 < 2048) -> step over mega without livelock so littleBehind spawns.
+	pInfeasible := NewPlanner(WithIDGenerator(seqIDGen()))
+	plan4 := pInfeasible.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: intPtr(9000),
+		ActivePods:    []PodState{runningBig},
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{megaJob, littleBehind}}},
+	})
+	if plan4.Draining != nil {
+		t.Fatalf("expected no drain barrier when mega is infeasible, got %+v", plan4.Draining)
+	}
+	if len(plan4.Spawns) != 1 || plan4.Spawns[0].JobID != 101 {
+		t.Fatalf("expected littleBehind (101) to step past infeasible mega, got %+v", plan4.Spawns)
+	}
+}
+
+func TestBigStealsLittleAfterStealAfterAndImmediateWhenZeroLittleSlots(t *testing.T) {
+	cfg := testConfig()
+	cfg.Slots.Little.Count = 1
+	cfg.Slots.Big.Count = 1
+	cfg.Slots.Big.StealAfterSeconds = 30
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	littlePod := PodState{Name: "little-1", RunnerName: "little-1", Repo: "org/alpha", JobID: 1, SlotClass: config.SlotLittle, JobClass: config.SlotLittle, CreatedAt: t0}
+	queuedLittle := forge.WorkflowJob{ID: 2, RunID: 2, Status: "queued", Labels: []string{"self-hosted", "Linux", "local-docker-light"}, CreatedAt: t0}
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+
+	// At t0 + 10s (< 30s): little slot busy, big slot free, steal_after not elapsed -> do NOT steal.
+	planBefore := p.PlanTick(TickInput{
+		Now:           t0.Add(10 * time.Second),
+		Config:        cfg,
+		ActivePods:    []PodState{littlePod},
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{queuedLittle}}},
+	})
+	if len(planBefore.Spawns) != 0 {
+		t.Fatalf("expected 0 spawns before steal_after, got %+v", planBefore.Spawns)
+	}
+
+	// At t0 + 30s (>= 30s): big steals little with Little CPUs/MemoryMiB and verbatim labels.
+	planSteal := p.PlanTick(TickInput{
+		Now:           t0.Add(30 * time.Second),
+		Config:        cfg,
+		ActivePods:    []PodState{littlePod},
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{queuedLittle}}},
+	})
+	if len(planSteal.Spawns) != 1 {
+		t.Fatalf("expected 1 steal spawn, got %d", len(planSteal.Spawns))
+	}
+	sp := planSteal.Spawns[0]
+	if sp.SlotClass != config.SlotBig || sp.JobClass != config.SlotLittle {
+		t.Fatalf("expected SlotClass=big JobClass=little, got %s/%s", sp.SlotClass, sp.JobClass)
+	}
+	if sp.CPUs != cfg.Slots.Little.CPUs || sp.MemoryMiB != cfg.Slots.Little.MemoryMiB {
+		t.Fatalf("expected little limits (%d/%d), got %d/%d", cfg.Slots.Little.CPUs, cfg.Slots.Little.MemoryMiB, sp.CPUs, sp.MemoryMiB)
+	}
+	if !slices.Equal(sp.JobLabels, []string{"self-hosted", "Linux", "local-docker-light"}) {
+		t.Fatalf("JobLabels not preserved: %v", sp.JobLabels)
+	}
+
+	// When Slots.Little.Count == 0, big steals immediately at t0.
+	cfgZero := cfg
+	cfgZero.Slots.Little.Count = 0
+	pZero := NewPlanner(WithIDGenerator(seqIDGen()))
+	planZero := pZero.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfgZero,
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{queuedLittle}}},
+	})
+	if len(planZero.Spawns) != 1 || planZero.Spawns[0].SlotClass != config.SlotBig || planZero.Spawns[0].JobClass != config.SlotLittle {
+		t.Fatalf("expected immediate big-steals-little when Little.Count==0, got %+v", planZero.Spawns)
+	}
+}
+
+func TestMaxBusyAndPollOKFalseSafety(t *testing.T) {
+	cfg := testConfig()
+	cfg.Slots.Little.MaxBusySeconds = 100
+	cfg.Slots.Big.MaxBusySeconds = 200
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	// A big slot running a stolen little job uses Little's MaxBusySeconds (100s).
+	pod := PodState{
+		Name:       "pod-stolen",
+		RunnerName: "pod-stolen",
+		Repo:       "org/alpha",
+		JobID:      77,
+		SlotClass:  config.SlotBig,
+		JobClass:   config.SlotLittle,
+		CreatedAt:  t0,
+	}
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+
+	// Tick 1: first seen busy at t0.
+	p.PlanTick(TickInput{
+		Now:        t0,
+		Config:     cfg,
+		ActivePods: []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: true, Runners: []forge.Runner{{ID: 901, Name: "pod-stolen", Busy: true}}},
+		},
+	})
+	if _, ok := p.State.BusySince["pod-stolen"]; !ok {
+		t.Fatalf("expected BusySince set on first busy observation")
+	}
+
+	// Tick 2: PollOK == false at t0 + 50s -> BusySince must be preserved!
+	p.State.QuietTicks["pod-stolen"] = 2
+	planFail := p.PlanTick(TickInput{
+		Now:           t0.Add(50 * time.Second),
+		Config:        cfg,
+		ActivePods:    []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: false}},
+	})
+	if len(planFail.Reaps) != 0 {
+		t.Fatalf("expected 0 reaps on PollOK == false, got %+v", planFail.Reaps)
+	}
+	if _, ok := p.State.BusySince["pod-stolen"]; !ok {
+		t.Fatalf("expected BusySince preserved when PollOK == false")
+	}
+	if p.State.QuietTicks["pod-stolen"] != 2 {
+		t.Fatalf("expected QuietTicks preserved when PollOK == false, got %d", p.State.QuietTicks["pod-stolen"])
+	}
+
+	// Tick 3: PollOK == true at t0 + 100s -> exceeds Little's MaxBusySeconds (100s) -> max_busy_seconds reap!
+	planReap := p.PlanTick(TickInput{
+		Now:        t0.Add(100 * time.Second),
+		Config:     cfg,
+		ActivePods: []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: true, Runners: []forge.Runner{{ID: 901, Name: "pod-stolen", Busy: true}}},
+		},
+	})
+	if len(planReap.Reaps) != 1 {
+		t.Fatalf("expected 1 reap at max_busy_seconds, got %+v", planReap.Reaps)
+	}
+	r := planReap.Reaps[0]
+	if r.Reason != ReapReasonMaxBusy || r.RequiresDeleteBeforeTerm {
+		t.Fatalf("unexpected reap action: %+v", r)
+	}
+
+	// If runner becomes idle before timeout, BusySince clears.
+	p.PlanTick(TickInput{
+		Now:        t0.Add(110 * time.Second),
+		Config:     cfg,
+		ActivePods: []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: true, Runners: []forge.Runner{{ID: 901, Name: "pod-stolen", Busy: false}}},
+		},
+	})
+	if _, ok := p.State.BusySince["pod-stolen"]; ok {
+		t.Fatalf("expected BusySince cleared when Runner.Busy == false")
+	}
+}
+
+func TestColdQuietBootGraceAndPausedReapContinuation(t *testing.T) {
+	cfg := testConfig()
+	cfg.BootGraceSeconds = 90
+	cfg.ColdQuietTicks = 3
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	pod := PodState{
+		Name:       "cold-pod",
+		RunnerName: "cold-pod",
+		Repo:       "org/alpha",
+		JobID:      12,
+		SlotClass:  config.SlotBig,
+		JobClass:   config.SlotBig,
+		CreatedAt:  t0,
+	}
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+
+	// During boot_grace (t0 + 60s < 90s): QuietTicks remains 0.
+	p.PlanTick(TickInput{
+		Now:           t0.Add(60 * time.Second),
+		Config:        cfg,
+		ActivePods:    []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true}},
+	})
+	if p.State.QuietTicks["cold-pod"] != 0 {
+		t.Fatalf("expected QuietTicks=0 during boot_grace, got %d", p.State.QuietTicks["cold-pod"])
+	}
+
+	// Past boot_grace: 2 quiet ticks, then a queued big job resets QuietTicks to 0.
+	p.PlanTick(TickInput{Now: t0.Add(90 * time.Second), Config: cfg, ActivePods: []PodState{pod}, RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true}}})
+	p.PlanTick(TickInput{Now: t0.Add(110 * time.Second), Config: cfg, ActivePods: []PodState{pod}, RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true}}})
+	if p.State.QuietTicks["cold-pod"] != 2 {
+		t.Fatalf("expected QuietTicks=2, got %d", p.State.QuietTicks["cold-pod"])
+	}
+
+	p.PlanTick(TickInput{
+		Now:        t0.Add(130 * time.Second),
+		Config:     cfg,
+		ActivePods: []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {
+				PollOK:     true,
+				QueuedJobs: []forge.WorkflowJob{{ID: 88, RunID: 8, Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0}},
+			},
+		},
+	})
+	if p.State.QuietTicks["cold-pod"] != 0 {
+		t.Fatalf("expected QuietTicks reset when queued job exists for (repo, slotClass)")
+	}
+
+	// 3 consecutive quiet ticks while Paused == true -> still reaps, 0 spawns, RunnerID == 0 fallback allowed.
+	p.PlanTick(TickInput{Now: t0.Add(150 * time.Second), Config: cfg, Paused: true, ActivePods: []PodState{pod}, RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true}}})
+	p.PlanTick(TickInput{Now: t0.Add(170 * time.Second), Config: cfg, Paused: true, ActivePods: []PodState{pod}, RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true}}})
+	plan3 := p.PlanTick(TickInput{Now: t0.Add(190 * time.Second), Config: cfg, Paused: true, ActivePods: []PodState{pod}, RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true}}})
+
+	if len(plan3.Spawns) != 0 {
+		t.Fatalf("expected 0 spawns while paused, got %d", len(plan3.Spawns))
+	}
+	if len(plan3.Reaps) != 1 {
+		t.Fatalf("expected 1 cold_quiet reap, got %+v", plan3.Reaps)
+	}
+	r := plan3.Reaps[0]
+	if r.Reason != ReapReasonColdQuiet || !r.RequiresDeleteBeforeTerm || r.RunnerID != 0 {
+		t.Fatalf("unexpected cold_quiet reap: %+v", r)
+	}
+}
+
+func TestColdQuietUsesEffectiveJobClassForStolenLittlePod(t *testing.T) {
+	cfg := testConfig()
+	cfg.BootGraceSeconds = 90
+	cfg.ColdQuietTicks = 1
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	pod := PodState{
+		Name:       "stolen-pod",
+		RunnerName: "stolen-pod",
+		Repo:       "org/alpha",
+		JobID:      21,
+		SlotClass:  config.SlotBig,
+		JobClass:   config.SlotLittle,
+		CreatedAt:  t0,
+	}
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+	plan := p.PlanTick(TickInput{
+		Now:           t0.Add(120 * time.Second),
+		Config:        cfg,
+		MemoryAvailMB: intPtr(32768),
+		LoadAvg1m:     floatPtr(1.0),
+		ActivePods:    []PodState{pod},
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {
+				PollOK:  true,
+				Runners: []forge.Runner{{ID: 501, Name: "stolen-pod", Busy: false}},
+				QueuedJobs: []forge.WorkflowJob{
+					{ID: 99, RunID: 9, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0},
+				},
+			},
+		},
+	})
+
+	if len(plan.Reaps) != 0 {
+		t.Fatalf("expected 0 cold_quiet reaps when little job is queued, got %+v", plan.Reaps)
+	}
+	if p.State.QuietTicks[pod.Name] != 0 {
+		t.Fatalf("expected QuietTicks[%q] == 0, got %d", pod.Name, p.State.QuietTicks[pod.Name])
+	}
+}

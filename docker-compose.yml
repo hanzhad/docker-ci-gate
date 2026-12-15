@@ -1,0 +1,71 @@
+services:
+  ci-gate:
+    build:
+      context: .
+      dockerfile: images/ci-gate/Dockerfile
+    command: ["daemon", "--addr", "0.0.0.0:47291"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:47291:47291"
+    # Set DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) when host docker GID differs from 999.
+    group_add:
+      - "${DOCKER_GID:-999}"
+    tmpfs:
+      - /run/gate:rw,noexec,nosuid,nodev,mode=0755,uid=65532,gid=65532
+    environment:
+      XDG_CONFIG_HOME: /etc
+      XDG_STATE_HOME: /var/lib
+      CI_RUNNER_IMAGE: ${CI_RUNNER_IMAGE:-ci-runner:v2}
+      CI_EGRESS_CONTAINER: ci-egress
+      CI_GATE_STATE_DIR: ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}
+      CI_REGISTRY_CACHE_DIR: /var/lib/registry
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${CI_GATE_CONFIG_DIR:-./config}:/etc/ci-gate:ro
+      - ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate
+      - ci-registry-data:/var/lib/registry
+    networks:
+      - ci-gate-ctrl
+    depends_on:
+      - ci-egress
+      - ci-registry
+
+  ci-egress:
+    container_name: ci-egress
+    build:
+      context: .
+      dockerfile: images/ci-egress/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    networks:
+      - ciegress0
+      - ci-gate-ctrl
+    depends_on:
+      - ci-registry
+
+  ci-registry:
+    image: registry:2
+    restart: unless-stopped
+    volumes:
+      - ./images/ci-registry/config.yml:/etc/docker/registry/config.yml:ro
+      - ci-registry-data:/var/lib/registry
+    networks:
+      - ci-gate-ctrl
+
+networks:
+  ci-gate-ctrl:
+    driver: bridge
+  ciegress0:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: ciegress0
+
+volumes:
+  ci-registry-data:

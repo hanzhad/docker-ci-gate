@@ -1,0 +1,803 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hanzhad/docker-ci-gate/internal/auth"
+	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/docker-ci-gate/internal/forge"
+	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+)
+
+// Option configures optional Daemon dependencies.
+type Option func(*Daemon)
+
+// WithClock overrides the daemon clock (intended for tests).
+func WithClock(now func() time.Time) Option {
+	return func(d *Daemon) {
+		if now != nil {
+			d.now = now
+		}
+	}
+}
+
+// WithLogger sets the daemon log sink.
+func WithLogger(logf func(string, ...any)) Option {
+	return func(d *Daemon) {
+		if logf != nil {
+			d.logf = logf
+		}
+	}
+}
+
+// WithSysInfoReader overrides the sysinfo reader (intended for tests).
+func WithSysInfoReader(r *SysInfoReader) Option {
+	return func(d *Daemon) {
+		if r != nil {
+			d.sysinfo = r
+		}
+	}
+}
+
+// WithPlanner overrides the scheduler planner (intended for tests).
+func WithPlanner(p *scheduler.Planner) Option {
+	return func(d *Daemon) {
+		if p != nil {
+			d.planner = p
+		}
+	}
+}
+
+// WithBuildInfo sets version and commit metadata reported in StatusSnapshot.
+func WithBuildInfo(version, commit string) Option {
+	return func(d *Daemon) {
+		if version != "" {
+			d.version = version
+		}
+		if commit != "" {
+			d.commit = commit
+		}
+	}
+}
+
+// WithRunnerImage overrides the Docker image passed to DockerClient.RunPod.
+func WithRunnerImage(image string) Option {
+	return func(d *Daemon) {
+		if strings.TrimSpace(image) != "" {
+			d.runnerImage = strings.TrimSpace(image)
+		}
+	}
+}
+
+// WithRuntimeProfile overrides the runtime profile propagated to spawned runner pods.
+func WithRuntimeProfile(profile config.RuntimeProfile) Option {
+	return func(d *Daemon) {
+		if profile.IsValid() {
+			d.runtimeProfile = profile
+		}
+	}
+}
+
+// WithPodNetwork configures per-pod /29 network allocation and orphan sweeping.
+func WithPodNetwork(mgr PodNetworkManager) Option {
+	return func(d *Daemon) {
+		if mgr != nil {
+			d.podNet = mgr
+		}
+	}
+}
+
+// WithGitSeed configures bare mirror syncing, one-way seed export, and scratch dir cleanup.
+func WithGitSeed(mgr GitSeedManager) Option {
+	return func(d *Daemon) {
+		if mgr != nil {
+			d.gitSeed = mgr
+		}
+	}
+}
+
+// WithRegistryCacheCap configures periodic pull-through registry cache cap enforcement.
+func WithRegistryCacheCap(capper RegistryCacheCapper, interval time.Duration) Option {
+	return func(d *Daemon) {
+		if capper != nil {
+			d.registryCache = capper
+			if interval > 0 {
+				d.registryCapInterval = interval
+			} else {
+				d.registryCapInterval = DefaultRegistryCapInterval
+			}
+		}
+	}
+}
+
+// Daemon coordinates forge polling, pure scheduling, container lifecycle,
+// pause persistence, and StatusSnapshot publication.
+type Daemon struct {
+	cfg         config.Config
+	forge       forge.Client
+	docker      DockerClient
+	tokens      auth.TokenProvider
+	planner     *scheduler.Planner
+	sysinfo     *SysInfoReader
+	now         func() time.Time
+	logf        func(string, ...any)
+	version              string
+	commit               string
+	runnerImage          string
+	runtimeProfile       config.RuntimeProfile
+	podNet               PodNetworkManager
+	gitSeed              GitSeedManager
+	registryCache        RegistryCacheCapper
+	registryCapInterval  time.Duration
+	lastRegistryCapCheck time.Time
+
+	tickMu sync.Mutex
+	mu     sync.RWMutex
+	paused bool
+	status StatusSnapshot
+}
+
+// NewDaemon initializes a Daemon and loads persisted pause state from Config.Paths.PauseFile.
+func NewDaemon(
+	cfg config.Config,
+	forgeClient forge.Client,
+	docker DockerClient,
+	tokens auth.TokenProvider,
+	opts ...Option,
+) (*Daemon, error) {
+	if forgeClient == nil {
+		return nil, errors.New("forge client must not be nil")
+	}
+	if docker == nil {
+		return nil, errors.New("docker client must not be nil")
+	}
+
+	d := &Daemon{
+		cfg:         cfg,
+		forge:       forgeClient,
+		docker:      docker,
+		tokens:      tokens,
+		planner:     scheduler.NewPlanner(),
+		now:         time.Now,
+		logf:        func(string, ...any) {},
+		version:             "dev",
+		commit:              "unknown",
+		runnerImage:         DefaultRunnerImage,
+		runtimeProfile:      cfg.EffectiveRuntimeProfile(),
+		registryCapInterval: DefaultRegistryCapInterval,
+	}
+	for _, opt := range opts {
+		opt(d)
+	}
+	if d.sysinfo == nil {
+		d.sysinfo = NewSysInfoReader(cfg, d.logf)
+	}
+
+	paused, err := readPauseFileExists(cfg.Paths.PauseFile)
+	if err != nil {
+		return nil, fmt.Errorf("check pause file %q: %w", cfg.Paths.PauseFile, err)
+	}
+	d.paused = paused
+	d.status = newEmptyStatusSnapshot(cfg, d.now(), paused, d.version, d.commit)
+	return d, nil
+}
+
+func readPauseFileExists(pauseFile string) (bool, error) {
+	if strings.TrimSpace(pauseFile) == "" {
+		return false, nil
+	}
+	info, err := os.Lstat(pauseFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("pause file %q must not be a symlink", pauseFile)
+	}
+	return true, nil
+}
+
+// Paused returns whether new runner spawns are currently paused.
+func (d *Daemon) Paused() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.paused
+}
+
+// Pause persists Config.Paths.PauseFile (0600) and stops new runner spawns while
+// continuing active pod monitoring and reaping.
+func (d *Daemon) Pause() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if pauseFile := strings.TrimSpace(d.cfg.Paths.PauseFile); pauseFile != "" {
+		if err := writePauseFile0600(pauseFile); err != nil {
+			return err
+		}
+	}
+	d.paused = true
+	d.status.Paused = true
+	return nil
+}
+
+// Resume removes Config.Paths.PauseFile and allows new runner spawns.
+func (d *Daemon) Resume() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if pauseFile := strings.TrimSpace(d.cfg.Paths.PauseFile); pauseFile != "" {
+		if info, err := os.Lstat(pauseFile); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("pause file %q must not be a symlink", pauseFile)
+		}
+		if err := os.Remove(pauseFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove pause file %q: %w", pauseFile, err)
+		}
+	}
+	d.paused = false
+	d.status.Paused = false
+	return nil
+}
+
+func writePauseFile0600(pauseFile string) error {
+	dir := filepath.Dir(pauseFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create pause dir %q: %w", dir, err)
+	}
+	if info, err := os.Lstat(pauseFile); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("pause file %q must not be a symlink", pauseFile)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("pause file %q is a directory", pauseFile)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat pause file %q: %w", pauseFile, err)
+	}
+
+	if err := os.WriteFile(pauseFile, []byte("paused\n"), 0o600); err != nil {
+		return fmt.Errorf("write pause file %q: %w", pauseFile, err)
+	}
+	if err := os.Chmod(pauseFile, 0o600); err != nil {
+		return fmt.Errorf("chmod pause file %q: %w", pauseFile, err)
+	}
+	return nil
+}
+
+// Snapshot returns a thread-safe deep copy of the latest StatusSnapshot.
+func (d *Daemon) Snapshot() StatusSnapshot {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.status.Clone()
+}
+
+// Run executes scheduling ticks until ctx is canceled.
+func (d *Daemon) Run(ctx context.Context) error {
+	if d.podNet != nil {
+		if err := d.podNet.Reconcile(ctx); err != nil {
+			d.logf("pod network reconcile warning: %v", err)
+		}
+	}
+	for {
+		wait, _ := d.RunOnce(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if wait <= 0 {
+			wait = time.Second
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// RunOnce executes a single poll-plan-act tick and returns the recommended wait
+// interval until the next tick.
+func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
+	d.tickMu.Lock()
+	defer d.tickMu.Unlock()
+
+	now := d.now().UTC()
+	paused := d.Paused()
+	metrics := d.sysinfo.Read(d.cfg)
+
+	tickCfg := d.cfg
+	tickCfg.MemoryFloorMiB = metrics.MemoryFloorMB
+	tickCfg.MaxLoadAvg = metrics.LoadCeiling
+
+	ownerTokens := make([]auth.OwnerTokenMeta, 0)
+	locked := true
+	if d.tokens != nil {
+		owners, err := d.tokens.ListOwners()
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				d.logf("cannot list owner tokens: %v", err)
+			}
+		} else if len(owners) > 0 {
+			ownerTokens = owners
+			locked = false
+		}
+	}
+
+	activePods, err := d.docker.ListPods(ctx)
+	if err != nil {
+		d.logf("docker list pods failed: %v", err)
+		waiting := "docker"
+		snap := StatusSnapshot{
+			Schema:            StatusSchemaVersion,
+			TS:                now,
+			Locked:            locked,
+			Paused:            paused,
+			Commit:            d.commit,
+			Version:           d.version,
+			OwnerTokens:       ownerTokens,
+			Slots:             buildSlotsStatus(tickCfg, nil),
+			Pods:              make([]PodStatus, 0),
+			Queue:             make([]QueueItemStatus, 0),
+			NonLocalQueued:    0,
+			RateLimit:         normalizeRateLimits(d.forge.RateLimits()),
+			MemoryAvailableMB: metrics.MemoryAvailMB,
+			MemoryFloorMB:     metrics.MemoryFloorMB,
+			Load:              metrics.LoadAvg1m,
+			LoadCeiling:       metrics.LoadCeiling,
+			Waiting:           &waiting,
+			Repos:             make([]RepoStatus, 0),
+		}
+		d.setSnapshot(snap)
+		return d.NextPollInterval(0, 0, now), err
+	}
+
+	if cleanErr := d.docker.CleanupExitedPods(ctx); cleanErr != nil {
+		d.logf("docker cleanup exited pods warning: %v", cleanErr)
+	}
+
+	repoSnapshots := make(map[string]scheduler.RepoSnapshot, len(d.cfg.Repos))
+	repoStatuses := make([]RepoStatus, 0, len(d.cfg.Repos))
+	runMeta := make(map[int64]forge.WorkflowRun)
+
+	for _, repo := range d.cfg.Repos {
+		if err := d.forge.CheckPrivate(ctx, repo); err != nil {
+			d.logf("%s: private check failed: %v", repo, err)
+			repoSnapshots[repo] = scheduler.RepoSnapshot{PollOK: false}
+			repoStatuses = append(repoStatuses, RepoStatus{Repo: repo, Private: false, PollOK: false})
+			continue
+		}
+
+		runs, err := d.forge.ListQueuedRuns(ctx, repo)
+		if err != nil {
+			d.logf("%s: list queued runs failed: %v", repo, err)
+			repoSnapshots[repo] = scheduler.RepoSnapshot{PollOK: false}
+			repoStatuses = append(repoStatuses, RepoStatus{Repo: repo, Private: true, PollOK: false})
+			continue
+		}
+
+		repoJobs := make([]forge.WorkflowJob, 0)
+		jobsOK := true
+		for _, run := range runs {
+			runMeta[run.ID] = run
+			jobs, jErr := d.forge.ListRunJobs(ctx, repo, run.ID)
+			if jErr != nil {
+				d.logf("%s: list jobs for run %d failed: %v", repo, run.ID, jErr)
+				jobsOK = false
+				break
+			}
+			repoJobs = append(repoJobs, jobs...)
+		}
+		if !jobsOK {
+			repoSnapshots[repo] = scheduler.RepoSnapshot{PollOK: false}
+			repoStatuses = append(repoStatuses, RepoStatus{Repo: repo, Private: true, PollOK: false})
+			continue
+		}
+
+		runners, err := d.forge.ListRunners(ctx, repo)
+		if err != nil {
+			d.logf("%s: list runners failed: %v", repo, err)
+			repoSnapshots[repo] = scheduler.RepoSnapshot{PollOK: false}
+			repoStatuses = append(repoStatuses, RepoStatus{Repo: repo, Private: true, PollOK: false})
+			continue
+		}
+
+		repoSnapshots[repo] = scheduler.RepoSnapshot{
+			PollOK:     true,
+			QueuedJobs: repoJobs,
+			Runners:    runners,
+		}
+		repoStatuses = append(repoStatuses, RepoStatus{Repo: repo, Private: true, PollOK: true})
+	}
+
+	paused = d.Paused()
+
+	plan := d.planner.PlanTick(scheduler.TickInput{
+		Now:           now,
+		Config:        tickCfg,
+		Paused:        paused,
+		MemoryAvailMB: metrics.MemoryAvailMB,
+		LoadAvg1m:     metrics.LoadAvg1m,
+		ActivePods:    activePods,
+		RepoSnapshots: repoSnapshots,
+	})
+
+	reapedPods := make(map[string]bool)
+	for _, reap := range plan.Reaps {
+		if reap.RequiresDeleteBeforeTerm {
+			if reap.RunnerID > 0 {
+				res, delErr := d.forge.DeleteRunner(ctx, reap.Repo, reap.RunnerID)
+				if delErr != nil {
+					d.logf("%s: cold_quiet abort for %s (runner %d delete error: %v)", reap.Repo, reap.PodName, reap.RunnerID, delErr)
+					continue
+				}
+				if res == forge.BusyConflict {
+					d.logf("%s: cold_quiet abort for %s (runner %d busy 422)", reap.Repo, reap.PodName, reap.RunnerID)
+					continue
+				}
+				if res != forge.Deleted && res != forge.NotFound {
+					d.logf("%s: cold_quiet abort for %s (unexpected delete result %q)", reap.Repo, reap.PodName, res)
+					continue
+				}
+			}
+
+			if stopErr := d.docker.StopPod(ctx, reap.PodName); stopErr != nil {
+				d.logf("%s: cold_quiet StopPod %s failed: %v", reap.Repo, reap.PodName, stopErr)
+				continue
+			}
+			if reap.JobID != 0 {
+				d.planner.ClearIssued(reap.JobID)
+			}
+			reapedPods[reap.PodName] = true
+			continue
+		}
+
+		// max_busy_seconds enforcement: force remove hung container, best-effort runner DELETE, clear issued.
+		if rmErr := d.docker.ForceRemovePod(ctx, reap.PodName); rmErr != nil {
+			d.logf("%s: max_busy ForceRemovePod %s failed: %v", reap.Repo, reap.PodName, rmErr)
+			continue
+		}
+		if reap.RunnerID > 0 {
+			if _, delErr := d.forge.DeleteRunner(ctx, reap.Repo, reap.RunnerID); delErr != nil {
+				d.logf("%s: max_busy best-effort delete runner %d warning: %v", reap.Repo, reap.RunnerID, delErr)
+			}
+		}
+		if reap.JobID != 0 {
+			d.planner.ClearIssued(reap.JobID)
+		}
+		reapedPods[reap.PodName] = true
+	}
+
+	spawnedPods := make([]scheduler.PodState, 0, len(plan.Spawns))
+	spawnedJobIDs := make(map[int64]bool, len(plan.Spawns))
+	for i, sp := range plan.Spawns {
+		if d.Paused() {
+			for _, rem := range plan.Spawns[i:] {
+				d.planner.ClearIssued(rem.JobID)
+			}
+			paused = true
+			if plan.Waiting == "" {
+				plan.Waiting = "paused"
+			}
+			break
+		}
+
+		jit, jitErr := d.forge.CreateJITConfig(ctx, sp.Repo, sp.RunnerName, sp.JobLabels)
+		if jitErr != nil {
+			d.planner.ClearIssued(sp.JobID)
+			d.logf("%s: CreateJITConfig for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, jitErr)
+			continue
+		}
+
+		if d.Paused() {
+			for _, rem := range plan.Spawns[i:] {
+				d.planner.ClearIssued(rem.JobID)
+			}
+			paused = true
+			if plan.Waiting == "" {
+				plan.Waiting = "paused"
+			}
+			break
+		}
+
+		spec := RunPodSpec{
+			Name:           sp.RunnerName,
+			Image:          d.runnerImage,
+			RuntimeProfile: d.runtimeProfile,
+			JITConfig:   jit,
+			Repo:        sp.Repo,
+			JobID:       sp.JobID,
+			RunnerID:    sp.RunnerName,
+			SlotClass:   sp.SlotClass,
+			JobClass:    sp.JobClass,
+			CPUs:        sp.CPUs,
+			MemoryMiB:   sp.MemoryMiB,
+			AutoRemove:  false,
+			StopTimeout: DefaultStopTimeoutSeconds,
+		}
+
+		var allocatedNet string
+		if d.podNet != nil {
+			netAlloc, netErr := d.podNet.Allocate(ctx, sp.RunnerName)
+			if netErr != nil {
+				d.planner.ClearIssued(sp.JobID)
+				d.logf("%s: allocate pod network for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, netErr)
+				continue
+			}
+			allocatedNet = netAlloc.Network
+			spec.Network = netAlloc.Network
+			spec.IPv4 = netAlloc.PodIP
+			spec.EgressProxy = netAlloc.EgressProxy
+			spec.RegistryMirror = netAlloc.RegistryMirror
+		}
+
+		preparedSeed := false
+		if d.gitSeed != nil {
+			owner, repoName, _ := strings.Cut(sp.Repo, "/")
+			var token string
+			if d.tokens != nil && owner != "" {
+				if tok, tokErr := d.tokens.GetToken(owner); tokErr == nil {
+					token = tok
+				}
+			}
+			scratchDir, seedErr := d.gitSeed.Prepare(ctx, sp.RunnerName, owner, repoName, token)
+			if seedErr != nil {
+				if allocatedNet != "" && d.podNet != nil {
+					if relErr := d.podNet.Release(ctx, allocatedNet); relErr != nil {
+						d.logf("%s: rollback pod network %s failed: %v", sp.Repo, allocatedNet, relErr)
+					}
+				}
+				d.planner.ClearIssued(sp.JobID)
+				d.logf("%s: prepare git seed for job %d failed (rolled back): %v", sp.Repo, sp.JobID, seedErr)
+				continue
+			}
+			preparedSeed = true
+			spec.ScratchDir = scratchDir
+		}
+
+		runErr := d.docker.RunPod(ctx, spec)
+		if runErr != nil {
+			if preparedSeed && d.gitSeed != nil {
+				if cleanErr := d.gitSeed.Cleanup(sp.RunnerName); cleanErr != nil {
+					d.logf("%s: rollback scratch dir for %s failed: %v", sp.Repo, sp.RunnerName, cleanErr)
+				}
+			}
+			if allocatedNet != "" && d.podNet != nil {
+				if relErr := d.podNet.Release(ctx, allocatedNet); relErr != nil {
+					d.logf("%s: rollback pod network %s failed: %v", sp.Repo, allocatedNet, relErr)
+				}
+			}
+			d.planner.ClearIssued(sp.JobID)
+			d.logf("%s: RunPod for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, runErr)
+			continue
+		}
+
+		spawnedJobIDs[sp.JobID] = true
+		spawnedPods = append(spawnedPods, scheduler.PodState{
+			Name:       sp.RunnerName,
+			Repo:       sp.Repo,
+			RunnerName: sp.RunnerName,
+			JobID:      sp.JobID,
+			SlotClass:  sp.SlotClass,
+			JobClass:   sp.JobClass,
+			CreatedAt:  now,
+		})
+	}
+
+	finalPods := make([]scheduler.PodState, 0, len(activePods)+len(spawnedPods))
+	for _, pod := range activePods {
+		if !reapedPods[pod.Name] {
+			finalPods = append(finalPods, pod)
+		}
+	}
+	finalPods = append(finalPods, spawnedPods...)
+
+	if d.podNet != nil || d.gitSeed != nil {
+		activePodNames := make(map[string]bool, len(finalPods))
+		for _, pod := range finalPods {
+			if pod.Name != "" {
+				activePodNames[pod.Name] = true
+			}
+			if pod.RunnerName != "" {
+				activePodNames[pod.RunnerName] = true
+			}
+		}
+		if d.podNet != nil {
+			if sweepErr := d.podNet.SweepOrphans(ctx, activePodNames); sweepErr != nil {
+				d.logf("pod network orphan sweep warning: %v", sweepErr)
+			}
+		}
+		if d.gitSeed != nil {
+			if sweepErr := d.gitSeed.SweepOrphans(activePodNames); sweepErr != nil {
+				d.logf("pod scratch orphan sweep warning: %v", sweepErr)
+			}
+		}
+	}
+
+	if d.registryCache != nil && (d.lastRegistryCapCheck.IsZero() || now.Sub(d.lastRegistryCapCheck) >= d.registryCapInterval) {
+		d.lastRegistryCapCheck = now
+		if capErr := d.registryCache.Enforce(ctx); capErr != nil {
+			d.logf("registry cache cap enforcement warning: %v", capErr)
+		}
+	}
+
+	usedSlots := make(map[config.SlotClass]int, 3)
+	podStatuses := make([]PodStatus, 0, len(finalPods))
+	for _, pod := range finalPods {
+		usedSlots[pod.SlotClass]++
+		jobClass := pod.JobClass
+		if jobClass == "" {
+			jobClass = pod.SlotClass
+		}
+		busyDur, isBusy := plan.ActiveBusy[pod.RunnerName]
+		busySeconds := 0
+		if isBusy && busyDur > 0 {
+			busySeconds = int(busyDur.Seconds())
+		}
+		podStatuses = append(podStatuses, PodStatus{
+			Name:           pod.Name,
+			Repo:           pod.Repo,
+			SlotClass:      pod.SlotClass,
+			JobClass:       jobClass,
+			Busy:           isBusy,
+			BusySeconds:    busySeconds,
+			MaxBusySeconds: int(tickCfg.MaxBusyFor(jobClass).Seconds()),
+			CreatedAt:      pod.CreatedAt.UTC(),
+		})
+	}
+
+	queueStatuses := make([]QueueItemStatus, 0, len(plan.EligibleQueue))
+	for _, item := range plan.EligibleQueue {
+		if spawnedJobIDs[item.Job.ID] {
+			continue
+		}
+		var namePtr *string
+		var branchPtr *string
+		if rm, ok := runMeta[item.Job.RunID]; ok {
+			if rm.Name != "" {
+				n := rm.Name
+				namePtr = &n
+			}
+			if rm.HeadBranch != "" {
+				b := rm.HeadBranch
+				branchPtr = &b
+			}
+		}
+		if namePtr == nil && item.Job.Name != "" {
+			n := item.Job.Name
+			namePtr = &n
+		}
+		queueStatuses = append(queueStatuses, QueueItemStatus{
+			Repo:   item.Repo,
+			Class:  item.Class,
+			Since:  item.Anchor.UTC(),
+			RunID:  item.Job.RunID,
+			JobID:  item.Job.ID,
+			Name:   namePtr,
+			Branch: branchPtr,
+		})
+	}
+
+	var waitingPtr *string
+	if plan.Waiting != "" {
+		w := plan.Waiting
+		waitingPtr = &w
+	}
+
+	snap := StatusSnapshot{
+		Schema:            StatusSchemaVersion,
+		TS:                now,
+		Locked:            locked,
+		Paused:            paused,
+		Commit:            d.commit,
+		Version:           d.version,
+		OwnerTokens:       ownerTokens,
+		Slots:             buildSlotsStatus(tickCfg, usedSlots),
+		Pods:              podStatuses,
+		Queue:             queueStatuses,
+		NonLocalQueued:    plan.NonLocalQueued,
+		RateLimit:         normalizeRateLimits(d.forge.RateLimits()),
+		Draining:          plan.Draining,
+		MemoryAvailableMB: metrics.MemoryAvailMB,
+		MemoryFloorMB:     metrics.MemoryFloorMB,
+		Load:              metrics.LoadAvg1m,
+		LoadCeiling:       metrics.LoadCeiling,
+		Waiting:           waitingPtr,
+		Repos:             repoStatuses,
+	}
+	d.setSnapshot(snap)
+
+	return d.NextPollInterval(len(finalPods), len(queueStatuses), now), nil
+}
+
+// NextPollInterval chooses between IdlePollIntervalSeconds and PollIntervalSeconds,
+// clamped by the earliest circuit-breaker reset when all configured owners are open.
+func (d *Daemon) NextPollInterval(activePodsCount, localQueuedCount int, now time.Time) time.Duration {
+	idleSec := d.cfg.IdlePollIntervalSeconds
+	if idleSec <= 0 {
+		idleSec = 30
+	}
+	activeSec := d.cfg.PollIntervalSeconds
+	if activeSec <= 0 {
+		activeSec = 20
+	}
+
+	interval := time.Duration(activeSec) * time.Second
+	if activePodsCount == 0 && localQueuedCount == 0 {
+		interval = time.Duration(idleSec) * time.Second
+	}
+
+	owners := configuredOwners(d.cfg.Repos)
+	if len(owners) == 0 {
+		return interval
+	}
+
+	rateLimits := normalizeRateLimits(d.forge.RateLimits())
+	var earliestReset time.Duration
+	allOpen := true
+	for _, owner := range owners {
+		rl, ok := rateLimits[owner]
+		if !ok || !rl.Throttled || rl.ResetAt == nil {
+			allOpen = false
+			break
+		}
+		wait := rl.ResetAt.Sub(now)
+		if wait <= 0 {
+			allOpen = false
+			break
+		}
+		if earliestReset == 0 || wait < earliestReset {
+			earliestReset = wait
+		}
+	}
+
+	if allOpen && earliestReset > 0 {
+		if earliestReset > forge.DefaultMaxBreakerPause {
+			earliestReset = forge.DefaultMaxBreakerPause
+		}
+		if earliestReset > interval {
+			return earliestReset
+		}
+	}
+	return interval
+}
+
+func (d *Daemon) setSnapshot(snap StatusSnapshot) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.status = snap.Clone()
+	d.status.Paused = d.paused
+}
+
+func normalizeRateLimits(in map[string]forge.RateLimitState) map[string]forge.RateLimitState {
+	out := make(map[string]forge.RateLimitState, len(in))
+	for owner, rl := range in {
+		out[strings.ToLower(owner)] = rl
+	}
+	return out
+}
+
+func configuredOwners(repos []string) []string {
+	seen := make(map[string]bool, len(repos))
+	owners := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		owner, _, ok := strings.Cut(repo, "/")
+		if !ok || owner == "" {
+			continue
+		}
+		lower := strings.ToLower(owner)
+		if !seen[lower] {
+			seen[lower] = true
+			owners = append(owners, lower)
+		}
+	}
+	return owners
+}

@@ -1,0 +1,595 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/docker-ci-gate/internal/auth"
+	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/docker-ci-gate/internal/forge"
+	"github.com/hanzhad/docker-ci-gate/internal/network"
+	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+	"gopkg.in/yaml.v3"
+)
+
+type fakePodNetwork struct {
+	mu             sync.Mutex
+	reconcileCalls int
+	reconcileErr   error
+	allocateCalls  []string
+	allocateErr    error
+	releaseCalls   []string
+	releaseErr     error
+	sweepCalls     []map[string]bool
+	sweepErr       error
+}
+
+func (f *fakePodNetwork) Reconcile(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reconcileCalls++
+	return f.reconcileErr
+}
+
+func (f *fakePodNetwork) Allocate(_ context.Context, podName string) (PodNetworkAllocation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.allocateCalls = append(f.allocateCalls, podName)
+	if f.allocateErr != nil {
+		return PodNetworkAllocation{}, f.allocateErr
+	}
+	return PodNetworkAllocation{
+		Network:        "cipod-" + podNetHex8(podName),
+		PodIP:          "10.249.0.3",
+		EgressProxy:    "http://10.249.0.2:3128",
+		RegistryMirror: "http://10.249.0.2:5000",
+	}, nil
+}
+
+func (f *fakePodNetwork) Release(_ context.Context, netName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releaseCalls = append(f.releaseCalls, netName)
+	return f.releaseErr
+}
+
+func (f *fakePodNetwork) SweepOrphans(_ context.Context, activePods map[string]bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make(map[string]bool, len(activePods))
+	for k, v := range activePods {
+		cp[k] = v
+	}
+	f.sweepCalls = append(f.sweepCalls, cp)
+	return f.sweepErr
+}
+
+type prepareCall struct {
+	podName string
+	owner   string
+	repo    string
+	token   string
+}
+
+type fakeGitSeed struct {
+	mu           sync.Mutex
+	prepareCalls []prepareCall
+	prepareErr   error
+	cleanupCalls []string
+	cleanupErr   error
+	sweepCalls   []map[string]bool
+	sweepErr     error
+	scratchRoot  string
+}
+
+func (f *fakeGitSeed) Prepare(_ context.Context, podName, owner, repo, token string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prepareCalls = append(f.prepareCalls, prepareCall{
+		podName: podName,
+		owner:   owner,
+		repo:    repo,
+		token:   token,
+	})
+	if f.prepareErr != nil {
+		return "", f.prepareErr
+	}
+	root := f.scratchRoot
+	if root == "" {
+		root = "/var/lib/ci-gate/scratch"
+	}
+	return filepath.Join(root, podName), nil
+}
+
+func (f *fakeGitSeed) Cleanup(podName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleanupCalls = append(f.cleanupCalls, podName)
+	return f.cleanupErr
+}
+
+func (f *fakeGitSeed) SweepOrphans(activePods map[string]bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make(map[string]bool, len(activePods))
+	for k, v := range activePods {
+		cp[k] = v
+	}
+	f.sweepCalls = append(f.sweepCalls, cp)
+	return f.sweepErr
+}
+
+type fakeRegistryCapper struct {
+	mu    sync.Mutex
+	calls int
+	err   error
+}
+
+func (f *fakeRegistryCapper) Enforce(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.err
+}
+
+func TestDaemonWiringSpawnPopulatesPodNetworkAndGitSeed(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	cfg := daemonTestConfig(t)
+	fg := newFakeForge()
+	fg.runs["org/app"] = []forge.WorkflowRun{
+		{ID: 10, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: now.Add(-10 * time.Second)},
+	}
+	fg.jobs[10] = []forge.WorkflowJob{
+		{ID: 101, RunID: 10, Name: "unit", Status: "queued", Labels: []string{"self-hosted", "little"}, CreatedAt: now.Add(-10 * time.Second)},
+	}
+	dk := &fakeDocker{}
+	tokens := fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}}
+	planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "a1b2c3d4" }))
+	podNet := &fakePodNetwork{}
+	gitSeed := &fakeGitSeed{scratchRoot: "/var/lib/ci-gate/scratch"}
+	regCap := &fakeRegistryCapper{err: errors.New("non-fatal cache check error")}
+
+	d, err := NewDaemon(
+		cfg,
+		fg,
+		dk,
+		tokens,
+		WithClock(func() time.Time { return now }),
+		WithPlanner(planner),
+		WithPodNetwork(podNet),
+		WithGitSeed(gitSeed),
+		WithRegistryCacheCap(regCap, 10*time.Minute),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+
+	if len(dk.runCalls) != 1 {
+		t.Fatalf("expected 1 RunPod call, got %d", len(dk.runCalls))
+	}
+	spec := dk.runCalls[0]
+	wantNet := "cipod-a1b2c3d4"
+	if spec.Network != wantNet {
+		t.Fatalf("RunPodSpec.Network = %q, want %q", spec.Network, wantNet)
+	}
+	if spec.IPv4 != "10.249.0.3" {
+		t.Fatalf("RunPodSpec.IPv4 = %q, want 10.249.0.3", spec.IPv4)
+	}
+	if spec.EgressProxy != "http://10.249.0.2:3128" {
+		t.Fatalf("RunPodSpec.EgressProxy = %q, want http://10.249.0.2:3128", spec.EgressProxy)
+	}
+	if spec.RegistryMirror != "http://10.249.0.2:5000" {
+		t.Fatalf("RunPodSpec.RegistryMirror = %q, want http://10.249.0.2:5000", spec.RegistryMirror)
+	}
+	wantScratch := filepath.Join("/var/lib/ci-gate/scratch", spec.Name)
+	if spec.ScratchDir != wantScratch {
+		t.Fatalf("RunPodSpec.ScratchDir = %q, want %q", spec.ScratchDir, wantScratch)
+	}
+	if len(gitSeed.prepareCalls) != 1 {
+		t.Fatalf("expected 1 gitSeed.Prepare call, got %d", len(gitSeed.prepareCalls))
+	}
+	pc := gitSeed.prepareCalls[0]
+	if pc.owner != "org" || pc.repo != "app" || pc.token != "token-org" || pc.podName != spec.Name {
+		t.Fatalf("unexpected prepare call: %+v", pc)
+	}
+
+	// Registry cache cap ran once on startup tick despite returning an error.
+	if regCap.calls != 1 {
+		t.Fatalf("expected 1 registry cap call, got %d", regCap.calls)
+	}
+
+	// Advancing clock by 5 minutes should not re-trigger registry cap enforcement.
+	now = now.Add(5 * time.Minute)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("second RunOnce() error = %v", err)
+	}
+	if regCap.calls != 1 {
+		t.Fatalf("expected registry cap calls to remain 1 after 5m, got %d", regCap.calls)
+	}
+
+	// Advancing clock past 10 minutes should re-trigger registry cap enforcement.
+	now = now.Add(6 * time.Minute)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("third RunOnce() error = %v", err)
+	}
+	if regCap.calls != 2 {
+		t.Fatalf("expected 2 registry cap calls after 11m, got %d", regCap.calls)
+	}
+
+	// Run() should invoke Reconcile on startup before canceling.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = d.Run(ctx)
+	if podNet.reconcileCalls != 1 {
+		t.Fatalf("expected 1 Reconcile call on Run startup, got %d", podNet.reconcileCalls)
+	}
+}
+
+func TestDaemonWiringRollbackOnRunPodAndGitSeedFailure(t *testing.T) {
+	t.Run("RunPod failure releases network and cleans scratch dir", func(t *testing.T) {
+		now := time.Date(2026, 12, 13, 12, 10, 0, 0, time.UTC)
+		cfg := daemonTestConfig(t)
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{{ID: 20, Status: "queued", CreatedAt: now}}
+		fg.jobs[20] = []forge.WorkflowJob{{ID: 201, RunID: 20, Status: "queued", Labels: []string{"self-hosted", "little"}, CreatedAt: now}}
+		dk := &fakeDocker{runErr: errors.New("kata launch failed")}
+		planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "deadbeef" }))
+		podNet := &fakePodNetwork{}
+		gitSeed := &fakeGitSeed{}
+
+		d, err := NewDaemon(
+			cfg,
+			fg,
+			dk,
+			fakeTokens{},
+			WithClock(func() time.Time { return now }),
+			WithPlanner(planner),
+			WithPodNetwork(podNet),
+			WithGitSeed(gitSeed),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+
+		if len(podNet.releaseCalls) != 1 || podNet.releaseCalls[0] != "cipod-deadbeef" {
+			t.Fatalf("expected Release([cipod-deadbeef]), got %v", podNet.releaseCalls)
+		}
+		if len(gitSeed.cleanupCalls) != 1 || !strings.HasSuffix(gitSeed.cleanupCalls[0], "-deadbeef") {
+			t.Fatalf("expected Cleanup for pod *-deadbeef, got %v", gitSeed.cleanupCalls)
+		}
+		if _, exists := planner.State.Issued[201]; exists {
+			t.Fatalf("expected Issued[201] to be rolled back on RunPod failure")
+		}
+	})
+
+	t.Run("GitSeed failure releases allocated network without calling RunPod", func(t *testing.T) {
+		now := time.Date(2026, 12, 13, 12, 15, 0, 0, time.UTC)
+		cfg := daemonTestConfig(t)
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{{ID: 21, Status: "queued", CreatedAt: now}}
+		fg.jobs[21] = []forge.WorkflowJob{{ID: 202, RunID: 21, Status: "queued", Labels: []string{"self-hosted", "little"}, CreatedAt: now}}
+		dk := &fakeDocker{}
+		planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "cafebabe" }))
+		podNet := &fakePodNetwork{}
+		gitSeed := &fakeGitSeed{prepareErr: errors.New("git fetch failed")}
+
+		d, err := NewDaemon(
+			cfg,
+			fg,
+			dk,
+			fakeTokens{},
+			WithClock(func() time.Time { return now }),
+			WithPlanner(planner),
+			WithPodNetwork(podNet),
+			WithGitSeed(gitSeed),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+
+		if len(dk.runCalls) != 0 {
+			t.Fatalf("expected 0 RunPod calls on GitSeed failure, got %d", len(dk.runCalls))
+		}
+		if len(podNet.releaseCalls) != 1 || podNet.releaseCalls[0] != "cipod-cafebabe" {
+			t.Fatalf("expected Release([cipod-cafebabe]), got %v", podNet.releaseCalls)
+		}
+		if _, exists := planner.State.Issued[202]; exists {
+			t.Fatalf("expected Issued[202] to be rolled back on GitSeed failure")
+		}
+	})
+}
+
+func TestDaemonWiringOrphanNetworkAndScratchCleanup(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 30, 0, 0, time.UTC)
+	cfg := daemonTestConfig(t)
+	cfg.ColdQuietTicks = 1
+	cfg.BootGraceSeconds = 10
+
+	fg := newFakeForge()
+	fg.runners["org/app"] = []forge.Runner{
+		{ID: 1, Name: "box-org-app-11111111", Busy: true},
+		{ID: 2, Name: "box-org-app-22222222", Busy: false},
+	}
+	dk := &fakeDocker{
+		pods: []scheduler.PodState{
+			{
+				Name:       "box-org-app-11111111",
+				RunnerName: "box-org-app-11111111",
+				Repo:       "org/app",
+				JobID:      301,
+				SlotClass:  config.SlotLittle,
+				JobClass:   config.SlotLittle,
+				CreatedAt:  now.Add(-2 * time.Minute),
+			},
+			{
+				Name:       "box-org-app-22222222",
+				RunnerName: "box-org-app-22222222",
+				Repo:       "org/app",
+				JobID:      302,
+				SlotClass:  config.SlotBig,
+				JobClass:   config.SlotBig,
+				CreatedAt:  now.Add(-2 * time.Minute),
+			},
+		},
+	}
+	podNet := &fakePodNetwork{}
+	scratchRoot := t.TempDir()
+	keepDir := filepath.Join(scratchRoot, "box-org-app-11111111")
+	reapDir := filepath.Join(scratchRoot, "box-org-app-22222222")
+	exitedDir := filepath.Join(scratchRoot, "box-org-app-33333333")
+	for _, dir := range []string{keepDir, reapDir, exitedDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+	}
+	gitSeed := NewLocalGitSeedManager(filepath.Join(t.TempDir(), "mirrors"), scratchRoot)
+
+	d, err := NewDaemon(
+		cfg,
+		fg,
+		dk,
+		fakeTokens{},
+		WithClock(func() time.Time { return now }),
+		WithPodNetwork(podNet),
+		WithGitSeed(gitSeed),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+
+	if len(dk.stopCalls) != 1 || dk.stopCalls[0] != "box-org-app-22222222" {
+		t.Fatalf("expected cold_quiet StopPod for box-org-app-22222222, got %v", dk.stopCalls)
+	}
+	if len(podNet.sweepCalls) != 1 {
+		t.Fatalf("expected 1 podNet.SweepOrphans call, got %d", len(podNet.sweepCalls))
+	}
+	active := podNet.sweepCalls[0]
+	if !active["box-org-app-11111111"] {
+		t.Fatalf("expected active pods to include box-org-app-11111111, got %v", active)
+	}
+	if active["box-org-app-22222222"] || active["box-org-app-33333333"] {
+		t.Fatalf("expected reaped and exited pods excluded from active set, got %v", active)
+	}
+
+	if _, err := os.Stat(keepDir); err != nil {
+		t.Fatalf("expected active pod scratch dir to remain, stat err = %v", err)
+	}
+	if _, err := os.Stat(reapDir); !os.IsNotExist(err) {
+		t.Fatalf("expected reaped pod scratch dir to be removed, stat err = %v", err)
+	}
+	if _, err := os.Stat(exitedDir); !os.IsNotExist(err) {
+		t.Fatalf("expected exited orphan scratch dir to be removed, stat err = %v", err)
+	}
+}
+
+func TestDockerPodNetworkManagerAllocateReleaseAndSweep(t *testing.T) {
+	var cmds [][]string
+	mgr := network.NewManager(func(_ context.Context, name string, args ...string) ([]byte, error) {
+		cmds = append(cmds, append([]string{name}, args...))
+		if len(args) >= 2 && args[0] == "network" && args[1] == "ls" {
+			return []byte("cipod-11111111\ncipod-99999999\n"), nil
+		}
+		if len(args) >= 2 && args[0] == "network" && args[1] == "inspect" {
+			return []byte("cipod-11111111 10.249.0.0/29\ncipod-99999999 10.249.0.8/29\n"), nil
+		}
+		return nil, nil
+	})
+	adapter := NewDockerPodNetworkManager(mgr, "ci-egress")
+
+	alloc, err := adapter.Allocate(context.Background(), "box-org-app-abcd1234")
+	if err != nil {
+		t.Fatalf("Allocate() error = %v", err)
+	}
+	if alloc.Network != "cipod-abcd1234" {
+		t.Fatalf("Network = %q, want cipod-abcd1234", alloc.Network)
+	}
+	if alloc.PodIP != "10.249.0.19" {
+		t.Fatalf("PodIP = %q, want 10.249.0.19", alloc.PodIP)
+	}
+	if alloc.EgressProxy != "http://10.249.0.18:3128" {
+		t.Fatalf("EgressProxy = %q, want http://10.249.0.18:3128", alloc.EgressProxy)
+	}
+	if alloc.RegistryMirror != "http://10.249.0.18:5000" {
+		t.Fatalf("RegistryMirror = %q, want http://10.249.0.18:5000", alloc.RegistryMirror)
+	}
+
+	if err := adapter.SweepOrphans(context.Background(), map[string]bool{
+		"box-org-app-11111111": true,
+	}); err != nil {
+		t.Fatalf("SweepOrphans() error = %v", err)
+	}
+
+	var removedOrphan, keptActive bool
+	keptActive = true
+	for _, cmd := range cmds {
+		joined := strings.Join(cmd, " ")
+		if strings.Contains(joined, "network rm cipod-99999999") {
+			removedOrphan = true
+		}
+		if strings.Contains(joined, "network rm cipod-11111111") {
+			keptActive = false
+		}
+	}
+	if !removedOrphan || !keptActive {
+		t.Fatalf("expected cipod-99999999 removed and cipod-11111111 kept; cmds=%v", cmds)
+	}
+}
+
+func TestDockerComposeWiring(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docker-compose.yml"))
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			ContainerName string            `yaml:"container_name"`
+			Command       []string          `yaml:"command"`
+			Environment   map[string]string `yaml:"environment"`
+			Volumes       []string          `yaml:"volumes"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal docker-compose.yml: %v", err)
+	}
+
+	gate, ok := doc.Services["ci-gate"]
+	if !ok {
+		t.Fatalf("missing ci-gate service")
+	}
+	egress, ok := doc.Services["ci-egress"]
+	if !ok {
+		t.Fatalf("missing ci-egress service")
+	}
+	reg, ok := doc.Services["ci-registry"]
+	if !ok {
+		t.Fatalf("missing ci-registry service")
+	}
+
+	wantCmd := []string{"daemon", "--addr", "0.0.0.0:47291"}
+	if len(gate.Command) != len(wantCmd) {
+		t.Fatalf("ci-gate command = %v, want %v", gate.Command, wantCmd)
+	}
+	for i := range wantCmd {
+		if gate.Command[i] != wantCmd[i] {
+			t.Fatalf("ci-gate command = %v, want %v", gate.Command, wantCmd)
+		}
+	}
+
+	if egress.ContainerName == "" || gate.Environment["CI_EGRESS_CONTAINER"] != egress.ContainerName {
+		t.Fatalf("CI_EGRESS_CONTAINER=%q does not match ci-egress container_name=%q",
+			gate.Environment["CI_EGRESS_CONTAINER"], egress.ContainerName)
+	}
+
+	regCacheDir := strings.TrimSpace(gate.Environment["CI_REGISTRY_CACHE_DIR"])
+	if regCacheDir == "" {
+		t.Fatalf("ci-gate must set CI_REGISTRY_CACHE_DIR")
+	}
+
+	regVol := ""
+	for _, v := range reg.Volumes {
+		src, dst, hasColon := strings.Cut(v, ":")
+		if hasColon && dst == "/var/lib/registry" {
+			regVol = src
+			break
+		}
+	}
+	if regVol == "" {
+		t.Fatalf("ci-registry must mount a volume at /var/lib/registry, got %v", reg.Volumes)
+	}
+
+	foundStateBind := false
+	foundRegMount := false
+	for _, v := range gate.Volumes {
+		if v == "${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate" {
+			foundStateBind = true
+		}
+		src, dst, hasColon := strings.Cut(v, ":")
+		if hasColon && src == regVol && dst == regCacheDir {
+			foundRegMount = true
+		}
+	}
+	if !foundStateBind {
+		t.Fatalf("ci-gate must bind mount ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate, got %v", gate.Volumes)
+	}
+	if gate.Environment["CI_GATE_STATE_DIR"] != "${CI_GATE_STATE_DIR:-/var/lib/ci-gate}" {
+		t.Fatalf("ci-gate CI_GATE_STATE_DIR = %q, want ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}", gate.Environment["CI_GATE_STATE_DIR"])
+	}
+	if !foundRegMount {
+		t.Fatalf("ci-gate must mount volume %q at CI_REGISTRY_CACHE_DIR %q, got %v", regVol, regCacheDir, gate.Volumes)
+	}
+}
+
+func TestLocalGitSeedManagerHostScratchRoot(t *testing.T) {
+	mgr := NewLocalGitSeedManager(filepath.Join(t.TempDir(), "mirrors"), "/var/lib/ci-gate/scratch")
+	if got := mgr.hostScratchPath("pod-1"); got != filepath.Join("/var/lib/ci-gate/scratch", "pod-1") {
+		t.Fatalf("default hostScratchPath = %q, want /var/lib/ci-gate/scratch/pod-1", got)
+	}
+	mgr.WithHostScratchRoot("/srv/ci/scratch")
+	if got := mgr.hostScratchPath("pod-1"); got != filepath.Join("/srv/ci/scratch", "pod-1") {
+		t.Fatalf("overridden hostScratchPath = %q, want /srv/ci/scratch/pod-1", got)
+	}
+}
+
+func TestLocalGitSeedManagerPrepareFallbackOnMirrorFailure(t *testing.T) {
+	scratchRoot := t.TempDir()
+	mirrorRoot := filepath.Join(t.TempDir(), "mirrors")
+	var logs []string
+	mgr := NewLocalGitSeedManager(mirrorRoot, scratchRoot).
+		WithHostScratchRoot("/srv/ci/scratch").
+		WithLogger(func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		})
+	// Point git to a missing binary so Sync fails deterministically without network calls.
+	mgr.mirror.GitBin = filepath.Join(t.TempDir(), "missing-git")
+
+	gotPath, err := mgr.Prepare(context.Background(), "box-org-app-12345678", "org", "app", "test-pat")
+	if err != nil {
+		t.Fatalf("Prepare() unexpected error on mirror sync failure: %v", err)
+	}
+	wantPath := filepath.Join("/srv/ci/scratch", "box-org-app-12345678")
+	if gotPath != wantPath {
+		t.Fatalf("Prepare() path = %q, want %q", gotPath, wantPath)
+	}
+
+	podScratchDir := filepath.Join(scratchRoot, "box-org-app-12345678")
+	if info, statErr := os.Stat(podScratchDir); statErr != nil || !info.IsDir() {
+		t.Fatalf("expected pod scratch dir %s to exist, stat err = %v", podScratchDir, statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(podScratchDir, "git-seed")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no git-seed dir on sync failure, stat err = %v", statErr)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "mirror sync failed") || !strings.Contains(logs[0], "org/app") {
+		t.Fatalf("expected 1 mirror sync warning log, got %v", logs)
+	}
+
+	// Cleanup must still remove the pod scratch directory cleanly when git-seed is absent.
+	if err := mgr.Cleanup("box-org-app-12345678"); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if _, statErr := os.Stat(podScratchDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected pod scratch dir to be removed by Cleanup, stat err = %v", statErr)
+	}
+}
