@@ -144,15 +144,17 @@ func RenderFirewallSystemdUnit(scriptPath string) string {
 Description=ci-gate pod isolation firewall rules (CI-GATE-INPUT and DOCKER-USER)
 After=network-online.target docker.service
 Wants=docker.service
+PartOf=docker.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/bin/rm -f /run/ci-gate-firewall/cidirect0.ready
 ExecStart=%s
 ExecStop=/bin/rm -f /run/ci-gate-firewall/cidirect0.ready
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target docker.service
 `, scriptPath)
 }
 

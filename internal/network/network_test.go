@@ -320,6 +320,16 @@ func TestDirectBridgeFirewallReadyMarker(t *testing.T) {
 	if !strings.Contains(unit, wantExecStop) {
 		t.Fatalf("systemd unit missing %q:\n%s", wantExecStop, unit)
 	}
+	wantExecStartPre := "ExecStartPre=/bin/rm -f " + readyFile
+	if !strings.Contains(unit, wantExecStartPre) {
+		t.Fatalf("systemd unit missing %q:\n%s", wantExecStartPre, unit)
+	}
+	if !strings.Contains(unit, "PartOf=docker.service") {
+		t.Fatalf("systemd unit missing PartOf=docker.service:\n%s", unit)
+	}
+	if !strings.Contains(unit, "WantedBy=multi-user.target docker.service") {
+		t.Fatalf("systemd unit missing docker.service in WantedBy:\n%s", unit)
+	}
 }
 
 func TestRunCanaryChecksVerifiesDenials(t *testing.T) {

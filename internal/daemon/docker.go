@@ -359,8 +359,9 @@ func verifyDirectFirewallReadyMarker(markerPath string) error {
 
 // CheckDirectEgressReady verifies that the cidirect0 Docker network and active
 // IPv4/IPv6 firewall rules exist before spawning a pod in direct egress mode.
-// When iptables is unavailable or lacks privileges inside an unprivileged container,
-// it falls back to verifying DirectFirewallReadyPath.
+// Because ci-gate runs unprivileged without CAP_NET_ADMIN or host networking,
+// when iptables is unavailable or lacks privileges it falls back to verifying
+// DirectFirewallReadyPath (managed by ci-gate-firewall.service with PartOf=docker.service).
 func CheckDirectEgressReady(ctx context.Context, runCmd CommandRunner) error {
 	if runCmd == nil {
 		runCmd = defaultCommandRunner
