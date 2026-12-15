@@ -35,6 +35,14 @@ const (
 	RuntimeSysbox         RuntimeProfile = "sysbox"
 )
 
+// EgressMode selects the network egress policy for runner pods.
+type EgressMode string
+
+const (
+	EgressModeAllowlist EgressMode = "allowlist"
+	EgressModeDirect    EgressMode = "direct"
+)
+
 const (
 	OCIRuntimeKataDragonball = "io.containerd.kata-rs.v2"
 	OCIRuntimeKataVZ         = "io.containerd.kata.v2"
@@ -72,22 +80,24 @@ type Paths struct {
 
 // Config holds the full ci-gate configuration.
 type Config struct {
-	HostTag                 string               `yaml:"host_tag"`
-	RuntimeProfile          RuntimeProfile       `yaml:"runtime_profile"`
-	Repos                   []string             `yaml:"repos"`
-	Slots                   SlotsConfig          `yaml:"slots"`
-	LabelAliases            map[string]SlotClass `yaml:"label_aliases"`
-	MemoryFloorMiB          int                  `yaml:"memory_floor_mib"`
-	MaxLoadAvg              float64              `yaml:"max_load_avg"`
-	PollIntervalSeconds     int                  `yaml:"poll_interval_seconds"`
-	IdlePollIntervalSeconds int                  `yaml:"idle_poll_interval_seconds"`
-	BootGraceSeconds        int                  `yaml:"boot_grace_seconds"`
-	ColdQuietTicks          int                  `yaml:"cold_quiet_ticks"`
-	MegaDrainWarnSeconds    int                  `yaml:"mega_drain_warn_seconds"`
-	MaxBusySeconds          int                  `yaml:"max_busy_seconds"`
-	ControlAddr             string               `yaml:"control_addr"`
-	ControlSocket           string               `yaml:"control_socket"`
-	Paths                   Paths                `yaml:"paths"`
+	HostTag                 string                `yaml:"host_tag"`
+	RuntimeProfile          RuntimeProfile        `yaml:"runtime_profile"`
+	EgressMode              EgressMode            `yaml:"egress_mode,omitempty"`
+	RepoEgressModes         map[string]EgressMode `yaml:"repo_egress_modes,omitempty"`
+	Repos                   []string              `yaml:"repos"`
+	Slots                   SlotsConfig           `yaml:"slots"`
+	LabelAliases            map[string]SlotClass  `yaml:"label_aliases"`
+	MemoryFloorMiB          int                   `yaml:"memory_floor_mib"`
+	MaxLoadAvg              float64               `yaml:"max_load_avg"`
+	PollIntervalSeconds     int                   `yaml:"poll_interval_seconds"`
+	IdlePollIntervalSeconds int                   `yaml:"idle_poll_interval_seconds"`
+	BootGraceSeconds        int                   `yaml:"boot_grace_seconds"`
+	ColdQuietTicks          int                   `yaml:"cold_quiet_ticks"`
+	MegaDrainWarnSeconds    int                   `yaml:"mega_drain_warn_seconds"`
+	MaxBusySeconds          int                   `yaml:"max_busy_seconds"`
+	ControlAddr             string                `yaml:"control_addr"`
+	ControlSocket           string                `yaml:"control_socket"`
+	Paths                   Paths                 `yaml:"paths"`
 }
 
 var (
@@ -139,6 +149,7 @@ func DefaultConfig() Config {
 
 	return Config{
 		RuntimeProfile: RuntimeKataDragonball,
+		EgressMode:     EgressModeAllowlist,
 		Slots: SlotsConfig{
 			Little: SlotSpec{
 				Count:          2,
@@ -284,6 +295,42 @@ func (c Config) EffectiveRuntimeProfile() RuntimeProfile {
 	return c.RuntimeProfile
 }
 
+// IsValid reports whether m is a supported egress mode.
+func (m EgressMode) IsValid() bool {
+	switch m {
+	case EgressModeAllowlist, EgressModeDirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveEgressMode returns the egress mode for repo, falling back to the
+// global EgressMode or EgressModeAllowlist when unset.
+func (c Config) EffectiveEgressMode(repo string) EgressMode {
+	if mode, ok := c.RepoEgressModes[repo]; ok && mode != "" {
+		return mode
+	}
+	if c.EgressMode != "" {
+		return c.EgressMode
+	}
+	return EgressModeAllowlist
+}
+
+// UsesDirectEgress reports whether the global mode or any repository override
+// enables direct egress.
+func (c Config) UsesDirectEgress() bool {
+	if c.EgressMode == EgressModeDirect {
+		return true
+	}
+	for _, mode := range c.RepoEgressModes {
+		if mode == EgressModeDirect {
+			return true
+		}
+	}
+	return false
+}
+
 func isValidSlotClass(class SlotClass) bool {
 	switch class {
 	case SlotLittle, SlotBig, SlotMega:
@@ -377,6 +424,17 @@ func (c Config) Validate() error {
 
 	if c.RuntimeProfile != "" && !c.RuntimeProfile.IsValid() {
 		errs = append(errs, fmt.Errorf("invalid runtime_profile %q", c.RuntimeProfile))
+	}
+	if c.EgressMode != "" && !c.EgressMode.IsValid() {
+		errs = append(errs, fmt.Errorf("invalid egress_mode %q", c.EgressMode))
+	}
+	for repo, mode := range c.RepoEgressModes {
+		if !ValidOwnerRepo(repo) {
+			errs = append(errs, fmt.Errorf("invalid repo_egress_modes key %q: expected owner/repo", repo))
+		}
+		if !mode.IsValid() {
+			errs = append(errs, fmt.Errorf("repo_egress_modes[%q] has invalid egress mode %q", repo, mode))
+		}
 	}
 
 	if c.Slots.Big.Count < 1 {

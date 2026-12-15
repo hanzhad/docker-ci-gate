@@ -81,6 +81,7 @@ type Options struct {
 	GOOS                 string
 	GOARCH               string
 	RuntimeProfile       config.RuntimeProfile
+	Config               *config.Config
 	KernelReleasePath    string
 	DockerDataRoot       string
 	LimaInstance         string
@@ -209,22 +210,27 @@ func Run(ctx context.Context, opts Options) Report {
 	}
 
 	profile := opts.RuntimeProfile
+	if profile == "" && opts.Config != nil {
+		profile = opts.Config.EffectiveRuntimeProfile()
+	}
 	if profile == "" {
 		profile = config.RuntimeKataDragonball
 	}
 	wslActive := isWSL()
+	usesDirectEgress := opts.Config != nil && opts.Config.UsesDirectEgress()
 
+	var checks []CheckResult
 	switch profile {
 	case config.RuntimeKataVZ:
-		return BuildReport([]CheckResult{
+		checks = []CheckResult{
 			checkKVM(fsys, kvmPath),
 			checkWSLSystemd(fsys, wslActive, wslConfPath),
 			checkDockerKataRuntime(fsys, daemonJSONPath, config.OCIRuntimeKataVZ),
 			checkFirewallPrereqs(ctx, fsys, runCmd, daemonJSONPath),
 			checkWindowsKeepaliveTask(ctx, wslActive, runCmd, keepaliveTask),
-		})
+		}
 	case config.RuntimeSysbox:
-		checks := []CheckResult{
+		checks = []CheckResult{
 			checkKVMSkippedForSysbox(),
 			checkWSLSystemd(fsys, wslActive, wslConfPath),
 			checkLinuxKernelVersion(ctx, fsys, runCmd, kernelReleasePath),
@@ -237,17 +243,20 @@ func Run(ctx context.Context, opts Options) Report {
 		if !wslActive {
 			checks = append(checks, checkPinVaultWrap(fsys, goos, pinVaultWrap))
 		}
-		return BuildReport(checks)
 	default:
-		return BuildReport([]CheckResult{
+		checks = []CheckResult{
 			checkKVM(fsys, kvmPath),
 			checkWSLSystemd(fsys, wslActive, wslConfPath),
 			checkDockerKataRuntime(fsys, daemonJSONPath, config.OCIRuntimeKataDragonball),
 			checkKataDragonballConfig(fsys, kataPaths),
 			checkFirewallPrereqs(ctx, fsys, runCmd, daemonJSONPath),
 			checkWindowsKeepaliveTask(ctx, wslActive, runCmd, keepaliveTask),
-		})
+		}
 	}
+	if usesDirectEgress {
+		checks = append(checks, checkDirectEgressFirewall(ctx, runCmd))
+	}
+	return BuildReport(checks)
 }
 
 // BuildReport computes OK from a slice of CheckResult items.
@@ -540,6 +549,90 @@ func checkFirewallPrereqs(ctx context.Context, fsys FS, runCmd CommandRunner, da
 		Status: StatusPass,
 		Detail: "Docker firewall backend, ufw/firewalld state, and xt_physdev prerequisites passed",
 	}
+}
+
+func checkDirectEgressFirewall(ctx context.Context, runCmd CommandRunner) CheckResult {
+	const (
+		name        = "direct_egress_firewall"
+		remediation = "Install and activate cidirect0 firewall rules with 'sudo ci-gate setup --install-firewall'."
+	)
+	if !isSystemdUnitActive(ctx, runCmd, DefaultFirewallUnitName) {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("%s is not active; cidirect0 direct egress isolation cannot be verified", DefaultFirewallUnitName),
+			Remediation: remediation,
+		}
+	}
+
+	ipv4Bins := []string{"iptables", "/usr/sbin/iptables", "/sbin/iptables"}
+	ipv6Bins := []string{"ip6tables", "/usr/sbin/ip6tables", "/sbin/ip6tables"}
+
+	ipv4Input, err := runFirewallChainDump(ctx, runCmd, ipv4Bins, "CI-GATE-INPUT")
+	if err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("inspect IPv4 CI-GATE-INPUT for cidirect0: %v", err),
+			Remediation: remediation,
+		}
+	}
+	ipv4User, err := runFirewallChainDump(ctx, runCmd, ipv4Bins, "DOCKER-USER")
+	if err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("inspect IPv4 DOCKER-USER for cidirect0: %v", err),
+			Remediation: remediation,
+		}
+	}
+	ipv6Input, err := runFirewallChainDump(ctx, runCmd, ipv6Bins, "CI-GATE-INPUT")
+	if err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("inspect IPv6 CI-GATE-INPUT for cidirect0: %v", err),
+			Remediation: remediation,
+		}
+	}
+	ipv6User, err := runFirewallChainDump(ctx, runCmd, ipv6Bins, "DOCKER-USER")
+	if err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("inspect IPv6 DOCKER-USER for cidirect0: %v", err),
+			Remediation: remediation,
+		}
+	}
+
+	if err := network.ValidateDirectFirewallRules(ipv4Input, ipv4User, ipv6Input, ipv6User); err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      err.Error(),
+			Remediation: remediation,
+		}
+	}
+	return CheckResult{
+		Name:   name,
+		Status: StatusPass,
+		Detail: fmt.Sprintf("%s is active and IPv4/IPv6 %s firewall isolation rules are present", DefaultFirewallUnitName, network.DirectBridgeName),
+	}
+}
+
+func runFirewallChainDump(ctx context.Context, runCmd CommandRunner, bins []string, chain string) (string, error) {
+	var lastErr error
+	for _, bin := range bins {
+		out, err := runCmd(ctx, bin, "-S", chain)
+		if err == nil {
+			return string(out), nil
+		}
+		lastErr = formatCmdError(bin+" -S "+chain, out, err)
+		if !errors.Is(err, exec.ErrNotFound) {
+			return "", lastErr
+		}
+	}
+	return "", lastErr
 }
 
 func detectDockerFirewallBackend(ctx context.Context, fsys FS, runCmd CommandRunner, daemonJSONPath string) string {
