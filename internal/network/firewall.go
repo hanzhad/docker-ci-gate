@@ -126,6 +126,12 @@ fi
 ip6tables -A DOCKER-USER -i cidirect0 -j DROP
 ip6tables -A DOCKER-USER -j RETURN
 ip6tables -C FORWARD -j DOCKER-USER 2>/dev/null || ip6tables -I FORWARD 1 -j DOCKER-USER
+
+# Write tmpfs readiness marker for unprivileged containers (cleared on reboot or service stop)
+mkdir -p /run/ci-gate-firewall
+chmod 0755 /run/ci-gate-firewall
+printf 'cidirect0=ready\n' > /run/ci-gate-firewall/cidirect0.ready
+chmod 0644 /run/ci-gate-firewall/cidirect0.ready
 `
 }
 
@@ -143,6 +149,7 @@ Wants=docker.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=%s
+ExecStop=/bin/rm -f /run/ci-gate-firewall/cidirect0.ready
 
 [Install]
 WantedBy=multi-user.target

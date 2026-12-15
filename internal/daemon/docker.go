@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -321,8 +322,45 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 	return args, nil
 }
 
+// DirectFirewallReadyPath is the tmpfs readiness marker written by ci-gate-firewall.service
+// after installing all cidirect0 IPv4 and IPv6 firewall rules.
+var DirectFirewallReadyPath = "/run/ci-gate-firewall/cidirect0.ready"
+
+func isIptablesUnavailable(out []byte, err error) bool {
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	combined := strings.ToLower(strings.TrimSpace(string(out)) + " " + err.Error())
+	return strings.Contains(combined, "executable file not found") ||
+		strings.Contains(combined, "permission denied") ||
+		strings.Contains(combined, "you must be root") ||
+		strings.Contains(combined, "operation not permitted")
+}
+
+func verifyDirectFirewallReadyMarker(markerPath string) error {
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		return fmt.Errorf(
+			"direct egress blocked: %s firewall readiness marker %s is unavailable (%v); run sudo ci-gate setup --install-firewall",
+			network.DirectBridgeName,
+			markerPath,
+			err,
+		)
+	}
+	if strings.TrimSpace(string(raw)) != "cidirect0=ready" {
+		return fmt.Errorf(
+			"direct egress blocked: %s firewall readiness marker %s has invalid content; run sudo ci-gate setup --install-firewall",
+			network.DirectBridgeName,
+			markerPath,
+		)
+	}
+	return nil
+}
+
 // CheckDirectEgressReady verifies that the cidirect0 Docker network and active
 // IPv4/IPv6 firewall rules exist before spawning a pod in direct egress mode.
+// When iptables is unavailable or lacks privileges inside an unprivileged container,
+// it falls back to verifying DirectFirewallReadyPath.
 func CheckDirectEgressReady(ctx context.Context, runCmd CommandRunner) error {
 	if runCmd == nil {
 		runCmd = defaultCommandRunner
@@ -338,18 +376,30 @@ func CheckDirectEgressReady(ctx context.Context, runCmd CommandRunner) error {
 
 	v4In, err := runCmd(ctx, "iptables", "-S", "CI-GATE-INPUT")
 	if err != nil {
+		if isIptablesUnavailable(v4In, err) {
+			return verifyDirectFirewallReadyMarker(DirectFirewallReadyPath)
+		}
 		return fmt.Errorf("inspect IPv4 CI-GATE-INPUT for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v4In)))
 	}
 	v4User, err := runCmd(ctx, "iptables", "-S", "DOCKER-USER")
 	if err != nil {
+		if isIptablesUnavailable(v4User, err) {
+			return verifyDirectFirewallReadyMarker(DirectFirewallReadyPath)
+		}
 		return fmt.Errorf("inspect IPv4 DOCKER-USER for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v4User)))
 	}
 	v6In, err := runCmd(ctx, "ip6tables", "-S", "CI-GATE-INPUT")
 	if err != nil {
+		if isIptablesUnavailable(v6In, err) {
+			return verifyDirectFirewallReadyMarker(DirectFirewallReadyPath)
+		}
 		return fmt.Errorf("inspect IPv6 CI-GATE-INPUT for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v6In)))
 	}
 	v6User, err := runCmd(ctx, "ip6tables", "-S", "DOCKER-USER")
 	if err != nil {
+		if isIptablesUnavailable(v6User, err) {
+			return verifyDirectFirewallReadyMarker(DirectFirewallReadyPath)
+		}
 		return fmt.Errorf("inspect IPv6 DOCKER-USER for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v6User)))
 	}
 

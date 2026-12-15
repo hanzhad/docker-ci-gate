@@ -21,6 +21,7 @@ services:
       CI_REGISTRY_CACHE_DIR: /var/lib/registry
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - /run/ci-gate-firewall:/run/ci-gate-firewall:ro
       - ${CI_GATE_CONFIG_DIR:-./config}:/etc/ci-gate:ro
       - ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate
       - ci-registry-data:/var/lib/registry
