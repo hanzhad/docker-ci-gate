@@ -177,7 +177,7 @@ func configurePodDNS(
 	}
 	stop := startDNS(ctx)
 	if stop == nil {
-		stop = func() {}
+		return func() {}, nil
 	}
 	if err := os.WriteFile(resolvPath, []byte("nameserver 127.0.0.1\n"), 0o644); err != nil {
 		stop()
@@ -188,7 +188,7 @@ func configurePodDNS(
 
 func startLocalNXDomainDNS(ctx context.Context) func() {
 	if _, err := exec.LookPath("dnsmasq"); err != nil {
-		return func() {}
+		return nil
 	}
 	cmd := exec.CommandContext(ctx, "dnsmasq",
 		"--no-resolv",
@@ -198,9 +198,8 @@ func startLocalNXDomainDNS(ctx context.Context) func() {
 		"--keep-in-foreground",
 	)
 	if err := cmd.Start(); err != nil {
-		return func() {}
+		return nil
 	}
-	_ = os.WriteFile("/etc/resolv.conf", []byte("nameserver 127.0.0.1\n"), 0o644)
 	return func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Signal(syscall.SIGTERM)

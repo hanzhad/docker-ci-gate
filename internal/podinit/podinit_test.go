@@ -751,6 +751,30 @@ func TestConfigurePodDNSAllowlistVsDirect(t *testing.T) {
 			t.Fatalf("stop func must stop dnsmasq")
 		}
 	})
+
+	t.Run("allowlist mode leaves resolv.conf unchanged when dnsmasq does not start", func(t *testing.T) {
+		resolvPath := filepath.Join(t.TempDir(), "resolv.conf")
+		const prior = "nameserver 10.0.0.53\n"
+		if err := os.WriteFile(resolvPath, []byte(prior), 0o644); err != nil {
+			t.Fatalf("seed resolv.conf: %v", err)
+		}
+		stop, err := configurePodDNS(context.Background(), PodConfig{EgressMode: "allowlist"}, resolvPath, func(context.Context) func() {
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("configurePodDNS(allowlist, no dnsmasq) error = %v", err)
+		}
+		if stop != nil {
+			stop()
+		}
+		raw, err := os.ReadFile(resolvPath)
+		if err != nil {
+			t.Fatalf("read resolv.conf: %v", err)
+		}
+		if string(raw) != prior {
+			t.Fatalf("resolv.conf = %q, want unchanged %q", string(raw), prior)
+		}
+	})
 }
 
 func TestRenderDockerConfigsOmitProxiesInDirectMode(t *testing.T) {
