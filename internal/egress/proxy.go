@@ -138,6 +138,9 @@ func (p *Proxy) IsIPDenied(addr netip.Addr) bool {
 	return false
 }
 
+// errPolicyBlocked marks requests denied by port allowlist or IP deny policy.
+var errPolicyBlocked = errors.New("egress policy blocked")
+
 // CheckPort verifies that port is a valid integer in the allowlist.
 func (p *Proxy) CheckPort(portStr string) (int, error) {
 	port, err := strconv.Atoi(strings.TrimSpace(portStr))
@@ -145,7 +148,7 @@ func (p *Proxy) CheckPort(portStr string) (int, error) {
 		return 0, fmt.Errorf("invalid port %q", portStr)
 	}
 	if !p.allowedPorts[port] {
-		return 0, fmt.Errorf("port %d is not allowed", port)
+		return 0, fmt.Errorf("%w: port %d is not allowed", errPolicyBlocked, port)
 	}
 	return port, nil
 }
@@ -179,7 +182,7 @@ func (p *Proxy) SafeDialContext(ctx context.Context, _, addr string) (net.Conn, 
 	// Fail closed if ANY resolved IP is in a denied range (prevents DNS rebinding / mixed records).
 	for _, ip := range candidates {
 		if p.IsIPDenied(ip) {
-			return nil, fmt.Errorf("target IP %s is denied by egress policy", ip.String())
+			return nil, fmt.Errorf("%w: target IP %s is denied by egress policy", errPolicyBlocked, ip.String())
 		}
 	}
 
@@ -228,13 +231,21 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := p.CheckPort(portStr); err != nil {
-		writeAllowlistForbidden(w, host)
+		if errors.Is(err, errPolicyBlocked) {
+			writeAllowlistForbidden(w, host)
+		} else {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
 		return
 	}
 
 	upstream, err := p.SafeDialContext(r.Context(), "tcp4", net.JoinHostPort(host, portStr))
 	if err != nil {
-		writeAllowlistForbidden(w, host)
+		if errors.Is(err, errPolicyBlocked) {
+			writeAllowlistForbidden(w, host)
+		} else {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+		}
 		return
 	}
 
@@ -292,7 +303,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, err := p.CheckPort(portStr); err != nil {
-		writeAllowlistForbidden(w, r.URL.Hostname())
+		if errors.Is(err, errPolicyBlocked) {
+			writeAllowlistForbidden(w, r.URL.Hostname())
+		} else {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
 		return
 	}
 
@@ -302,7 +317,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
-		writeAllowlistForbidden(w, r.URL.Hostname())
+		if errors.Is(err, errPolicyBlocked) {
+			writeAllowlistForbidden(w, r.URL.Hostname())
+		} else {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+		}
 		return
 	}
 	defer resp.Body.Close()
