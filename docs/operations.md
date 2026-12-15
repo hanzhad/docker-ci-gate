@@ -124,12 +124,61 @@ slots:
 
 `config.yaml` defaults `runtime_profile` to `kata-dragonball`, while `ci-runners setup` and `ci-runners doctor` auto-select `kata-vz` or `sysbox` on macOS. Spawning pauses when available RAM drops below `memory_floor_mib` or load exceeds `max_load_avg`. Idle `big` slots steal queued `little` jobs after `steal_after_seconds`, and `mega` jobs drain active pods first.
 
-2. Export the Docker socket GID and paths, then start Compose:
+### Binary Release Installation
+
+> [!WARNING]
+> Verify each downloaded binary against `sha256sums.txt` before you run `scripts/install.sh`.
+
+1. Download the `ci-runners` binary (`linux/amd64`, `linux/arm64`, `darwin/arm64`, or `windows/arm64`) from GitHub Releases.
+2. Download `sha256sums.txt` from the same release.
+3. Run `sha256sum -c --ignore-missing sha256sums.txt` to verify a single binary download.
+4. Run `grep <binary> sha256sums.txt | sha256sum -c -` if `sha256sum` rejects `--ignore-missing`.
+5. Run `chmod +x <binary>` to grant execute permission.
+6. Run `scripts/install.sh --bin-path <path>` to install the host binary.
+7. Add `--guest-bin-path <linux-arm64-path>` on macOS to install the Linux `arm64` guest binary.
+
+### Prebuilt GHCR Container Startup
+
+`docker-compose.yml` uses `ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator`, `egress`, and `runner` at tag `latest` by default.
+Export `CI_RUNNERS_VERSION` as `1.0.0`, `v1.0.0`, or `1.0` to pin a release version.
+Export `CI_RUNNER_IMAGE` to override the spawned runner image independently.
+
+1. Export the host Docker socket GID and directories:
 
 ```sh
 export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
 export CI_RUNNERS_CONFIG_DIR="$HOME/.config/ci-runners"
 export CI_RUNNERS_STATE_DIR="$HOME/.local/state/ci-runners"
+```
+
+2. Export `CI_RUNNERS_VERSION` if you pin a specific release tag:
+
+```sh
+export CI_RUNNERS_VERSION="1.0.0"
+```
+
+3. Pull and start the prebuilt Compose services:
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+### Local Source Container Builds
+
+> [!WARNING]
+> Build `images/ci-runner/Dockerfile` separately because `runner` is not a service in `docker-compose.yml`.
+
+1. Build the runner image locally:
+
+```sh
+docker build -f images/ci-runner/Dockerfile -t ci-runner:local .
+```
+
+2. Export `CI_RUNNER_IMAGE=ci-runner:local` and start `orchestrator`, `egress`, and `registry` from source:
+
+```sh
+export CI_RUNNER_IMAGE="ci-runner:local"
 docker compose up -d --build
 ```
 
