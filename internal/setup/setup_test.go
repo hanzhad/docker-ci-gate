@@ -845,3 +845,241 @@ func TestRunLinuxSysboxPinVaultWrapChecks(t *testing.T) {
 		})
 	}
 }
+
+func findDirectEgressCheck(r Report) (CheckResult, bool) {
+	for _, c := range r.Checks {
+		haystack := strings.ToLower(c.Name + " " + c.Detail)
+		if strings.Contains(haystack, "cidirect0") || strings.Contains(haystack, "direct") {
+			return c, true
+		}
+	}
+	return CheckResult{}, false
+}
+
+func isIPv4FirewallCmd(name string) bool {
+	switch name {
+	case "iptables", "/usr/sbin/iptables", "/sbin/iptables",
+		"iptables-save", "/usr/sbin/iptables-save", "/sbin/iptables-save":
+		return true
+	default:
+		return false
+	}
+}
+
+func isIPv6FirewallCmd(name string) bool {
+	switch name {
+	case "ip6tables", "/usr/sbin/ip6tables", "/sbin/ip6tables",
+		"ip6tables-save", "/usr/sbin/ip6tables-save", "/sbin/ip6tables-save":
+		return true
+	default:
+		return false
+	}
+}
+
+func directFirewallRunner(base CommandRunner, serviceActive, includeIPv4Direct, includeIPv6Direct, failFirewallCmds bool) CommandRunner {
+	const (
+		ipv4InputAllowlist = "-N CI-GATE-INPUT\n-A CI-GATE-INPUT -i cipod-+ -j DROP\n-A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i ciegress0 -j DROP\n-A CI-GATE-INPUT -j RETURN\n"
+		ipv4InputDirect    = "-N CI-GATE-INPUT\n-A CI-GATE-INPUT -i cipod-+ -j DROP\n-A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i ciegress0 -j DROP\n-A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i cidirect0 -j DROP\n-A CI-GATE-INPUT -j RETURN\n"
+		ipv4UserAllowlist  = "-N DOCKER-USER\n-A DOCKER-USER -i cipod-+ -m physdev --physdev-is-bridged -j RETURN\n-A DOCKER-USER -i cipod-+ -j DROP\n-A DOCKER-USER -o cipod-+ -j DROP\n-A DOCKER-USER -j RETURN\n"
+		ipv4UserDirect     = "-N DOCKER-USER\n-A DOCKER-USER -i cipod-+ -m physdev --physdev-is-bridged -j RETURN\n-A DOCKER-USER -i cipod-+ -j DROP\n-A DOCKER-USER -o cipod-+ -j DROP\n-A DOCKER-USER -i cidirect0 -m addrtype --dst-type LOCAL -j DROP\n-A DOCKER-USER -i cidirect0 -d 10.0.0.0/8 -j DROP\n-A DOCKER-USER -i cidirect0 -d 172.16.0.0/12 -j DROP\n-A DOCKER-USER -i cidirect0 -d 192.168.0.0/16 -j DROP\n-A DOCKER-USER -i cidirect0 -d 100.64.0.0/10 -j DROP\n-A DOCKER-USER -i cidirect0 -d 169.254.0.0/16 -j DROP\n-A DOCKER-USER -i cidirect0 -d 127.0.0.0/8 -j DROP\n-A DOCKER-USER -i cidirect0 -d 224.0.0.0/4 -j DROP\n-A DOCKER-USER -i cidirect0 -o eth0 -j RETURN\n-A DOCKER-USER -i cidirect0 -j DROP\n-A DOCKER-USER -j RETURN\n"
+
+		ipv6InputAllowlist = "-N CI-GATE-INPUT\n-A CI-GATE-INPUT -i cipod-+ -j DROP\n-A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i ciegress0 -j DROP\n-A CI-GATE-INPUT -j RETURN\n"
+		ipv6InputDirect    = "-N CI-GATE-INPUT\n-A CI-GATE-INPUT -i cipod-+ -j DROP\n-A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i ciegress0 -j DROP\n-A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i cidirect0 -j DROP\n-A CI-GATE-INPUT -j RETURN\n"
+		ipv6UserAllowlist  = "-N DOCKER-USER\n-A DOCKER-USER -i cipod-+ -j DROP\n-A DOCKER-USER -o cipod-+ -j DROP\n-A DOCKER-USER -j RETURN\n"
+		ipv6UserDirect     = "-N DOCKER-USER\n-A DOCKER-USER -i cipod-+ -j DROP\n-A DOCKER-USER -o cipod-+ -j DROP\n-A DOCKER-USER -i cidirect0 -m addrtype --dst-type LOCAL -j DROP\n-A DOCKER-USER -i cidirect0 -d fc00::/7 -j DROP\n-A DOCKER-USER -i cidirect0 -d fe80::/10 -j DROP\n-A DOCKER-USER -i cidirect0 -d ::1/128 -j DROP\n-A DOCKER-USER -i cidirect0 -d ff00::/8 -j DROP\n-A DOCKER-USER -i cidirect0 -j DROP\n-A DOCKER-USER -j RETURN\n"
+	)
+
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		if name == "systemctl" && strings.Contains(joined, "ci-gate-firewall") {
+			if serviceActive {
+				return []byte("active\n"), nil
+			}
+			return []byte("inactive\n"), errors.New("exit status 3")
+		}
+		if isIPv4FirewallCmd(name) {
+			if failFirewallCmds {
+				return []byte("iptables: Permission denied"), errors.New("exit status 4")
+			}
+			inChain, userChain := ipv4InputAllowlist, ipv4UserAllowlist
+			if includeIPv4Direct {
+				inChain, userChain = ipv4InputDirect, ipv4UserDirect
+			}
+			switch {
+			case strings.Contains(joined, "CI-GATE-INPUT"):
+				return []byte(inChain), nil
+			case strings.Contains(joined, "DOCKER-USER"):
+				return []byte(userChain), nil
+			default:
+				return []byte("*filter\n" + inChain + userChain + "COMMIT\n"), nil
+			}
+		}
+		if isIPv6FirewallCmd(name) {
+			if failFirewallCmds {
+				return []byte("ip6tables: Permission denied"), errors.New("exit status 4")
+			}
+			inChain, userChain := ipv6InputAllowlist, ipv6UserAllowlist
+			if includeIPv6Direct {
+				inChain, userChain = ipv6InputDirect, ipv6UserDirect
+			}
+			switch {
+			case strings.Contains(joined, "CI-GATE-INPUT"):
+				return []byte(inChain), nil
+			case strings.Contains(joined, "DOCKER-USER"):
+				return []byte(userChain), nil
+			default:
+				return []byte("*filter\n" + inChain + userChain + "COMMIT\n"), nil
+			}
+		}
+		return base(ctx, name, args...)
+	}
+}
+
+func TestRunDirectEgressFirewallChecks(t *testing.T) {
+	allowlistCfg := config.DefaultConfig()
+	globalDirectCfg := config.DefaultConfig()
+	globalDirectCfg.EgressMode = config.EgressModeDirect
+
+	perRepoDirectCfg, err := config.Parse([]byte("egress_mode: allowlist\nrepo_egress_modes:\n  hanzhad/docker-ci-gate: direct\n"))
+	if err != nil {
+		t.Fatalf("config.Parse(per-repo direct) error = %v", err)
+	}
+
+	t.Run("allowlist_only_does_not_require_cidirect0", func(t *testing.T) {
+		r := Run(context.Background(), Options{
+			GOOS:   "linux",
+			Config: &allowlistCfg,
+			FS:     newReadyFakeFS(),
+			RunCmd: readyRunner,
+			IsWSL:  func() bool { return false },
+		})
+		if !r.OK {
+			t.Fatalf("expected OK=true for allowlist-only config, got %+v", r)
+		}
+	})
+
+	profiles := []struct {
+		name    string
+		profile config.RuntimeProfile
+		newFS   func() *fakeFS
+		baseRun CommandRunner
+		cfg     config.Config
+	}{
+		{
+			name:    "kata_global_direct",
+			profile: config.RuntimeKataDragonball,
+			newFS:   newReadyFakeFS,
+			baseRun: readyRunner,
+			cfg:     globalDirectCfg,
+		},
+		{
+			name:    "kata_per_repo_direct",
+			profile: config.RuntimeKataDragonball,
+			newFS:   newReadyFakeFS,
+			baseRun: readyRunner,
+			cfg:     perRepoDirectCfg,
+		},
+		{
+			name:    "sysbox_global_direct",
+			profile: config.RuntimeSysbox,
+			newFS:   newReadySysboxFS,
+			baseRun: readySysboxRunner,
+			cfg:     globalDirectCfg,
+		},
+		{
+			name:    "sysbox_per_repo_direct",
+			profile: config.RuntimeSysbox,
+			newFS:   newReadySysboxFS,
+			baseRun: readySysboxRunner,
+			cfg:     perRepoDirectCfg,
+		},
+	}
+
+	for _, p := range profiles {
+		t.Run(p.name, func(t *testing.T) {
+			t.Setenv("PIN_VAULT_WRAP", "")
+			cfgCopy := p.cfg
+
+			t.Run("firewall_commands_fail", func(t *testing.T) {
+				r := Run(context.Background(), Options{
+					GOOS:           "linux",
+					RuntimeProfile: p.profile,
+					Config:         &cfgCopy,
+					FS:             p.newFS(),
+					RunCmd:         directFirewallRunner(p.baseRun, false, false, false, true),
+					IsWSL:          func() bool { return false },
+				})
+				if r.OK {
+					t.Fatalf("expected OK=false when firewall commands fail, got %+v", r)
+				}
+				c, ok := findDirectEgressCheck(r)
+				if !ok || c.Status != StatusFail {
+					t.Fatalf("expected failing check mentioning cidirect0/direct, got %+v", r.Checks)
+				}
+				if !strings.Contains(c.Remediation, "ci-gate setup --install-firewall") {
+					t.Fatalf("expected remediation with 'ci-gate setup --install-firewall', got %q", c.Remediation)
+				}
+			})
+
+			t.Run("missing_cidirect0_rules", func(t *testing.T) {
+				r := Run(context.Background(), Options{
+					GOOS:           "linux",
+					RuntimeProfile: p.profile,
+					Config:         &cfgCopy,
+					FS:             p.newFS(),
+					RunCmd:         directFirewallRunner(p.baseRun, true, false, false, false),
+					IsWSL:          func() bool { return false },
+				})
+				if r.OK {
+					t.Fatalf("expected OK=false when cidirect0 rules are missing, got %+v", r)
+				}
+				c, ok := findDirectEgressCheck(r)
+				if !ok || c.Status != StatusFail {
+					t.Fatalf("expected failing check mentioning cidirect0/direct, got %+v", r.Checks)
+				}
+				if !strings.Contains(c.Remediation, "ci-gate setup --install-firewall") {
+					t.Fatalf("expected remediation with 'ci-gate setup --install-firewall', got %q", c.Remediation)
+				}
+			})
+
+			t.Run("missing_ipv6_cidirect0_rules", func(t *testing.T) {
+				r := Run(context.Background(), Options{
+					GOOS:           "linux",
+					RuntimeProfile: p.profile,
+					Config:         &cfgCopy,
+					FS:             p.newFS(),
+					RunCmd:         directFirewallRunner(p.baseRun, true, true, false, false),
+					IsWSL:          func() bool { return false },
+				})
+				if r.OK {
+					t.Fatalf("expected OK=false when IPv6 cidirect0 rules are missing, got %+v", r)
+				}
+				c, ok := findDirectEgressCheck(r)
+				if !ok || c.Status != StatusFail {
+					t.Fatalf("expected failing check mentioning cidirect0/direct, got %+v", r.Checks)
+				}
+				if !strings.Contains(c.Remediation, "ci-gate setup --install-firewall") {
+					t.Fatalf("expected remediation with 'ci-gate setup --install-firewall', got %q", c.Remediation)
+				}
+			})
+
+			t.Run("all_direct_firewall_rules_present", func(t *testing.T) {
+				r := Run(context.Background(), Options{
+					GOOS:           "linux",
+					RuntimeProfile: p.profile,
+					Config:         &cfgCopy,
+					FS:             p.newFS(),
+					RunCmd:         directFirewallRunner(p.baseRun, true, true, true, false),
+					IsWSL:          func() bool { return false },
+				})
+				if !r.OK {
+					t.Fatalf("expected OK=true when ci-gate-firewall.service is active and IPv4/IPv6 cidirect0 rules exist, got %+v", r)
+				}
+				c, ok := findDirectEgressCheck(r)
+				if !ok || c.Status != StatusPass {
+					t.Fatalf("expected passing check mentioning cidirect0/direct, got %+v", r.Checks)
+				}
+			})
+		})
+	}
+}
