@@ -202,7 +202,7 @@ func Run(ctx context.Context, opts Options) Report {
 				Name:        "host_os",
 				Status:      StatusFail,
 				Detail:      fmt.Sprintf("unsupported host OS %q", goos),
-				Remediation: "Run ci-gate setup inside WSL2, Linux, or macOS.",
+				Remediation: "Run ci-runners setup inside WSL2, Linux, or macOS.",
 			},
 			checkWSLSystemd(fsys, false, wslConfPath),
 			checkWindowsKeepaliveTask(ctx, false, runCmd, keepaliveTask),
@@ -541,7 +541,7 @@ func checkFirewallPrereqs(ctx context.Context, fsys FS, runCmd CommandRunner, da
 			Name:        name,
 			Status:      StatusFail,
 			Detail:      err.Error(),
-			Remediation: "Use Docker iptables firewall-backend, disable ufw/firewalld, ensure xt_physdev is available, and install ci-gate-firewall.service.",
+			Remediation: "Use Docker iptables firewall-backend, disable ufw/firewalld, ensure xt_physdev is available, and install ci-runners-firewall.service.",
 		}
 	}
 	return CheckResult{
@@ -554,7 +554,7 @@ func checkFirewallPrereqs(ctx context.Context, fsys FS, runCmd CommandRunner, da
 func checkDirectEgressFirewall(ctx context.Context, runCmd CommandRunner) CheckResult {
 	const (
 		name        = "direct_egress_firewall"
-		remediation = "Install and activate cidirect0 firewall rules with 'sudo ci-gate setup --install-firewall'."
+		remediation = "Install and activate cidirect0 firewall rules with 'sudo ci-runners setup --install-firewall'."
 	)
 	if !isSystemdUnitActive(ctx, runCmd, DefaultFirewallUnitName) {
 		return CheckResult{
@@ -568,12 +568,12 @@ func checkDirectEgressFirewall(ctx context.Context, runCmd CommandRunner) CheckR
 	ipv4Bins := []string{"iptables", "/usr/sbin/iptables", "/sbin/iptables"}
 	ipv6Bins := []string{"ip6tables", "/usr/sbin/ip6tables", "/sbin/ip6tables"}
 
-	ipv4Input, err := runFirewallChainDump(ctx, runCmd, ipv4Bins, "CI-GATE-INPUT")
+	ipv4Input, err := runFirewallChainDump(ctx, runCmd, ipv4Bins, "CI-RUNNERS-INPUT")
 	if err != nil {
 		return CheckResult{
 			Name:        name,
 			Status:      StatusFail,
-			Detail:      fmt.Sprintf("inspect IPv4 CI-GATE-INPUT for cidirect0: %v", err),
+			Detail:      fmt.Sprintf("inspect IPv4 CI-RUNNERS-INPUT for cidirect0: %v", err),
 			Remediation: remediation,
 		}
 	}
@@ -586,12 +586,12 @@ func checkDirectEgressFirewall(ctx context.Context, runCmd CommandRunner) CheckR
 			Remediation: remediation,
 		}
 	}
-	ipv6Input, err := runFirewallChainDump(ctx, runCmd, ipv6Bins, "CI-GATE-INPUT")
+	ipv6Input, err := runFirewallChainDump(ctx, runCmd, ipv6Bins, "CI-RUNNERS-INPUT")
 	if err != nil {
 		return CheckResult{
 			Name:        name,
 			Status:      StatusFail,
-			Detail:      fmt.Sprintf("inspect IPv6 CI-GATE-INPUT for cidirect0: %v", err),
+			Detail:      fmt.Sprintf("inspect IPv6 CI-RUNNERS-INPUT for cidirect0: %v", err),
 			Remediation: remediation,
 		}
 	}

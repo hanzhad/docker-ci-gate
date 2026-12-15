@@ -171,11 +171,7 @@ func DefaultConfig() Config {
 				MaxBusySeconds: 21600,
 			},
 		},
-		LabelAliases: map[string]SlotClass{
-			"local-docker-light": SlotLittle,
-			"local-docker":       SlotBig,
-			"local-docker-mega":  SlotMega,
-		},
+		LabelAliases:            map[string]SlotClass{},
 		MemoryFloorMiB:          2048,
 		MaxLoadAvg:              float64(numCPU),
 		PollIntervalSeconds:     20,

@@ -378,7 +378,7 @@ func checkPinVaultWrap(fsys FS, goos, rawWrap string) CheckResult {
 		return CheckResult{
 			Name:   name,
 			Status: StatusInfo,
-			Detail: "PIN_VAULT_WRAP is unset; manual ci-gate unlock --stdin works or export PIN_VAULT_WRAP for pin-vault",
+			Detail: "PIN_VAULT_WRAP is unset; manual ci-runners unlock --stdin works or export PIN_VAULT_WRAP for pin-vault",
 		}
 	}
 

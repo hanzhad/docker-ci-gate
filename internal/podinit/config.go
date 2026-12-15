@@ -129,9 +129,9 @@ func (c PodConfig) isDirectEgress() bool {
 // StartupBanner returns a concise startup diagnostic banner for the active egress mode.
 func StartupBanner(cfg PodConfig) string {
 	if cfg.isDirectEgress() {
-		return "ci-pod-init: egress_mode=direct (CI_GATE_EGRESS_MODE=direct); direct WAN egress via cidirect0 with public DNS and no HTTP proxy.\n"
+		return "ci-pod-init: egress_mode=direct (CI_RUNNERS_EGRESS_MODE=direct); direct WAN egress via cidirect0 with public DNS and no HTTP proxy.\n"
 	}
-	return "ci-pod-init: egress_mode=allowlist (CI_GATE_EGRESS_MODE=allowlist); DNS sinkhole and HTTP_PROXY active. For ssh-keyscan (port 22) failures, Playwright HTTP_PROXY timeouts on mocked domains, or 403 allowlist blocks, add the host or switch the repo to egress_mode: direct in config.yaml.\n"
+	return "ci-pod-init: egress_mode=allowlist (CI_RUNNERS_EGRESS_MODE=allowlist); DNS sinkhole and HTTP_PROXY active. For ssh-keyscan (port 22) failures, Playwright HTTP_PROXY timeouts on mocked domains, or 403 allowlist blocks, add the host or switch the repo to egress_mode: direct in config.yaml.\n"
 }
 
 // ProxyEnv returns proxy environment variables for the runner and child jobs.
@@ -164,7 +164,7 @@ func isProxyEnvKey(key string) bool {
 }
 
 // RunnerEnv builds the environment slice for Runner.Listener.
-// It strips JITCONFIG, exports CI_GATE_EGRESS_MODE, and omits all proxy variables in direct mode.
+// It strips JITCONFIG, exports CI_RUNNERS_EGRESS_MODE, and omits all proxy variables in direct mode.
 func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
 	env := make([]string, 0, len(baseEnv)+12)
 	for _, kv := range baseEnv {
@@ -172,7 +172,7 @@ func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
 		if !ok {
 			continue
 		}
-		if key == "JITCONFIG" || key == "CI_GATE_EGRESS_MODE" || isProxyEnvKey(key) {
+		if key == "JITCONFIG" || key == "CI_RUNNERS_EGRESS_MODE" || isProxyEnvKey(key) {
 			continue
 		}
 		env = append(env, kv)
@@ -181,7 +181,7 @@ func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
 		"HOME="+cfg.RunnerHome,
 		"USER=runner",
 		"DOCKER_HOST=unix://"+cfg.DockerPublicSock,
-		"CI_GATE_EGRESS_MODE="+cfg.effectiveEgressMode(),
+		"CI_RUNNERS_EGRESS_MODE="+cfg.effectiveEgressMode(),
 	)
 	env = append(env, ProxyEnv(cfg)...)
 	return env
