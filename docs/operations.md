@@ -28,7 +28,7 @@ Select one runtime profile for each independent machine (`1` to `10+` hosts):
 }
 ```
 
-6. Set `default_maxmemory = 0` and `default_maxvcpus = 0` under `[hypervisor.dragonball]` in `/etc/kata-containers/configuration.toml`.
+6. Set `default_maxmemory = 0` and `default_maxvcpus = 0` under `[hypervisor.dragonball]` in `/etc/kata-containers/configuration-dragonball.toml`.
 7. Run `sudo systemctl restart docker`.
 8. Register the `ci-runner keepalive` scheduled task once from PowerShell:
 
