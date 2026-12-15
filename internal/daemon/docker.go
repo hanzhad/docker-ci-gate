@@ -321,40 +321,21 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 	return args, nil
 }
 
-// CheckDirectEgressReady verifies that the cidirect0 Docker network and active
-// IPv4/IPv6 firewall rules exist before spawning a pod in direct egress mode.
+// CheckDirectEgressReady verifies that the cidirect0 Docker network exists
+// before spawning a pod in direct egress mode. Host IPv4/IPv6 firewall rules
+// are verified on the host by sudo ci-gate setup and ci-gate doctor (symmetric
+// with ciegress0), because ci-gate runs inside an unprivileged container.
 func CheckDirectEgressReady(ctx context.Context, runCmd CommandRunner) error {
 	if runCmd == nil {
 		runCmd = defaultCommandRunner
 	}
 	if out, err := runCmd(ctx, "docker", "network", "inspect", network.DirectBridgeName); err != nil {
 		return fmt.Errorf(
-			"direct egress requires Docker network %s; create it via docker compose and run ci-gate setup --install-firewall: %w (%s)",
+			"direct egress requires Docker network %s; create it via docker compose and run sudo ci-gate setup --install-firewall: %w (%s)",
 			network.DirectBridgeName,
 			err,
 			strings.TrimSpace(string(out)),
 		)
-	}
-
-	v4In, err := runCmd(ctx, "iptables", "-S", "CI-GATE-INPUT")
-	if err != nil {
-		return fmt.Errorf("inspect IPv4 CI-GATE-INPUT for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v4In)))
-	}
-	v4User, err := runCmd(ctx, "iptables", "-S", "DOCKER-USER")
-	if err != nil {
-		return fmt.Errorf("inspect IPv4 DOCKER-USER for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v4User)))
-	}
-	v6In, err := runCmd(ctx, "ip6tables", "-S", "CI-GATE-INPUT")
-	if err != nil {
-		return fmt.Errorf("inspect IPv6 CI-GATE-INPUT for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v6In)))
-	}
-	v6User, err := runCmd(ctx, "ip6tables", "-S", "DOCKER-USER")
-	if err != nil {
-		return fmt.Errorf("inspect IPv6 DOCKER-USER for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v6User)))
-	}
-
-	if err := network.ValidateDirectFirewallRules(string(v4In), string(v4User), string(v6In), string(v6User)); err != nil {
-		return fmt.Errorf("direct egress blocked (%v); run ci-gate setup --install-firewall to install %s firewall rules", err, network.DirectBridgeName)
 	}
 	return nil
 }

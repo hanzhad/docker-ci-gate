@@ -118,8 +118,11 @@ func InstallFirewall(ctx context.Context, opts FirewallInstallOptions) error {
 	if out, err := runCmd(ctx, "systemctl", "daemon-reload"); err != nil {
 		return formatCmdError("systemctl daemon-reload", out, err)
 	}
-	if out, err := runCmd(ctx, "systemctl", "enable", "--now", unitName); err != nil {
-		return formatCmdError("systemctl enable --now "+unitName, out, err)
+	if out, err := runCmd(ctx, "systemctl", "enable", unitName); err != nil {
+		return formatCmdError("systemctl enable "+unitName, out, err)
+	}
+	if out, err := runCmd(ctx, "systemctl", "restart", unitName); err != nil {
+		return formatCmdError("systemctl restart "+unitName, out, err)
 	}
 	return nil
 }
