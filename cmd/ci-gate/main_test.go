@@ -1346,3 +1346,84 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 		})
 	}
 }
+
+func TestCLISetupAndDoctorConfigPropagation(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "api.sock")
+	ctrl := &cliTestController{snapshot: newCLITestSnapshot("egress-cfg-ver")}
+	srv, err := control.NewServer(ctrl, control.Options{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	readyReport := setup.BuildReport([]setup.CheckResult{
+		{Name: "runtime", Status: setup.StatusPass, Detail: "ready"},
+	})
+
+	cases := []struct {
+		name           string
+		yaml           string
+		wantDirectMode bool
+	}{
+		{
+			name:           "global_direct",
+			yaml:           "egress_mode: direct\nrepos:\n  - acme/demo\n",
+			wantDirectMode: true,
+		},
+		{
+			name:           "per_repo_direct",
+			yaml:           "egress_mode: allowlist\nrepo_egress_modes:\n  acme/demo: direct\nrepos:\n  - acme/demo\n",
+			wantDirectMode: true,
+		},
+		{
+			name:           "allowlist_only",
+			yaml:           "egress_mode: allowlist\nrepos:\n  - acme/demo\n",
+			wantDirectMode: false,
+		},
+	}
+
+	for _, cmd := range []string{"setup", "doctor"} {
+		for _, tc := range cases {
+			t.Run(cmd+"_"+tc.name, func(t *testing.T) {
+				cfgPath := filepath.Join(dir, cmd+"-"+tc.name+".yaml")
+				yamlContent := tc.yaml
+				if cmd == "doctor" {
+					yamlContent = "control_socket: " + sockPath + "\n" + yamlContent
+				}
+				if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+					t.Fatalf("write %s: %v", cfgPath, err)
+				}
+
+				var called bool
+				var gotOpts setup.Options
+				deps := defaultCLIDeps()
+				deps.defaultSocketPath = sockPath
+				deps.setupCheckerWithOpts = func(_ context.Context, opts setup.Options) setup.Report {
+					called = true
+					gotOpts = opts
+					return readyReport
+				}
+
+				var stdout, stderr bytes.Buffer
+				code := runCLI([]string{cmd, "--config", cfgPath, "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+				if code != 0 || !called {
+					t.Fatalf("%s --config failed: code=%d called=%t stderr=%s stdout=%s", cmd, code, called, stderr.String(), stdout.String())
+				}
+				if gotOpts.Config == nil {
+					t.Fatalf("%s --config did not propagate opts.Config", cmd)
+				}
+				if got := gotOpts.Config.UsesDirectEgress(); got != tc.wantDirectMode {
+					t.Fatalf("%s opts.Config.UsesDirectEgress() = %v, want %v", cmd, got, tc.wantDirectMode)
+				}
+			})
+		}
+	}
+}

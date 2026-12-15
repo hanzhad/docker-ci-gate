@@ -848,8 +848,7 @@ func TestRunLinuxSysboxPinVaultWrapChecks(t *testing.T) {
 
 func findDirectEgressCheck(r Report) (CheckResult, bool) {
 	for _, c := range r.Checks {
-		haystack := strings.ToLower(c.Name + " " + c.Detail)
-		if strings.Contains(haystack, "cidirect0") || strings.Contains(haystack, "direct") {
+		if c.Name == "direct_egress_firewall" {
 			return c, true
 		}
 	}
@@ -955,6 +954,9 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 		})
 		if !r.OK {
 			t.Fatalf("expected OK=true for allowlist-only config, got %+v", r)
+		}
+		if c, ok := findDirectEgressCheck(r); ok {
+			t.Fatalf("expected no direct_egress_firewall check for allowlist-only config, got %+v", c)
 		}
 	})
 
