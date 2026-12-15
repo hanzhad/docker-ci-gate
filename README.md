@@ -1,46 +1,49 @@
-# docker-ci-gate
+# self-hosted-ci-runners
 
-[![CI](https://github.com/hanzhad/docker-ci-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/hanzhad/docker-ci-gate/actions/workflows/ci.yml)
+[![CI](https://github.com/hanzhad/self-hosted-ci-runners/actions/workflows/ci.yml/badge.svg)](https://github.com/hanzhad/self-hosted-ci-runners/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Single-use GitHub Actions runners inside isolated micro-VMs or Sysbox sandboxes behind a `tmpfs` credential gate.
+Standalone, isolated, single-use GitHub Actions runners inside micro-VMs or Sysbox sandboxes with RAM-only credentials.
 
 ## Overview
 
-`docker-ci-gate` isolates untrusted pull-request jobs from long-lived GitHub credentials and host services.
+`self-hosted-ci-runners` runs single-use GitHub Actions jobs across `1` to `10+` independent machines. Supported hosts include WSL2, macOS Apple Silicon via Lima, and native Linux or VPS servers. Each host operates without Kubernetes, cloud lock-in, inbound webhooks, or a central coordinator. Every host polls GitHub outbound over HTTPS using a unique `host_tag` and ephemeral single-use JIT tokens. Long-lived GitHub PATs stay only in `tmpfs` RAM (`/run/ci-runners/pat.d`).
 
-- **`ci-gate`:** Runs as an unprivileged Go daemon (`127.0.0.1:47291` and `/run/gate/api.sock`). It stores GitHub PATs only in `tmpfs` RAM (`/run/gate/pat.d`), polls queued jobs outbound, and spawns single-use pods.
-- **`ci-runner`:** Boots under `tini` and `ci-pod-init` with lazy inner `dockerd`, read-only tool seed overlays, and one-way `.git` seeds. Each pod runs one job with a single-use JIT token and exits.
-- **`ci-egress`:** Filters pod HTTP and HTTPS traffic on port `3128` over per-pod `/29` bridges in `allowlist` mode. It enforces IPv4-only egress and denies private, link-local, CGNAT, and loopback IP ranges.
-- **`cidirect0` (optional `direct` mode):** Connects pods directly to public WAN endpoints with public DNS (`1.1.1.1`, `8.8.8.8`) and no `HTTP_PROXY`, while host iptables block local host, LAN, CGNAT, and metadata ranges.
-- **`ci-registry`:** Serves a `registry:2` pull-through cache on port `5000` through `ci-egress` to accelerate container pulls inside jobs.
+- **`orchestrator` (`ci-runners`):** Polls queued jobs outbound and exposes the Control API (`127.0.0.1:47291` and `/run/ci-runners/api.sock`). It stores PATs only in `/run/ci-runners/pat.d` and spawns one pod per job.
+- **`ci-runner`:** Boots under `tini` and `ci-pod-init` with lazy inner `dockerd`, read-only tool seed overlays, and one-way `.git` mirror seeding. Each pod executes one job with a single-use JIT token and exits.
+- **`egress` (`ci-egress`):** Filters pod HTTP and HTTPS traffic on port `3128` across per-pod `/29` bridges (`cipod-<hex8>`) in `allowlist` mode. It enforces IPv4-only egress and blocks private, link-local, CGNAT, and loopback ranges.
+- **`registry` (`registry:2`):** Serves an internal pull-through container cache on port `5000` through `ci-egress`.
+- **`cidirect0` (`direct` mode):** Connects pods directly to public WAN endpoints using `1.1.1.1` and `8.8.8.8` while host iptables drop local and private traffic.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  GH["GitHub Actions Queue"] <-- "Outbound HTTPS polling" --> Gate["ci-gate (tmpfs PAT + Control API)"]
-  Unlock["pin-vault / stdin unlock"] -->|"RAM-only PAT"| Gate
-  Gate -->|"Spawn pod + JIT token"| Runner["ci-runner (little / big / mega)"]
-  Runner -->|"HTTP/HTTPS :3128"| Egress["ci-egress (IPv4 proxy)"]
-  Egress -->|"Registry mirror :5000"| Registry["ci-registry (registry:2)"]
+  GH["GitHub Actions Queue"] <-- "Outbound HTTPS polling (host_tag)" --> Orchestrator["orchestrator: ci-runners (tmpfs PAT + Control API)"]
+  Unlock["pin-vault / stdin unlock"] -->|"RAM-only PAT"| Orchestrator
+  Orchestrator -->|"Spawn pod + JIT token"| Runner["ci-runner (little / big / mega)"]
+  Runner -->|"HTTP/HTTPS :3128"| Egress["egress: ci-egress (IPv4 proxy)"]
+  Egress -->|"Registry mirror :5000"| Registry["registry (registry:2)"]
   Egress -->|"Port 80/443 (public IPv4)"| Internet["GitHub & Package Registries"]
 ```
 
 ## Quick Start
 
-1. Run `ci-gate setup` to verify host prerequisites for your OS and runtime profile.
-2. Create `~/.config/ci-gate/config.yaml` with `runtime_profile`, `repos`, and `slots`.
-3. Export `DOCKER_GID`, `CI_GATE_CONFIG_DIR`, and `CI_GATE_STATE_DIR`.
-4. Run `docker compose up -d --build` to start `ci-gate`, `ci-egress`, and `ci-registry`.
-5. Pipe your fine-grained PAT into `ci-gate unlock --owner <owner> --stdin`.
-6. Run `ci-gate status` and `ci-gate doctor` to verify daemon readiness.
+> [!WARNING]
+> Store GitHub PATs only in `tmpfs` RAM and never write tokens to config files or shell history.
 
-On macOS (`darwin`), `ci-gate unlock --stdin` forwards stdin into the Lima VM via `limactl shell`. On native Linux or VPS hosts using [`pin-vault`](https://github.com/hanzhad/pin-vault), pass `--unwrap` with `PIN_VAULT_WRAP` set.
+1. Run `ci-runners setup` to check host prerequisites for your OS and runtime profile.
+2. Create `~/.config/ci-runners/config.yaml` with `host_tag`, `runtime_profile`, `repos`, and `slots`.
+3. Export `DOCKER_GID`, `CI_RUNNERS_CONFIG_DIR`, and `CI_RUNNERS_STATE_DIR`.
+4. Run `docker compose up -d --build` to start `orchestrator`, `egress`, and `registry`.
+5. Pipe your fine-grained PAT into `ci-runners unlock --owner <owner> --stdin`.
+6. Run `ci-runners status` and `ci-runners doctor` to verify daemon readiness.
+
+On macOS (`darwin`), `ci-runners unlock --stdin` forwards stdin into the Lima VM via `limactl shell`. On Linux or VPS hosts using [`pin-vault`](https://github.com/hanzhad/pin-vault), pass `--unwrap` with `PIN_VAULT_WRAP` set.
 
 ## Dual Egress Modes (`allowlist` and `direct`)
 
-Configure pod egress globally with `egress_mode` (default `allowlist`) and override per repository with `repo_egress_modes` in `config.yaml`:
+Configure pod egress globally with `egress_mode` and override per repository with `repo_egress_modes` in `~/.config/ci-runners/config.yaml`:
 
 ```yaml
 egress_mode: allowlist
@@ -48,10 +51,10 @@ repo_egress_modes:
   acme/e2e-app: direct
 ```
 
-- **`allowlist` (default):** Routes HTTP/HTTPS through `ci-egress:3128` on isolated per-pod `/29` bridges, runs a local `dnsmasq` NXDOMAIN sinkhole (`127.0.0.1`), and exports `HTTP_PROXY`/`HTTPS_PROXY` plus `CI_GATE_EGRESS_MODE=allowlist`.
-- **`direct`:** Attaches pods to `cidirect0`, omits `HTTP_PROXY`/`HTTPS_PROXY`, writes public DNS (`1.1.1.1`, `8.8.8.8`) to `/etc/resolv.conf`, and exports `CI_GATE_EGRESS_MODE=direct`. The daemon fails closed if the `cidirect0` bridge or firewall rules are missing.
+- **`allowlist` (default):** Attaches each pod to an isolated `/29` bridge (`cipod-<hex8>`) and routes HTTP/HTTPS through `ci-egress:3128`. `ci-pod-init` runs a local `dnsmasq` NXDOMAIN sinkhole (`127.0.0.1`) and exports `CI_RUNNERS_EGRESS_MODE=allowlist`. `ci-egress` rejects blocked targets with HTTP `403 Forbidden` and header `X-CI-Egress-Block: allowlist`.
+- **`direct`:** Attaches pods to `cidirect0`, omits proxy variables, writes public DNS (`1.1.1.1`, `8.8.8.8`), and exports `CI_RUNNERS_EGRESS_MODE=direct`. The daemon fails closed if `cidirect0` or `ci-runners-firewall.service` rules are missing.
 
-See [Architecture (v2)](docs/architecture.md) for the 3-layer `direct` security boundary and [Operations Runbook (v2)](docs/operations.md) for the Troubleshooting & AI Agent Guide.
+See [Architecture (v2)](docs/architecture.md) and [Operations Runbook (v2)](docs/operations.md) for firewall layers and troubleshooting.
 
 ## Host Runtime Profiles
 
@@ -59,29 +62,38 @@ See [Architecture (v2)](docs/architecture.md) for the 3-layer `direct` security 
 | --- | --- | --- | --- |
 | `kata-dragonball` | `io.containerd.kata-rs.v2` | WSL2 and Linux with `/dev/kvm` | Default profile; sparse ext4 ephemeral disk per micro-VM |
 | `kata-vz` | `io.containerd.kata.v2` | Apple M3/M4 macOS (`darwin`) via Lima `vz` | Nested virtualization with `mounts: []` |
-| `sysbox` | `sysbox-runc` | Native Linux/VPS without KVM; Apple M1/M2 via Lima `vz` | Kernel `>= 6.3`, Sysbox `>= 0.7.2`, userns overlays |
+| `sysbox` | `sysbox-runc` | Linux/VPS without KVM; Apple M1/M2 via Lima `vz` | Kernel `>= 6.3`, Sysbox `>= 0.7.2`, userns overlays |
 
-## Runner Classes and Label Aliases
+## Runner Slot Classes and Guardrails
 
-Each slot class enforces fixed `--cpus` and `--memory` limits per pod.
+Each slot class enforces fixed `--cpus` and `--memory` limits per pod without legacy aliases.
 
-| Slot Class | Default Aliases | Default Resources | Scheduling Behavior |
+| Slot Class | Default Slots | Default Resources | Scheduling Behavior |
 | --- | --- | --- | --- |
-| `little` | `local-docker-light` | `2` slots, `4` CPUs, `4096` MiB | Runs lint, typecheck, and unit suites |
-| `big` | `local-docker` | `2` slots, `4` CPUs, `8192` MiB | Runs heavy builds and e2e; steals `little` jobs after `steal_after_seconds` |
-| `mega` | `local-docker-mega` | `0` slots (`16384` MiB when enabled) | Drains active pods before claiming full machine capacity |
+| `little` | `2` | `4` CPUs, `4096` MiB | Runs lint, typecheck, and unit suites |
+| `big` | `2` | `4` CPUs, `8192` MiB | Runs heavy builds; steals `little` jobs after `steal_after_seconds` |
+| `mega` | `0` | `numCPU - 2` CPUs, `16384` MiB | Drains active pods before claiming full machine capacity |
+
+Automatic guardrails pause new pod launches when host capacity tightens:
+
+- **`memory_floor_mib`:** Pauses spawning when host `MemAvailable` falls below this MiB floor (default `2048`).
+- **`max_load_avg`:** Pauses spawning when host load average exceeds this ceiling (default `numCPU`).
+- **`steal_after_seconds`:** Lets idle `big` slots claim queued `little` jobs after the wait threshold.
+- **Drain mode (`mega`):** Halts new launches and drains active pods when a `mega` job queues.
 
 ## Control API, Status Schema, and MCP
 
-- **`status.v2.schema.json`:** `GET /v2/status` and `ci-gate status --json` emit a `schema: 2` JSON payload. It reports lock state, slots, pods, queue depth, rate limits, memory floor, and load.
-- **`ci-gate mcp`:** Runs a newline-delimited JSON-RPC 2.0 MCP server over stdio exposing `ci_status`, `ci_doctor`, and `ci_job_logs`.
-- **`delivery-gate`:** Host PR workflows on `local-docker*` or `little`/`big`/`mega` labels execute on isolated `ci-gate` pods while `delivery-gate` tracks check status.
+- **`status.v2.schema.json`:** `GET /v2/status` and `ci-runners status --json` emit a `schema: 2` JSON payload. It reports lock state, slots, pods, queue depth, rate limits, memory floor, and load.
+- **`ci-runners mcp`:** Runs a stdio JSON-RPC 2.0 MCP server exposing `ci_status`, `ci_doctor`, and `ci_job_logs`.
+- **`delivery-gate`:** Routes PR workflows on `little`, `big`, and `mega` labels to isolated `ci-runners` pods.
 
-## Documentation and Tests
+## Documentation and Verification
 
-- [Architecture (v2)](docs/architecture.md) — `tini` + `ci-pod-init`, runtime profiles, host firewalls, `ci-egress`, `ci-registry`, `.git` mirror seeding, Control API, and `status.v2.schema.json`.
-- [Operations Runbook (v2)](docs/operations.md) — WSL2, native Linux Sysbox, and macOS Lima setup, `PIN_VAULT_WRAP` / `--unwrap`, `ci-gate setup --install-firewall`, and `delivery-gate` integration.
+- [Architecture (v2)](docs/architecture.md) — `tini` + `ci-pod-init`, runtime profiles, firewalls, `ci-egress`, `registry`, `.git` mirror seeding, and Control API.
+- [Operations Runbook (v2)](docs/operations.md) — WSL2, Linux Sysbox, macOS Lima setup, `PIN_VAULT_WRAP` / `--unwrap`, `ci-runners setup --install-firewall`, and `delivery-gate`.
 - [Security Policy](SECURITY.md) & [Contributing](CONTRIBUTING.md)
+
+Run these commands to test, build, and scan the repository:
 
 ```sh
 go test -race ./...
@@ -93,9 +105,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
 python3 -m unittest discover -s tests -v
-bash tests/test-ci-runner-images-blockers.sh
-bash tests/test-ci-runner-cli-status.sh
-bash tests/test-ci-runner-gate-scheduler.sh
+bash tests/test-install-sh.sh
+bash tests/test-unlock-sh.sh
 python3 scripts/scan.py --tree .
 python3 scripts/scan.py --history
 ```
@@ -106,7 +117,7 @@ python3 scripts/scan.py --history
 | --- | --- |
 | [`agent-dev-slots`](https://github.com/hanzhad/agent-dev-slots) | Isolated, leased dev containers for parallel coding agents |
 | [`pin-vault`](https://github.com/hanzhad/pin-vault) | PIN-protected, machine-bound credential vault with `stdin` daemon unlock |
-| [`docker-ci-gate`](https://github.com/hanzhad/docker-ci-gate) *(this repo)* | Single-use GitHub Actions runners behind a `tmpfs` credential gate |
+| [`self-hosted-ci-runners`](https://github.com/hanzhad/self-hosted-ci-runners) *(this repo)* | Standalone single-use GitHub Actions runners with RAM-only credentials |
 | [`pr-auto-review`](https://github.com/hanzhad/pr-auto-review) | Sandboxed continuous PR auto-reviewer across repositories |
 | [`delivery-gate`](https://github.com/hanzhad/delivery-gate) | Deterministic PR delivery gate, workspace router, and NDJSON watcher |
-| [`ops-console`](https://github.com/hanzhad/ops-console) | Local operations console for slots, CI gate queue, and GitHub API quota |
+| [`ops-console`](https://github.com/hanzhad/ops-console) | Local operations console for slots, runner queue, and GitHub API quota |
