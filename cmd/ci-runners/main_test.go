@@ -1309,15 +1309,15 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 			cfg.Paths.PauseFile = filepath.Join(cfg.Paths.StateDir, "paused")
 			cfg.Paths.PATDir = filepath.Join(cfg.Paths.StateDir, "pat.d")
 
-			dockerClient := newDaemonDockerClient(cfg, "ci-runner:v2")
+			dockerClient := newDaemonDockerClient(cfg, "ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest")
 			if dockerClient.RuntimeProfile != tc.wantProfile {
 				t.Fatalf("dockerClient.RuntimeProfile = %q, want %q", dockerClient.RuntimeProfile, tc.wantProfile)
 			}
 			if dockerClient.Runtime != tc.wantOCI {
 				t.Fatalf("dockerClient.Runtime = %q, want %q", dockerClient.Runtime, tc.wantOCI)
 			}
-			if dockerClient.Image != "ci-runner:v2" {
-				t.Fatalf("dockerClient.Image = %q, want ci-runner:v2", dockerClient.Image)
+			if dockerClient.Image != "ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest" {
+				t.Fatalf("dockerClient.Image = %q, want ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest", dockerClient.Image)
 			}
 			args, err := dockerClient.BuildRunArgs(daemon.RunPodSpec{
 				Name:      "pod-1",
@@ -1345,7 +1345,7 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 
 			patStore := auth.NewPATStore(cfg.Paths.PATDir, auth.WithTmpfsChecker(func(string) error { return nil }))
 			forgeClient := forge.NewGitHubAdapter(patStore)
-			opts := newDaemonOptions(cfg, "ci-runner:v2", nil, nil, nil)
+			opts := newDaemonOptions(cfg, "ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest", nil, nil, nil)
 			d, err := daemon.NewDaemon(cfg, forgeClient, dockerClient, patStore, opts...)
 			if err != nil {
 				t.Fatalf("NewDaemon failed: %v", err)

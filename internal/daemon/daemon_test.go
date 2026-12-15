@@ -1007,7 +1007,7 @@ func TestCLIDockerClientBuildRunArgsRuntimeProfiles(t *testing.T) {
 	baseSpec := func(profile config.RuntimeProfile) RunPodSpec {
 		return RunPodSpec{
 			Name:            "box-org-app-12345678",
-			Image:           "ci-runner:v2",
+			Image:           "ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest",
 			RuntimeProfile:  profile,
 			JITConfig:       "jit-secret",
 			Repo:            "org/app",

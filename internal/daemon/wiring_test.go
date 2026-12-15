@@ -466,6 +466,11 @@ func TestDockerComposeWiring(t *testing.T) {
 	}
 	var doc struct {
 		Services map[string]struct {
+			Image string `yaml:"image"`
+			Build struct {
+				Context    string `yaml:"context"`
+				Dockerfile string `yaml:"dockerfile"`
+			} `yaml:"build"`
 			ContainerName string            `yaml:"container_name"`
 			Command       []string          `yaml:"command"`
 			Environment   map[string]string `yaml:"environment"`
@@ -501,12 +506,30 @@ func TestDockerComposeWiring(t *testing.T) {
 	if orch.ContainerName != "ci-runners" {
 		t.Fatalf("orchestrator container_name = %q, want ci-runners", orch.ContainerName)
 	}
+	wantOrchImage := "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:${CI_RUNNERS_VERSION:-latest}"
+	if orch.Image != wantOrchImage {
+		t.Fatalf("orchestrator image = %q, want %q", orch.Image, wantOrchImage)
+	}
+	if orch.Build.Context != "." || orch.Build.Dockerfile != "images/ci-runners/Dockerfile" {
+		t.Fatalf("orchestrator build = %+v, want context=. dockerfile=images/ci-runners/Dockerfile", orch.Build)
+	}
+	wantRunnerImage := "${CI_RUNNER_IMAGE:-ghcr.io/hanzhad/self-hosted-ci-runners/runner:${CI_RUNNERS_VERSION:-latest}}"
+	if orch.Environment["CI_RUNNER_IMAGE"] != wantRunnerImage {
+		t.Fatalf("orchestrator CI_RUNNER_IMAGE = %q, want %q", orch.Environment["CI_RUNNER_IMAGE"], wantRunnerImage)
+	}
 	egress, ok := doc.Services["egress"]
 	if !ok {
 		t.Fatalf("missing egress service")
 	}
 	if egress.ContainerName != "ci-egress" {
 		t.Fatalf("egress container_name = %q, want ci-egress", egress.ContainerName)
+	}
+	wantEgressImage := "ghcr.io/hanzhad/self-hosted-ci-runners/egress:${CI_RUNNERS_VERSION:-latest}"
+	if egress.Image != wantEgressImage {
+		t.Fatalf("egress image = %q, want %q", egress.Image, wantEgressImage)
+	}
+	if egress.Build.Context != "." || egress.Build.Dockerfile != "images/ci-egress/Dockerfile" {
+		t.Fatalf("egress build = %+v, want context=. dockerfile=images/ci-egress/Dockerfile", egress.Build)
 	}
 	reg, ok := doc.Services["registry"]
 	if !ok {
