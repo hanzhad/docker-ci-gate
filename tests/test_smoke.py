@@ -27,6 +27,28 @@ class SmokeTest(unittest.TestCase):
                 f"legacy v1 test still exists: {rel}",
             )
 
+    def test_legacy_v1_runtime_removed(self):
+        for rel in (
+            "ci-runner.sh",
+            "gate",
+            "Dockerfile",
+            "entrypoint.sh",
+            "status.schema.json",
+            "seed.sh",
+            "seed.list",
+            "autolink-node.sh",
+            "cache-cap.sh",
+            "ci-runner-cgroup.js",
+            "job-completed.sh",
+            "scrub-git.sh",
+            "workflow-blockers.awk",
+            "workflow-switch.awk",
+        ):
+            self.assertFalse(
+                (ROOT / rel).exists(),
+                f"legacy v1 runtime path still exists: {rel}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
