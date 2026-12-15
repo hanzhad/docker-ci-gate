@@ -19,12 +19,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
-	"github.com/hanzhad/docker-ci-gate/internal/config"
-	"github.com/hanzhad/docker-ci-gate/internal/control"
-	"github.com/hanzhad/docker-ci-gate/internal/daemon"
-	"github.com/hanzhad/docker-ci-gate/internal/forge"
-	"github.com/hanzhad/docker-ci-gate/internal/setup"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/control"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/setup"
 )
 
 type cliTestController struct {

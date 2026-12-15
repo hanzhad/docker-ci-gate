@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hanzhad/docker-ci-gate/internal/network"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
 )
 
 func TestPrintFirewall(t *testing.T) {

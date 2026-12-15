@@ -192,19 +192,19 @@ func TestUnlockWaitWorkerHelperProcess(t *testing.T) {
 		}
 	}
 
-	timeout, err := time.ParseDuration(os.Getenv("CI_GATE_TEST_TIMEOUT"))
+	timeout, err := time.ParseDuration(os.Getenv("CI_RUNNERS_TEST_TIMEOUT"))
 	if err != nil {
 		timeout = 5 * time.Second
 	}
 
 	client := &UnlockClient{
-		PATDir:        os.Getenv("CI_GATE_TEST_PAT_DIR"),
-		GitHubBaseURL: os.Getenv("CI_GATE_TEST_GITHUB_URL"),
+		PATDir:        os.Getenv("CI_RUNNERS_TEST_PAT_DIR"),
+		GitHubBaseURL: os.Getenv("CI_RUNNERS_TEST_GITHUB_URL"),
 		TmpfsChecker:  okTmpfs,
 		RetryInterval: 25 * time.Millisecond,
 	}
 	if err := client.RunWaitWorker(context.Background(), UnlockOptions{
-		Owner:   os.Getenv("CI_GATE_TEST_OWNER"),
+		Owner:   os.Getenv("CI_RUNNERS_TEST_OWNER"),
 		Timeout: timeout,
 	}); err != nil {
 		os.Exit(1)
@@ -232,10 +232,10 @@ func TestUnlockWaitDetachedWorkerSuccessWithRetries(t *testing.T) {
 
 	patDir := filepath.Join(t.TempDir(), "pat.d")
 	t.Setenv("GO_WANT_UNLOCK_WAIT_WORKER", "1")
-	t.Setenv("CI_GATE_TEST_PAT_DIR", patDir)
-	t.Setenv("CI_GATE_TEST_GITHUB_URL", srv.URL)
-	t.Setenv("CI_GATE_TEST_OWNER", "")
-	t.Setenv("CI_GATE_TEST_TIMEOUT", "5s")
+	t.Setenv("CI_RUNNERS_TEST_PAT_DIR", patDir)
+	t.Setenv("CI_RUNNERS_TEST_GITHUB_URL", srv.URL)
+	t.Setenv("CI_RUNNERS_TEST_OWNER", "")
+	t.Setenv("CI_RUNNERS_TEST_TIMEOUT", "5s")
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -283,10 +283,10 @@ func TestUnlockWaitTimeoutRedactsError(t *testing.T) {
 
 	patDir := filepath.Join(t.TempDir(), "pat.d")
 	t.Setenv("GO_WANT_UNLOCK_WAIT_WORKER", "1")
-	t.Setenv("CI_GATE_TEST_PAT_DIR", patDir)
-	t.Setenv("CI_GATE_TEST_GITHUB_URL", srv.URL)
-	t.Setenv("CI_GATE_TEST_OWNER", "octo")
-	t.Setenv("CI_GATE_TEST_TIMEOUT", "150ms")
+	t.Setenv("CI_RUNNERS_TEST_PAT_DIR", patDir)
+	t.Setenv("CI_RUNNERS_TEST_GITHUB_URL", srv.URL)
+	t.Setenv("CI_RUNNERS_TEST_OWNER", "octo")
+	t.Setenv("CI_RUNNERS_TEST_TIMEOUT", "150ms")
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -327,10 +327,10 @@ func TestUnlockWaitPermanentAuthFailureFailsFast(t *testing.T) {
 
 	patDir := filepath.Join(t.TempDir(), "pat.d")
 	t.Setenv("GO_WANT_UNLOCK_WAIT_WORKER", "1")
-	t.Setenv("CI_GATE_TEST_PAT_DIR", patDir)
-	t.Setenv("CI_GATE_TEST_GITHUB_URL", srv.URL)
-	t.Setenv("CI_GATE_TEST_OWNER", "octo")
-	t.Setenv("CI_GATE_TEST_TIMEOUT", "10s")
+	t.Setenv("CI_RUNNERS_TEST_PAT_DIR", patDir)
+	t.Setenv("CI_RUNNERS_TEST_GITHUB_URL", srv.URL)
+	t.Setenv("CI_RUNNERS_TEST_OWNER", "octo")
+	t.Setenv("CI_RUNNERS_TEST_TIMEOUT", "10s")
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -363,11 +363,9 @@ func TestUnlockWaitPermanentAuthFailureFailsFast(t *testing.T) {
 }
 
 func TestBuildWaitWorkerArgsForwardsGitHubURL(t *testing.T) {
-	cDefault := &UnlockClient{
-		PATDir: "/run/gate/pat.d",
-	}
+	cDefault := &UnlockClient{}
 	gotDefault := cDefault.buildWaitWorkerArgs("octo", 300*time.Second)
-	wantDefault := []string{"unlock", "--wait-worker", "--timeout", "5m0s", "--pat-dir", "/run/gate/pat.d", "--owner", "octo"}
+	wantDefault := []string{"unlock", "--wait-worker", "--timeout", "5m0s", "--pat-dir", "/run/ci-runners/pat.d", "--owner", "octo"}
 	if strings.Join(gotDefault, "\x00") != strings.Join(wantDefault, "\x00") {
 		t.Fatalf("buildWaitWorkerArgs(default) = %v, want %v", gotDefault, wantDefault)
 	}
@@ -394,10 +392,10 @@ func TestUnlockWaitMalformedTokenFailsFastWithoutRequest(t *testing.T) {
 
 	secret := "synthetic-pat-abc\ndef"
 	t.Setenv("GO_WANT_UNLOCK_WAIT_WORKER", "1")
-	t.Setenv("CI_GATE_TEST_PAT_DIR", patDir)
-	t.Setenv("CI_GATE_TEST_GITHUB_URL", srv.URL)
-	t.Setenv("CI_GATE_TEST_OWNER", "octo")
-	t.Setenv("CI_GATE_TEST_TIMEOUT", "10s")
+	t.Setenv("CI_RUNNERS_TEST_PAT_DIR", patDir)
+	t.Setenv("CI_RUNNERS_TEST_GITHUB_URL", srv.URL)
+	t.Setenv("CI_RUNNERS_TEST_OWNER", "octo")
+	t.Setenv("CI_RUNNERS_TEST_TIMEOUT", "10s")
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -452,10 +450,10 @@ func TestUnlockWaitRetriesRateLimited403ThenSucceeds(t *testing.T) {
 
 	secret := "synthetic-pat-ratelimit-retry-123456"
 	t.Setenv("GO_WANT_UNLOCK_WAIT_WORKER", "1")
-	t.Setenv("CI_GATE_TEST_PAT_DIR", patDir)
-	t.Setenv("CI_GATE_TEST_GITHUB_URL", srv.URL)
-	t.Setenv("CI_GATE_TEST_OWNER", "octo")
-	t.Setenv("CI_GATE_TEST_TIMEOUT", "10s")
+	t.Setenv("CI_RUNNERS_TEST_PAT_DIR", patDir)
+	t.Setenv("CI_RUNNERS_TEST_GITHUB_URL", srv.URL)
+	t.Setenv("CI_RUNNERS_TEST_OWNER", "octo")
+	t.Setenv("CI_RUNNERS_TEST_TIMEOUT", "10s")
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -501,18 +499,18 @@ if [ "$1" != "unwrap" ]; then
   echo "unexpected subcommand: $1" >&2
   exit 2
 fi
-if [ -n "$CI_GATE_TEST_WRAP_IN" ]; then
-  cat > "$CI_GATE_TEST_WRAP_IN"
+if [ -n "$CI_RUNNERS_TEST_WRAP_IN" ]; then
+  cat > "$CI_RUNNERS_TEST_WRAP_IN"
 else
   cat >/dev/null
 fi
-if [ -n "$CI_GATE_TEST_WRAP_STDERR" ]; then
-  printf '%s\n' "$CI_GATE_TEST_WRAP_STDERR" >&2
+if [ -n "$CI_RUNNERS_TEST_WRAP_STDERR" ]; then
+  printf '%s\n' "$CI_RUNNERS_TEST_WRAP_STDERR" >&2
 fi
-if [ -n "$CI_GATE_TEST_WRAP_OUT_FILE" ]; then
-  cat "$CI_GATE_TEST_WRAP_OUT_FILE"
+if [ -n "$CI_RUNNERS_TEST_WRAP_OUT_FILE" ]; then
+  cat "$CI_RUNNERS_TEST_WRAP_OUT_FILE"
 fi
-exit "${CI_GATE_TEST_WRAP_EXIT:-0}"
+exit "${CI_RUNNERS_TEST_WRAP_EXIT:-0}"
 `
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatalf("WriteFile wrap script failed: %v", err)
@@ -577,9 +575,9 @@ func TestUnlockUnixUnwrapTrueRealSubprocessAndPathLookup(t *testing.T) {
 	if err := os.WriteFile(outFile, []byte("  "+unwrappedSecret+"\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile outFile failed: %v", err)
 	}
-	t.Setenv("CI_GATE_TEST_WRAP_IN", inCapture)
-	t.Setenv("CI_GATE_TEST_WRAP_OUT_FILE", outFile)
-	t.Setenv("CI_GATE_TEST_WRAP_EXIT", "0")
+	t.Setenv("CI_RUNNERS_TEST_WRAP_IN", inCapture)
+	t.Setenv("CI_RUNNERS_TEST_WRAP_OUT_FILE", outFile)
+	t.Setenv("CI_RUNNERS_TEST_WRAP_EXIT", "0")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+unwrappedSecret {
@@ -639,8 +637,8 @@ func TestUnlockUnixUnwrapTrueRealSubprocessAndPathLookup(t *testing.T) {
 	if err := os.WriteFile(outFile, []byte(unwrappedSecret), 0o600); err != nil {
 		t.Fatalf("WriteFile outFile failed: %v", err)
 	}
-	t.Setenv("CI_GATE_TEST_WRAP_EXIT", "1")
-	t.Setenv("CI_GATE_TEST_WRAP_STDERR", "unwrap failed cleanly")
+	t.Setenv("CI_RUNNERS_TEST_WRAP_EXIT", "1")
+	t.Setenv("CI_RUNNERS_TEST_WRAP_STDERR", "unwrap failed cleanly")
 	logBuf.Reset()
 	err = client.Unlock(context.Background(), UnlockOptions{
 		Owner:  "octo",

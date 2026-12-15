@@ -54,8 +54,11 @@ func TestDefaultConfigValues(t *testing.T) {
 		t.Fatalf("unexpected timing defaults: boot=%d cold=%d drain=%d busy=%d",
 			cfg.BootGraceSeconds, cfg.ColdQuietTicks, cfg.MegaDrainWarnSeconds, cfg.MaxBusySeconds)
 	}
-	if cfg.ControlAddr != "127.0.0.1:47291" || cfg.ControlSocket != "/run/gate/api.sock" {
+	if cfg.ControlAddr != "127.0.0.1:47291" || cfg.ControlSocket != "/run/ci-runners/api.sock" {
 		t.Fatalf("control endpoints = (%q, %q)", cfg.ControlAddr, cfg.ControlSocket)
+	}
+	if DefaultConfig().ControlSocket != "/run/ci-runners/api.sock" {
+		t.Fatalf("DefaultConfig().ControlSocket = %q, want /run/ci-runners/api.sock", DefaultConfig().ControlSocket)
 	}
 }
 
@@ -70,22 +73,22 @@ func TestResolvePathsXDGAndFallback(t *testing.T) {
 		t.Setenv("XDG_DATA_HOME", dataHome)
 
 		p := ResolvePaths()
-		if p.ConfigFile != filepath.Join(cfgHome, "ci-gate", "config.yaml") {
+		if p.ConfigFile != filepath.Join(cfgHome, "ci-runners", "config.yaml") {
 			t.Fatalf("ConfigFile = %q", p.ConfigFile)
 		}
-		if p.StateDir != filepath.Join(stateHome, "ci-gate") {
+		if p.StateDir != filepath.Join(stateHome, "ci-runners") {
 			t.Fatalf("StateDir = %q", p.StateDir)
 		}
-		if p.APITokenFile != filepath.Join(stateHome, "ci-gate", "api.token") {
+		if p.APITokenFile != filepath.Join(stateHome, "ci-runners", "api.token") {
 			t.Fatalf("APITokenFile = %q", p.APITokenFile)
 		}
-		if p.DataBinDir != filepath.Join(dataHome, "ci-gate", "bin", "ci-gate") {
+		if p.DataBinDir != filepath.Join(dataHome, "ci-runners", "bin", "ci-runners") {
 			t.Fatalf("DataBinDir = %q", p.DataBinDir)
 		}
 		if p.MachineLimitsDir != filepath.Join(cfgHome, "machine-limits") {
 			t.Fatalf("MachineLimitsDir = %q", p.MachineLimitsDir)
 		}
-		if p.RunDir != "/run/gate" || p.PATDir != "/run/gate/pat.d" || p.ControlSocket != "/run/gate/api.sock" || p.PauseFile != "/run/gate/paused" {
+		if p.RunDir != "/run/ci-runners" || p.PATDir != "/run/ci-runners/pat.d" || p.ControlSocket != "/run/ci-runners/api.sock" || p.PauseFile != "/run/ci-runners/paused" {
 			t.Fatalf("unexpected runtime paths: %+v", p)
 		}
 	})
@@ -97,22 +100,35 @@ func TestResolvePathsXDGAndFallback(t *testing.T) {
 		t.Setenv("XDG_CONFIG_HOME", "")
 		t.Setenv("XDG_STATE_HOME", "")
 		t.Setenv("XDG_DATA_HOME", "")
+		t.Setenv("CI_"+"GATE_STATE_DIR", filepath.Join(home, "legacy-state"))
+		t.Setenv("CI_"+"GATE_CONFIG_DIR", filepath.Join(home, "legacy-cfg"))
+		t.Setenv("CI_"+"GATE_SOCKET", "/run/"+"gate/legacy.sock")
 
 		p := ResolvePaths()
-		if p.ConfigFile != filepath.Join(home, ".config", "ci-gate", "config.yaml") {
+		if p.ConfigFile != filepath.Join(home, ".config", "ci-runners", "config.yaml") {
 			t.Fatalf("ConfigFile = %q", p.ConfigFile)
 		}
-		if p.StateDir != filepath.Join(home, ".local", "state", "ci-gate") {
+		if p.StateDir != filepath.Join(home, ".local", "state", "ci-runners") {
 			t.Fatalf("StateDir = %q", p.StateDir)
 		}
-		if p.APITokenFile != filepath.Join(home, ".local", "state", "ci-gate", "api.token") {
+		if p.APITokenFile != filepath.Join(home, ".local", "state", "ci-runners", "api.token") {
 			t.Fatalf("APITokenFile = %q", p.APITokenFile)
 		}
-		if p.DataBinDir != filepath.Join(home, ".local", "share", "ci-gate", "bin", "ci-gate") {
+		if p.DataBinDir != filepath.Join(home, ".local", "share", "ci-runners", "bin", "ci-runners") {
 			t.Fatalf("DataBinDir = %q", p.DataBinDir)
 		}
 		if p.MachineLimitsDir != filepath.Join(home, ".config", "machine-limits") {
 			t.Fatalf("MachineLimitsDir = %q", p.MachineLimitsDir)
+		}
+		for _, field := range []string{
+			p.ConfigFile, p.StateDir, p.APITokenFile, p.DataBinDir,
+			p.MachineLimitsDir, p.RunDir, p.PATDir, p.ControlSocket, p.PauseFile,
+		} {
+			for _, old := range []string{"ci-" + "gate", "CI_" + "GATE", "/run/" + "gate"} {
+				if strings.Contains(field, old) {
+					t.Fatalf("ResolvePaths() field %q unexpectedly contains %q", field, old)
+				}
+			}
 		}
 	})
 }
@@ -121,7 +137,7 @@ func TestParseAndLoadYAMLLayering(t *testing.T) {
 	yamlData := `
 host_tag: devbox
 repos:
-  - hanzhad/docker-ci-gate
+  - hanzhad/self-hosted-ci-runners
   - example-org/sample.repo
 slots:
   big:
@@ -130,7 +146,7 @@ label_aliases:
   custom-light: little
 paths:
   machine_limits_dir: /etc/machine-limits
-  state_dir: /var/lib/ci-gate
+  state_dir: /var/lib/ci-runners
 `
 	cfg, err := Parse([]byte(yamlData))
 	if err != nil {
@@ -140,7 +156,7 @@ paths:
 	if cfg.HostTag != "devbox" {
 		t.Fatalf("HostTag = %q, want devbox", cfg.HostTag)
 	}
-	if !slices.Equal(cfg.Repos, []string{"hanzhad/docker-ci-gate", "example-org/sample.repo"}) {
+	if !slices.Equal(cfg.Repos, []string{"hanzhad/self-hosted-ci-runners", "example-org/sample.repo"}) {
 		t.Fatalf("Repos = %v", cfg.Repos)
 	}
 	// Overridden field updates while omitted fields keep defaults.
@@ -157,7 +173,7 @@ paths:
 	if cfg.Paths.MachineLimitsDir != "/etc/machine-limits" {
 		t.Fatalf("MachineLimitsDir = %q", cfg.Paths.MachineLimitsDir)
 	}
-	if cfg.Paths.APITokenFile != filepath.Join("/var/lib/ci-gate", "api.token") {
+	if cfg.Paths.APITokenFile != filepath.Join("/var/lib/ci-runners", "api.token") {
 		t.Fatalf("APITokenFile = %q, want derived from overridden state_dir", cfg.Paths.APITokenFile)
 	}
 
@@ -576,7 +592,7 @@ func TestEgressModeDefaultsAndEffectiveResolution(t *testing.T) {
 	if def.UsesDirectEgress() {
 		t.Fatal("DefaultConfig().UsesDirectEgress() = true, want false")
 	}
-	if got := def.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+	if got := def.EffectiveEgressMode("hanzhad/self-hosted-ci-runners"); got != EgressModeAllowlist {
 		t.Fatalf("DefaultConfig().EffectiveEgressMode() = %q, want %q", got, EgressModeAllowlist)
 	}
 
@@ -585,7 +601,7 @@ func TestEgressModeDefaultsAndEffectiveResolution(t *testing.T) {
 	if zero.UsesDirectEgress() {
 		t.Fatal("Config{}.UsesDirectEgress() = true, want false")
 	}
-	if got := zero.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+	if got := zero.EffectiveEgressMode("hanzhad/self-hosted-ci-runners"); got != EgressModeAllowlist {
 		t.Fatalf("Config{}.EffectiveEgressMode() = %q, want %q", got, EgressModeAllowlist)
 	}
 
@@ -593,7 +609,7 @@ func TestEgressModeDefaultsAndEffectiveResolution(t *testing.T) {
 	globalAllowWithDirectRepo, err := Parse([]byte(`
 egress_mode: allowlist
 repo_egress_modes:
-  hanzhad/docker-ci-gate: direct
+  hanzhad/self-hosted-ci-runners: direct
 `))
 	if err != nil {
 		t.Fatalf("Parse(allowlist + direct repo) error = %v", err)
@@ -601,7 +617,7 @@ repo_egress_modes:
 	if !globalAllowWithDirectRepo.UsesDirectEgress() {
 		t.Fatal("UsesDirectEgress() = false, want true when a repo override uses direct")
 	}
-	if got := globalAllowWithDirectRepo.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeDirect {
+	if got := globalAllowWithDirectRepo.EffectiveEgressMode("hanzhad/self-hosted-ci-runners"); got != EgressModeDirect {
 		t.Fatalf("EffectiveEgressMode(direct repo) = %q, want %q", got, EgressModeDirect)
 	}
 	if got := globalAllowWithDirectRepo.EffectiveEgressMode("other/repo"); got != EgressModeAllowlist {
@@ -612,7 +628,7 @@ repo_egress_modes:
 	globalAllowWithAllowRepo, err := Parse([]byte(`
 egress_mode: allowlist
 repo_egress_modes:
-  hanzhad/docker-ci-gate: allowlist
+  hanzhad/self-hosted-ci-runners: allowlist
 `))
 	if err != nil {
 		t.Fatalf("Parse(allowlist + allowlist repo) error = %v", err)
@@ -620,7 +636,7 @@ repo_egress_modes:
 	if globalAllowWithAllowRepo.UsesDirectEgress() {
 		t.Fatal("UsesDirectEgress() = true, want false when all overrides are allowlist")
 	}
-	if got := globalAllowWithAllowRepo.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+	if got := globalAllowWithAllowRepo.EffectiveEgressMode("hanzhad/self-hosted-ci-runners"); got != EgressModeAllowlist {
 		t.Fatalf("EffectiveEgressMode(allowlist repo) = %q, want %q", got, EgressModeAllowlist)
 	}
 
@@ -628,7 +644,7 @@ repo_egress_modes:
 	globalDirectWithAllowRepo, err := Parse([]byte(`
 egress_mode: direct
 repo_egress_modes:
-  hanzhad/docker-ci-gate: allowlist
+  hanzhad/self-hosted-ci-runners: allowlist
 `))
 	if err != nil {
 		t.Fatalf("Parse(direct + allowlist repo) error = %v", err)
@@ -636,7 +652,7 @@ repo_egress_modes:
 	if !globalDirectWithAllowRepo.UsesDirectEgress() {
 		t.Fatal("UsesDirectEgress() = false, want true when global egress_mode is direct")
 	}
-	if got := globalDirectWithAllowRepo.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+	if got := globalDirectWithAllowRepo.EffectiveEgressMode("hanzhad/self-hosted-ci-runners"); got != EgressModeAllowlist {
 		t.Fatalf("EffectiveEgressMode(allowlist override) = %q, want %q", got, EgressModeAllowlist)
 	}
 	if got := globalDirectWithAllowRepo.EffectiveEgressMode("other/repo"); got != EgressModeDirect {
@@ -661,7 +677,7 @@ func TestEgressModeYAMLRoundTripAndValidation(t *testing.T) {
 	inputYAML := `
 egress_mode: direct
 repo_egress_modes:
-  hanzhad/docker-ci-gate: allowlist
+  hanzhad/self-hosted-ci-runners: allowlist
   example-org/sample.repo: direct
 `
 	parsed, err := Parse([]byte(inputYAML))
@@ -682,8 +698,8 @@ repo_egress_modes:
 	if roundTrip.EgressMode != EgressModeDirect {
 		t.Fatalf("round-trip EgressMode = %q, want %q", roundTrip.EgressMode, EgressModeDirect)
 	}
-	if roundTrip.EffectiveEgressMode("hanzhad/docker-ci-gate") != EgressModeAllowlist {
-		t.Fatalf("round-trip EffectiveEgressMode(allowlist repo) = %q", roundTrip.EffectiveEgressMode("hanzhad/docker-ci-gate"))
+	if roundTrip.EffectiveEgressMode("hanzhad/self-hosted-ci-runners") != EgressModeAllowlist {
+		t.Fatalf("round-trip EffectiveEgressMode(allowlist repo) = %q", roundTrip.EffectiveEgressMode("hanzhad/self-hosted-ci-runners"))
 	}
 	if roundTrip.EffectiveEgressMode("example-org/sample.repo") != EgressModeDirect {
 		t.Fatalf("round-trip EffectiveEgressMode(direct repo) = %q", roundTrip.EffectiveEgressMode("example-org/sample.repo"))
@@ -695,7 +711,7 @@ repo_egress_modes:
 	if err := emptyModeCfg.Validate(); err != nil {
 		t.Fatalf("Validate() with empty EgressMode error = %v", err)
 	}
-	if got := emptyModeCfg.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+	if got := emptyModeCfg.EffectiveEgressMode("hanzhad/self-hosted-ci-runners"); got != EgressModeAllowlist {
 		t.Fatalf("EffectiveEgressMode() with empty EgressMode = %q, want %q", got, EgressModeAllowlist)
 	}
 
@@ -735,7 +751,7 @@ repo_egress_modes:
 	// Invalid repo_egress_modes mode values rejected by both Validate() and Parse().
 	for _, badVal := range []string{"", "open", "DIRECT"} {
 		t.Run("invalid_repo_mode_"+badVal, func(t *testing.T) {
-			doc := "repo_egress_modes:\n  hanzhad/docker-ci-gate: " + `"` + badVal + `"` + "\n"
+			doc := "repo_egress_modes:\n  hanzhad/self-hosted-ci-runners: " + `"` + badVal + `"` + "\n"
 			cfg := DefaultConfig()
 			if err := yaml.Unmarshal([]byte(doc), &cfg); err != nil {
 				t.Fatalf("yaml.Unmarshal error = %v", err)

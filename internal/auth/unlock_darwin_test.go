@@ -17,18 +17,18 @@ func writeDarwinFakeLima(t *testing.T) string {
 	t.Helper()
 	script := filepath.Join(t.TempDir(), "limactl")
 	body := `#!/bin/sh
-if [ -n "$CI_GATE_TEST_LIMA_ARGS" ]; then
-  printf '%s\n' "$@" > "$CI_GATE_TEST_LIMA_ARGS"
+if [ -n "$CI_RUNNERS_TEST_LIMA_ARGS" ]; then
+  printf '%s\n' "$@" > "$CI_RUNNERS_TEST_LIMA_ARGS"
 fi
-if [ -n "$CI_GATE_TEST_LIMA_STDIN" ]; then
-  cat > "$CI_GATE_TEST_LIMA_STDIN"
+if [ -n "$CI_RUNNERS_TEST_LIMA_STDIN" ]; then
+  cat > "$CI_RUNNERS_TEST_LIMA_STDIN"
 else
   cat >/dev/null
 fi
-if [ -n "$CI_GATE_TEST_LIMA_STDERR" ]; then
-  printf '%s\n' "$CI_GATE_TEST_LIMA_STDERR" >&2
+if [ -n "$CI_RUNNERS_TEST_LIMA_STDERR" ]; then
+  printf '%s\n' "$CI_RUNNERS_TEST_LIMA_STDERR" >&2
 fi
-exit "${CI_GATE_TEST_LIMA_EXIT:-0}"
+exit "${CI_RUNNERS_TEST_LIMA_EXIT:-0}"
 `
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		t.Fatalf("WriteFile fake limactl failed: %v", err)
@@ -42,15 +42,15 @@ func TestDarwinUnlockPlatformInvokesLimactlAndPipesStdin(t *testing.T) {
 	argsFile := filepath.Join(workDir, "args.txt")
 	stdinFile := filepath.Join(workDir, "stdin.txt")
 
-	t.Setenv("CI_GATE_TEST_LIMA_ARGS", argsFile)
-	t.Setenv("CI_GATE_TEST_LIMA_STDIN", stdinFile)
-	t.Setenv("CI_GATE_TEST_LIMA_EXIT", "0")
+	t.Setenv("CI_RUNNERS_TEST_LIMA_ARGS", argsFile)
+	t.Setenv("CI_RUNNERS_TEST_LIMA_STDIN", stdinFile)
+	t.Setenv("CI_RUNNERS_TEST_LIMA_EXIT", "0")
 
 	var logBuf bytes.Buffer
 	client := &UnlockClient{
 		LimaCommand:   writeDarwinFakeLima(t),
-		LimaInstance:  "ci-gate-vz",
-		LimaBinary:    "/usr/local/bin/ci-gate",
+		LimaInstance:  "ci-runners-vz",
+		LimaBinary:    "/usr/local/bin/ci-runners",
 		GitHubBaseURL: "http://127.0.0.1:18080",
 		LogWriter:     &logBuf,
 	}
@@ -70,7 +70,7 @@ func TestDarwinUnlockPlatformInvokesLimactlAndPipesStdin(t *testing.T) {
 		t.Fatalf("ReadFile args failed: %v", err)
 	}
 	gotArgs := strings.Split(strings.TrimSuffix(string(rawArgs), "\n"), "\n")
-	wantArgs := BuildLimaUnlockArgs("ci-gate-vz", "/usr/local/bin/ci-gate", "octo-user", true, 45*time.Second, "http://127.0.0.1:18080")
+	wantArgs := BuildLimaUnlockArgs("ci-runners-vz", "/usr/local/bin/ci-runners", "octo-user", true, 45*time.Second, "http://127.0.0.1:18080")
 	if !reflect.DeepEqual(gotArgs, wantArgs) {
 		t.Fatalf("limactl args = %v, want %v", gotArgs, wantArgs)
 	}
@@ -95,10 +95,11 @@ func TestDarwinUnlockPlatformDefaultsInstanceAndBinary(t *testing.T) {
 	argsFile := filepath.Join(workDir, "args.txt")
 	stdinFile := filepath.Join(workDir, "stdin.txt")
 
-	t.Setenv("CI_GATE_LIMA_INSTANCE", "ci-gate-sysbox")
-	t.Setenv("CI_GATE_TEST_LIMA_ARGS", argsFile)
-	t.Setenv("CI_GATE_TEST_LIMA_STDIN", stdinFile)
-	t.Setenv("CI_GATE_TEST_LIMA_EXIT", "0")
+	t.Setenv("CI_"+"GATE_LIMA_INSTANCE", "legacy-vm")
+	t.Setenv("CI_RUNNERS_LIMA_INSTANCE", "ci-runners-sysbox")
+	t.Setenv("CI_RUNNERS_TEST_LIMA_ARGS", argsFile)
+	t.Setenv("CI_RUNNERS_TEST_LIMA_STDIN", stdinFile)
+	t.Setenv("CI_RUNNERS_TEST_LIMA_EXIT", "0")
 
 	client := &UnlockClient{
 		LimaCommand: writeDarwinFakeLima(t),
@@ -123,8 +124,8 @@ func TestDarwinUnlockPlatformDefaultsInstanceAndBinary(t *testing.T) {
 
 func TestDarwinUnlockPlatformRedactsErrors(t *testing.T) {
 	const secret = "synthetic-pat-darwin-secret-9999"
-	t.Setenv("CI_GATE_TEST_LIMA_STDERR", "limactl guest unavailable")
-	t.Setenv("CI_GATE_TEST_LIMA_EXIT", "1")
+	t.Setenv("CI_RUNNERS_TEST_LIMA_STDERR", "limactl guest unavailable")
+	t.Setenv("CI_RUNNERS_TEST_LIMA_EXIT", "1")
 
 	var logBuf bytes.Buffer
 	client := &UnlockClient{

@@ -18,11 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
-	"github.com/hanzhad/docker-ci-gate/internal/config"
-	"github.com/hanzhad/docker-ci-gate/internal/daemon"
-	"github.com/hanzhad/docker-ci-gate/internal/forge"
-	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
 )
 
 type stubController struct {
@@ -70,13 +70,13 @@ func loadTestAPIToken(t *testing.T) auth.APIToken {
 
 func newEmptyTestSnapshot(now time.Time) daemon.StatusSnapshot {
 	return daemon.StatusSnapshot{
-		Schema:         daemon.StatusSchemaVersion,
-		TS:             now.UTC(),
-		Locked:         true,
-		Paused:         false,
-		Commit:         "abc1234",
-		Version:        "2.0.0",
-		OwnerTokens:    []auth.OwnerTokenMeta{},
+		Schema:      daemon.StatusSchemaVersion,
+		TS:          now.UTC(),
+		Locked:      true,
+		Paused:      false,
+		Commit:      "abc1234",
+		Version:     "2.0.0",
+		OwnerTokens: []auth.OwnerTokenMeta{},
 		Slots: daemon.SlotsStatus{
 			Little: daemon.SlotStatus{Count: 2, Used: 0, CPUs: 4, MemoryMiB: 4096, MaxBusySeconds: 2700},
 			Big:    daemon.SlotStatus{Count: 2, Used: 0, CPUs: 4, MemoryMiB: 8192, MaxBusySeconds: 2700},
@@ -436,6 +436,9 @@ func TestUnixSocketControlAPIAndPermissions(t *testing.T) {
 }
 
 func TestServerRejectsNonLoopbackTCPAddr(t *testing.T) {
+	if DefaultSocketPath != "/run/ci-runners/api.sock" {
+		t.Fatalf("DefaultSocketPath = %q, want /run/ci-runners/api.sock", DefaultSocketPath)
+	}
 	ctrl := &stubController{}
 	tok := loadTestAPIToken(t)
 	if _, err := NewServer(ctrl, Options{TCPAddr: "0.0.0.0:47291", APIToken: tok}); err == nil {
@@ -461,6 +464,12 @@ func TestStatusSnapshotMatchesStatusV2Schema(t *testing.T) {
 	}
 	if got, _ := schema["$schema"].(string); got != "https://json-schema.org/draft/2020-12/schema" {
 		t.Fatalf("unexpected $schema %q", got)
+	}
+	if got, _ := schema["$id"].(string); got != "https://github.com/hanzhad/self-hosted-ci-runners/blob/main/status.v2.schema.json" {
+		t.Fatalf("unexpected $id %q", got)
+	}
+	if got, _ := schema["title"].(string); got != "ci-runners status --json (v2)" {
+		t.Fatalf("unexpected title %q", got)
 	}
 
 	now := time.Date(2026, 12, 12, 19, 0, 0, 0, time.UTC)

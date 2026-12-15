@@ -131,4 +131,21 @@ func TestMCPServerStdioToolsFlow(t *testing.T) {
 	if !strings.Contains(lines[1], `"ci_job_logs"`) || !strings.Contains(lines[2], `\"schema\":2`) || !strings.Contains(lines[3], `\"ok\":true`) {
 		t.Fatalf("unexpected MCP responses:\n%s", out.String())
 	}
+	var initResp struct {
+		Result struct {
+			ServerInfo struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil {
+		t.Fatalf("unmarshal initialize response: %v", err)
+	}
+	if initResp.Result.ServerInfo.Name != "ci-runners" {
+		t.Fatalf("serverInfo.name = %q, want ci-runners", initResp.Result.ServerInfo.Name)
+	}
+	if strings.Contains(out.String(), "ci-"+"gate") {
+		t.Fatalf("MCP responses unexpectedly contain legacy server name:\n%s", out.String())
+	}
 }

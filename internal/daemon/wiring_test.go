@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
-	"github.com/hanzhad/docker-ci-gate/internal/config"
-	"github.com/hanzhad/docker-ci-gate/internal/forge"
-	"github.com/hanzhad/docker-ci-gate/internal/network"
-	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
 	"gopkg.in/yaml.v3"
 )
 
