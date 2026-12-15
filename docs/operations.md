@@ -97,8 +97,12 @@ sudo ci-gate setup --install-firewall
 ```yaml
 host_tag: my-host
 runtime_profile: kata-dragonball
+egress_mode: allowlist
+repo_egress_modes:
+  acme/e2e-app: direct
 repos:
   - acme/demo
+  - acme/e2e-app
 slots:
   little:
     count: 2
@@ -113,6 +117,8 @@ slots:
 ```
 
 Set `runtime_profile` to `kata-dragonball`, `kata-vz`, or `sysbox`. When omitted, `config.yaml` defaults to `kata-dragonball`, while `ci-gate setup` and `ci-gate doctor` auto-select `kata-vz` or `sysbox` by chip on macOS.
+
+Set `egress_mode` to `allowlist` (default) or `direct`. Use `repo_egress_modes` to override the mode for specific `owner/repo` entries. Before enabling `direct` mode, run `sudo ci-gate setup --install-firewall` and `docker compose up -d` so `cidirect0` and its IPv4/IPv6 firewall rules exist.
 
 2. Export the Docker socket GID and state directory, then start the stack:
 
@@ -164,9 +170,20 @@ Run these commands to verify readiness, control reachability, and active pods:
 - `ci-gate pause` / `ci-gate resume`: pauses or resumes new pod launches without killing active jobs.
 - `docker compose logs -f ci-gate`: streams polling, scheduling, and pod lifecycle logs.
 
+### Troubleshooting & AI Agent Guide
+
+Every runner job exports `CI_GATE_EGRESS_MODE` (`allowlist` or `direct`) and prints a startup diagnostic banner to stderr. Use this table to diagnose egress failures:
+
+| Symptom | Cause | Resolution |
+| --- | --- | --- |
+| `ssh-keyscan` or SSH port `22` fails with `NXDOMAIN` or connection error | Pod runs in `allowlist` mode: local `dnsmasq` returns `NXDOMAIN` and `ci-egress` allows only ports `80` and `443`. | Use HTTPS (`git` over `443`), or switch the repository to `direct` under `repo_egress_modes` in `config.yaml`. |
+| Playwright or Chromium E2E tests time out on mocked domains | Chromium inherits `HTTP_PROXY`/`HTTPS_PROXY` in `allowlist` mode and routes mocked requests to `ci-egress` instead of local route handlers. | Add mocked hosts to `NO_PROXY`, unset proxy vars in the browser launch config, or switch the repository to `egress_mode: direct`. |
+| HTTP `403 Forbidden` with header `X-CI-Egress-Block: allowlist` and body `blocked by ci-egress allowlist (host=<host>)` | `ci-egress` rejected a disallowed port or denied IP range in `allowlist` mode. | Allow the required host/port policy if supported, or switch the repository to `egress_mode: direct` in `config.yaml`. |
+| Daemon refuses to spawn a `direct` pod with a `cidirect0` error | Fail-closed check detected missing `cidirect0` Docker network or missing IPv4/IPv6 `CI-GATE-INPUT`/`DOCKER-USER` firewall rules. | Run `docker compose up -d` to create `cidirect0`, run `sudo ci-gate setup --install-firewall`, and verify with `ci-gate doctor`. |
+
 ### Inner `docker compose` Services and `NO_PROXY`
 
-Runner pods route outbound HTTP and HTTPS requests through `ci-egress` using `HTTP_PROXY` and `HTTPS_PROXY`.
+In `allowlist` mode, runner pods route outbound HTTP and HTTPS requests through `ci-egress` using `HTTP_PROXY` and `HTTPS_PROXY`.
 
 - Non-HTTP TCP services (such as Postgres or Redis) bypass `HTTP_PROXY` automatically.
 - HTTP clients inside a job that target inner `docker compose` service names (for example `http://api:8080`) route to `ci-egress` unless excluded. Add each bare service hostname to `NO_PROXY` or unset `HTTP_PROXY` and `HTTPS_PROXY` for that client.
