@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -482,6 +483,78 @@ func TestPrepareRuntimeBranching(t *testing.T) {
 		wantSysbox := []string{"EnsureEphemeralDir"}
 		if !slices.Equal(steps, wantSysbox) {
 			t.Fatalf("sysbox steps = %v, want %v", steps, wantSysbox)
+		}
+	})
+}
+
+func TestCIRunnerDockerfileParity(t *testing.T) {
+	dockerfilePath := filepath.Join("..", "..", "images", "ci-runner", "Dockerfile")
+	raw, err := os.ReadFile(dockerfilePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", dockerfilePath, err)
+	}
+
+	// Strip comment lines and join backslash line continuations into logical instructions.
+	var logicalLines []string
+	var cur strings.Builder
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasSuffix(trimmed, "\\") {
+			cur.WriteString(strings.TrimSuffix(trimmed, "\\"))
+			cur.WriteByte(' ')
+			continue
+		}
+		cur.WriteString(trimmed)
+		logicalLines = append(logicalLines, cur.String())
+		cur.Reset()
+	}
+	if cur.Len() > 0 {
+		logicalLines = append(logicalLines, cur.String())
+	}
+	joined := strings.Join(logicalLines, "\n")
+
+	t.Run("installs-openssh-client", func(t *testing.T) {
+		aptWithSSH := regexp.MustCompile(`apt-get\s+install\b[^\n]*\bopenssh-client\b`)
+		if !aptWithSSH.MatchString(joined) {
+			t.Fatalf("images/ci-runner/Dockerfile must install openssh-client via apt-get")
+		}
+	})
+
+	t.Run("installs-multiarch-gh-cli", func(t *testing.T) {
+		ghVersionArg := regexp.MustCompile(`(?m)^\s*ARG\s+GH_VERSION=\S+`)
+		if !ghVersionArg.MatchString(joined) {
+			t.Fatalf("images/ci-runner/Dockerfile must define non-empty ARG GH_VERSION=")
+		}
+
+		var ghRunLine string
+		for _, inst := range logicalLines {
+			if strings.Contains(inst, "github.com/cli/cli/releases/download/") &&
+				strings.Contains(inst, "gh_${GH_VERSION}_linux_") {
+				ghRunLine = inst
+				break
+			}
+		}
+		if ghRunLine == "" {
+			t.Fatalf("images/ci-runner/Dockerfile must download gh_${GH_VERSION}_linux_ from github.com/cli/cli/releases/download/")
+		}
+		if !regexp.MustCompile(`gh_\$\{GH_VERSION\}_linux_\$`).MatchString(ghRunLine) {
+			t.Fatalf("gh CLI download must parameterize architecture instead of hardcoding a single arch: %s", ghRunLine)
+		}
+		if !strings.Contains(ghRunLine, "amd64") || !strings.Contains(ghRunLine, "arm64") {
+			t.Fatalf("gh CLI download RUN instruction must support both amd64 and arm64: %s", ghRunLine)
+		}
+	})
+
+	t.Run("grants-runner-ownership-of-writable-dirs", func(t *testing.T) {
+		ownerPattern := `(?:runner:runner|1001:1001|"?\$\{?RUNNER_UID\}?:\$\{?RUNNER_GID\}?"?)`
+		for _, dir := range []string{"/opt/ms-playwright", "/opt/hostedtoolcache", "/usr/local/bin"} {
+			re := regexp.MustCompile(`chown\b[^\n;&|]*` + ownerPattern + `[^\n;&|]*\s+` + regexp.QuoteMeta(dir) + `(?:\s|$|;|&|\|)`)
+			if !re.MatchString(joined) {
+				t.Fatalf("images/ci-runner/Dockerfile must grant runner ownership of %s", dir)
+			}
 		}
 	})
 }
