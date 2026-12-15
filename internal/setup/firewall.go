@@ -19,13 +19,19 @@ const (
 	DefaultFirewallUnitPath = "/etc/systemd/system/ci-gate-firewall.service"
 	// DefaultFirewallUnitName is the systemd service name for pod firewall rules.
 	DefaultFirewallUnitName = "ci-gate-firewall.service"
+	// DefaultFirewallTimerPath is the default location for the firewall timer unit file.
+	DefaultFirewallTimerPath = "/etc/systemd/system/ci-gate-firewall.timer"
+	// DefaultFirewallTimerName is the systemd timer name that periodically refreshes firewall rules.
+	DefaultFirewallTimerName = "ci-gate-firewall.timer"
 )
 
-// FirewallInstallOptions configures installation of ci-gate-firewall.service.
+// FirewallInstallOptions configures installation of ci-gate-firewall.service and its timer.
 type FirewallInstallOptions struct {
 	ScriptPath string
 	UnitPath   string
 	UnitName   string
+	TimerPath  string
+	TimerName  string
 	GOOS       string
 	GetEUID    func() int
 	MkdirAll   func(path string, perm os.FileMode) error
@@ -33,7 +39,7 @@ type FirewallInstallOptions struct {
 	RunCmd     CommandRunner
 }
 
-// PrintFirewall writes the firewall script and systemd unit to w.
+// PrintFirewall writes the firewall script, systemd service unit, and timer unit to w.
 func PrintFirewall(w io.Writer, scriptPath string) error {
 	scriptPath = strings.TrimSpace(scriptPath)
 	if scriptPath == "" {
@@ -41,11 +47,13 @@ func PrintFirewall(w io.Writer, scriptPath string) error {
 	}
 	_, err := fmt.Fprintf(
 		w,
-		"# %s (mode 0755)\n%s\n# %s (mode 0644)\n%s",
+		"# %s (mode 0755)\n%s\n# %s (mode 0644)\n%s\n# %s (mode 0644)\n%s",
 		scriptPath,
 		network.RenderFirewallScript(),
 		DefaultFirewallUnitPath,
 		network.RenderFirewallSystemdUnit(scriptPath),
+		DefaultFirewallTimerPath,
+		network.RenderFirewallTimerUnit(DefaultFirewallUnitName),
 	)
 	return err
 }
@@ -87,6 +95,18 @@ func InstallFirewall(ctx context.Context, opts FirewallInstallOptions) error {
 	if unitPath == "" {
 		unitPath = DefaultFirewallUnitPath
 	}
+	timerName := strings.TrimSpace(opts.TimerName)
+	if timerName == "" {
+		if strings.HasSuffix(unitName, ".service") {
+			timerName = strings.TrimSuffix(unitName, ".service") + ".timer"
+		} else {
+			timerName = DefaultFirewallTimerName
+		}
+	}
+	timerPath := strings.TrimSpace(opts.TimerPath)
+	if timerPath == "" {
+		timerPath = filepath.Join(filepath.Dir(unitPath), timerName)
+	}
 
 	mkdirAll := opts.MkdirAll
 	if mkdirAll == nil {
@@ -115,6 +135,13 @@ func InstallFirewall(ctx context.Context, opts FirewallInstallOptions) error {
 		return fmt.Errorf("write systemd unit %s: %w", unitPath, err)
 	}
 
+	if err := mkdirAll(filepath.Dir(timerPath), 0o755); err != nil {
+		return fmt.Errorf("create timer directory %s: %w", filepath.Dir(timerPath), err)
+	}
+	if err := writeFile(timerPath, []byte(network.RenderFirewallTimerUnit(unitName)), 0o644); err != nil {
+		return fmt.Errorf("write systemd timer %s: %w", timerPath, err)
+	}
+
 	if out, err := runCmd(ctx, "systemctl", "daemon-reload"); err != nil {
 		return formatCmdError("systemctl daemon-reload", out, err)
 	}
@@ -123,6 +150,9 @@ func InstallFirewall(ctx context.Context, opts FirewallInstallOptions) error {
 	}
 	if out, err := runCmd(ctx, "systemctl", "restart", unitName); err != nil {
 		return formatCmdError("systemctl restart "+unitName, out, err)
+	}
+	if out, err := runCmd(ctx, "systemctl", "enable", "--now", timerName); err != nil {
+		return formatCmdError("systemctl enable --now "+timerName, out, err)
 	}
 	return nil
 }

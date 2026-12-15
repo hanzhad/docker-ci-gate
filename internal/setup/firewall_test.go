@@ -32,6 +32,12 @@ func TestPrintFirewall(t *testing.T) {
 	if !strings.Contains(out, network.RenderFirewallSystemdUnit(DefaultFirewallScriptPath)) {
 		t.Fatalf("expected rendered systemd unit in output")
 	}
+	if !strings.Contains(out, DefaultFirewallTimerPath) {
+		t.Fatalf("expected timer path %q in output:\n%s", DefaultFirewallTimerPath, out)
+	}
+	if !strings.Contains(out, network.RenderFirewallTimerUnit(DefaultFirewallUnitName)) {
+		t.Fatalf("expected rendered systemd timer unit in output")
+	}
 }
 
 func TestInstallFirewallSuccess(t *testing.T) {
@@ -70,6 +76,15 @@ func TestInstallFirewallSuccess(t *testing.T) {
 		t.Fatalf("installed unit content mismatch:\ngot:\n%s\nwant:\n%s", string(gotUnit), network.RenderFirewallSystemdUnit(scriptPath))
 	}
 
+	timerPath := filepath.Join(tmp, "systemd", DefaultFirewallTimerName)
+	gotTimer, err := os.ReadFile(timerPath)
+	if err != nil {
+		t.Fatalf("read installed timer: %v", err)
+	}
+	if string(gotTimer) != network.RenderFirewallTimerUnit(DefaultFirewallUnitName) {
+		t.Fatalf("installed timer content mismatch:\ngot:\n%s\nwant:\n%s", string(gotTimer), network.RenderFirewallTimerUnit(DefaultFirewallUnitName))
+	}
+
 	if runtime.GOOS != "windows" {
 		scriptInfo, err := os.Stat(scriptPath)
 		if err != nil {
@@ -91,6 +106,7 @@ func TestInstallFirewallSuccess(t *testing.T) {
 		{"systemctl", "daemon-reload"},
 		{"systemctl", "enable", DefaultFirewallUnitName},
 		{"systemctl", "restart", DefaultFirewallUnitName},
+		{"systemctl", "enable", "--now", DefaultFirewallTimerName},
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("systemctl calls = %v, want %v", calls, wantCalls)

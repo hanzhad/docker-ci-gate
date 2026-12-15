@@ -127,11 +127,12 @@ ip6tables -A DOCKER-USER -i cidirect0 -j DROP
 ip6tables -A DOCKER-USER -j RETURN
 ip6tables -C FORWARD -j DOCKER-USER 2>/dev/null || ip6tables -I FORWARD 1 -j DOCKER-USER
 
-# Write tmpfs readiness marker for unprivileged containers (cleared on reboot or service stop)
+# Write tmpfs readiness marker atomically for unprivileged containers (cleared on reboot or service stop)
 mkdir -p /run/ci-gate-firewall
 chmod 0755 /run/ci-gate-firewall
-printf 'cidirect0=ready\n' > /run/ci-gate-firewall/cidirect0.ready
-chmod 0644 /run/ci-gate-firewall/cidirect0.ready
+printf 'cidirect0=ready\ntimestamp=%s\n' "$(date +%s)" > /run/ci-gate-firewall/cidirect0.ready.tmp
+chmod 0644 /run/ci-gate-firewall/cidirect0.ready.tmp
+mv -f /run/ci-gate-firewall/cidirect0.ready.tmp /run/ci-gate-firewall/cidirect0.ready
 `
 }
 
@@ -148,14 +149,35 @@ PartOf=docker.service
 
 [Service]
 Type=oneshot
-RemainAfterExit=yes
-ExecStartPre=/bin/rm -f /run/ci-gate-firewall/cidirect0.ready
+RemainAfterExit=no
 ExecStart=%s
 ExecStop=/bin/rm -f /run/ci-gate-firewall/cidirect0.ready
 
 [Install]
 WantedBy=multi-user.target docker.service
 `, scriptPath)
+}
+
+// RenderFirewallTimerUnit returns the systemd timer unit that periodically
+// re-asserts ci-gate-firewall.service every 60s to self-heal manual rule flushes
+// and refresh the tmpfs readiness marker timestamp.
+func RenderFirewallTimerUnit(unitName string) string {
+	unitName = strings.TrimSpace(unitName)
+	if unitName == "" {
+		unitName = "ci-gate-firewall.service"
+	}
+	return fmt.Sprintf(`[Unit]
+Description=Periodic re-assertion for %s
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=%s
+
+[Install]
+WantedBy=timers.target
+`, unitName, unitName)
 }
 
 // ValidateDirectFirewallRules verifies that active IPv4 and IPv6 CI-GATE-INPUT

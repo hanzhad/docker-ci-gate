@@ -1461,9 +1461,11 @@ func TestCheckDirectEgressReady(t *testing.T) {
 		}
 	}
 
+	freshMarker := fmt.Sprintf("cidirect0=ready\ntimestamp=%d\n", time.Now().Unix())
+
 	t.Run("falls back to ready marker when iptables is missing", func(t *testing.T) {
 		markerPath := filepath.Join(t.TempDir(), "cidirect0.ready")
-		if err := os.WriteFile(markerPath, []byte("cidirect0=ready\n"), 0o644); err != nil {
+		if err := os.WriteFile(markerPath, []byte(freshMarker), 0o644); err != nil {
 			t.Fatalf("write marker: %v", err)
 		}
 		withReadyMarker(t, markerPath)
@@ -1476,7 +1478,7 @@ func TestCheckDirectEgressReady(t *testing.T) {
 
 	t.Run("falls back to ready marker when iptables returns permission denied", func(t *testing.T) {
 		markerPath := filepath.Join(t.TempDir(), "cidirect0.ready")
-		if err := os.WriteFile(markerPath, []byte("cidirect0=ready\n"), 0o644); err != nil {
+		if err := os.WriteFile(markerPath, []byte(freshMarker), 0o644); err != nil {
 			t.Fatalf("write marker: %v", err)
 		}
 		withReadyMarker(t, markerPath)
@@ -1537,6 +1539,41 @@ func TestCheckDirectEgressReady(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "sudo ci-gate setup --install-firewall") {
 			t.Fatalf("error = %q, want mention of sudo ci-gate setup --install-firewall", err.Error())
+		}
+	})
+
+	t.Run("fails closed when marker is missing timestamp", func(t *testing.T) {
+		markerPath := filepath.Join(t.TempDir(), "cidirect0.ready")
+		if err := os.WriteFile(markerPath, []byte("cidirect0=ready\n"), 0o644); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		withReadyMarker(t, markerPath)
+
+		runner := makeIptablesFallbackRunner("", &exec.Error{Name: "iptables", Err: exec.ErrNotFound})
+		err := CheckDirectEgressReady(context.Background(), runner)
+		if err == nil {
+			t.Fatalf("expected error when ready marker lacks timestamp")
+		}
+		if !strings.Contains(err.Error(), "sudo ci-gate setup --install-firewall") {
+			t.Fatalf("error = %q, want mention of sudo ci-gate setup --install-firewall", err.Error())
+		}
+	})
+
+	t.Run("fails closed when marker timestamp is stale", func(t *testing.T) {
+		markerPath := filepath.Join(t.TempDir(), "cidirect0.ready")
+		stale := fmt.Sprintf("cidirect0=ready\ntimestamp=%d\n", time.Now().Add(-5*time.Minute).Unix())
+		if err := os.WriteFile(markerPath, []byte(stale), 0o644); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		withReadyMarker(t, markerPath)
+
+		runner := makeIptablesFallbackRunner("", &exec.Error{Name: "iptables", Err: exec.ErrNotFound})
+		err := CheckDirectEgressReady(context.Background(), runner)
+		if err == nil {
+			t.Fatalf("expected error when ready marker timestamp is stale")
+		}
+		if !strings.Contains(err.Error(), "stale") || !strings.Contains(err.Error(), "sudo ci-gate setup --install-firewall") {
+			t.Fatalf("error = %q, want mention of stale and sudo ci-gate setup --install-firewall", err.Error())
 		}
 	})
 }

@@ -326,6 +326,10 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 // after installing all cidirect0 IPv4 and IPv6 firewall rules.
 var DirectFirewallReadyPath = "/run/ci-gate-firewall/cidirect0.ready"
 
+// DirectFirewallReadyMaxAge is the maximum allowed age of the tmpfs readiness marker
+// refreshed every 60s by ci-gate-firewall.timer.
+var DirectFirewallReadyMaxAge = 3 * time.Minute
+
 func isIptablesUnavailable(out []byte, err error) bool {
 	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrPermission) {
 		return true
@@ -338,6 +342,10 @@ func isIptablesUnavailable(out []byte, err error) bool {
 }
 
 func verifyDirectFirewallReadyMarker(markerPath string) error {
+	return verifyDirectFirewallReadyMarkerAt(markerPath, time.Now())
+}
+
+func verifyDirectFirewallReadyMarkerAt(markerPath string, now time.Time) error {
 	raw, err := os.ReadFile(markerPath)
 	if err != nil {
 		return fmt.Errorf(
@@ -347,11 +355,46 @@ func verifyDirectFirewallReadyMarker(markerPath string) error {
 			err,
 		)
 	}
-	if strings.TrimSpace(string(raw)) != "cidirect0=ready" {
+	hasReady := false
+	var ts int64
+	hasTS := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == "cidirect0=ready" {
+			hasReady = true
+			continue
+		}
+		if val, ok := strings.CutPrefix(trimmed, "timestamp="); ok {
+			parsed, parseErr := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
+			if parseErr != nil || parsed <= 0 {
+				return fmt.Errorf(
+					"direct egress blocked: %s firewall readiness marker %s has invalid timestamp; run sudo ci-gate setup --install-firewall",
+					network.DirectBridgeName,
+					markerPath,
+				)
+			}
+			ts = parsed
+			hasTS = true
+		}
+	}
+	if !hasReady || !hasTS {
 		return fmt.Errorf(
 			"direct egress blocked: %s firewall readiness marker %s has invalid content; run sudo ci-gate setup --install-firewall",
 			network.DirectBridgeName,
 			markerPath,
+		)
+	}
+	age := now.Sub(time.Unix(ts, 0))
+	if age > DirectFirewallReadyMaxAge || age < -time.Minute {
+		return fmt.Errorf(
+			"direct egress blocked: %s firewall readiness marker %s is stale (age=%s, max=%s); run sudo ci-gate setup --install-firewall",
+			network.DirectBridgeName,
+			markerPath,
+			age.Round(time.Second),
+			DirectFirewallReadyMaxAge,
 		)
 	}
 	return nil

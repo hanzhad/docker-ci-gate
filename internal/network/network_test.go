@@ -314,21 +314,36 @@ func TestDirectBridgeFirewallReadyMarker(t *testing.T) {
 	if !strings.Contains(markerSection, "0755") || !strings.Contains(markerSection, "0644") {
 		t.Fatalf("ready marker section must set directory mode 0755 and file mode 0644:\n%s", markerSection)
 	}
+	if !strings.Contains(markerSection, "timestamp=") || !strings.Contains(markerSection, "date +%s") {
+		t.Fatalf("ready marker section must write epoch timestamp via date +%%s:\n%s", markerSection)
+	}
 
 	unit := RenderFirewallSystemdUnit("/usr/local/sbin/ci-gate-firewall.sh")
 	wantExecStop := "ExecStop=/bin/rm -f " + readyFile
 	if !strings.Contains(unit, wantExecStop) {
 		t.Fatalf("systemd unit missing %q:\n%s", wantExecStop, unit)
 	}
-	wantExecStartPre := "ExecStartPre=/bin/rm -f " + readyFile
-	if !strings.Contains(unit, wantExecStartPre) {
-		t.Fatalf("systemd unit missing %q:\n%s", wantExecStartPre, unit)
+	if !strings.Contains(unit, "RemainAfterExit=no") {
+		t.Fatalf("systemd unit must set RemainAfterExit=no so the timer re-runs ExecStart:\n%s", unit)
 	}
 	if !strings.Contains(unit, "PartOf=docker.service") {
 		t.Fatalf("systemd unit missing PartOf=docker.service:\n%s", unit)
 	}
 	if !strings.Contains(unit, "WantedBy=multi-user.target docker.service") {
 		t.Fatalf("systemd unit missing docker.service in WantedBy:\n%s", unit)
+	}
+
+	timer := RenderFirewallTimerUnit("ci-gate-firewall.service")
+	for _, want := range []string{
+		"OnBootSec=60s",
+		"OnUnitActiveSec=60s",
+		"AccuracySec=5s",
+		"Unit=ci-gate-firewall.service",
+		"WantedBy=timers.target",
+	} {
+		if !strings.Contains(timer, want) {
+			t.Fatalf("timer unit missing %q:\n%s", want, timer)
+		}
 	}
 }
 
