@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -103,7 +104,7 @@ func (f *fakeGitSeed) Prepare(_ context.Context, podName, owner, repo, token str
 	}
 	root := f.scratchRoot
 	if root == "" {
-		root = "/var/lib/ci-gate/scratch"
+		root = "/var/lib/ci-runners/scratch"
 	}
 	return filepath.Join(root, podName), nil
 }
@@ -153,7 +154,7 @@ func TestDaemonWiringSpawnPopulatesPodNetworkAndGitSeed(t *testing.T) {
 	tokens := fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}}
 	planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "a1b2c3d4" }))
 	podNet := &fakePodNetwork{}
-	gitSeed := &fakeGitSeed{scratchRoot: "/var/lib/ci-gate/scratch"}
+	gitSeed := &fakeGitSeed{scratchRoot: "/var/lib/ci-runners/scratch"}
 	regCap := &fakeRegistryCapper{err: errors.New("non-fatal cache check error")}
 
 	d, err := NewDaemon(
@@ -192,7 +193,7 @@ func TestDaemonWiringSpawnPopulatesPodNetworkAndGitSeed(t *testing.T) {
 	if spec.RegistryMirror != "http://10.249.0.2:5000" {
 		t.Fatalf("RunPodSpec.RegistryMirror = %q, want http://10.249.0.2:5000", spec.RegistryMirror)
 	}
-	wantScratch := filepath.Join("/var/lib/ci-gate/scratch", spec.Name)
+	wantScratch := filepath.Join("/var/lib/ci-runners/scratch", spec.Name)
 	if spec.ScratchDir != wantScratch {
 		t.Fatalf("RunPodSpec.ScratchDir = %q, want %q", spec.ScratchDir, wantScratch)
 	}
@@ -469,6 +470,8 @@ func TestDockerComposeWiring(t *testing.T) {
 			Command       []string          `yaml:"command"`
 			Environment   map[string]string `yaml:"environment"`
 			Volumes       []string          `yaml:"volumes"`
+			DependsOn     []string          `yaml:"depends_on"`
+			Networks      []string          `yaml:"networks"`
 		} `yaml:"services"`
 		Networks map[string]struct {
 			Driver     string            `yaml:"driver"`
@@ -479,37 +482,61 @@ func TestDockerComposeWiring(t *testing.T) {
 		t.Fatalf("unmarshal docker-compose.yml: %v", err)
 	}
 
-	gate, ok := doc.Services["ci-gate"]
-	if !ok {
-		t.Fatalf("missing ci-gate service")
+	for _, oldSvc := range []string{"ci-" + "gate", "ci-egress", "ci-" + "registry"} {
+		if _, exists := doc.Services[oldSvc]; exists {
+			t.Fatalf("legacy service key %q must be removed from docker-compose.yml", oldSvc)
+		}
 	}
-	egress, ok := doc.Services["ci-egress"]
-	if !ok {
-		t.Fatalf("missing ci-egress service")
+	if _, exists := doc.Networks["ci-"+"gate-ctrl"]; exists {
+		t.Fatalf("legacy control network must be removed from docker-compose.yml")
 	}
-	reg, ok := doc.Services["ci-registry"]
+	if _, exists := doc.Networks["ci-runners-ctrl"]; !exists {
+		t.Fatalf("missing ci-runners-ctrl network in docker-compose.yml")
+	}
+
+	orch, ok := doc.Services["orchestrator"]
 	if !ok {
-		t.Fatalf("missing ci-registry service")
+		t.Fatalf("missing orchestrator service")
+	}
+	if orch.ContainerName != "ci-runners" {
+		t.Fatalf("orchestrator container_name = %q, want ci-runners", orch.ContainerName)
+	}
+	egress, ok := doc.Services["egress"]
+	if !ok {
+		t.Fatalf("missing egress service")
+	}
+	if egress.ContainerName != "ci-egress" {
+		t.Fatalf("egress container_name = %q, want ci-egress", egress.ContainerName)
+	}
+	reg, ok := doc.Services["registry"]
+	if !ok {
+		t.Fatalf("missing registry service")
 	}
 
 	wantCmd := []string{"daemon", "--addr", "0.0.0.0:47291"}
-	if len(gate.Command) != len(wantCmd) {
-		t.Fatalf("ci-gate command = %v, want %v", gate.Command, wantCmd)
+	if len(orch.Command) != len(wantCmd) {
+		t.Fatalf("orchestrator command = %v, want %v", orch.Command, wantCmd)
 	}
 	for i := range wantCmd {
-		if gate.Command[i] != wantCmd[i] {
-			t.Fatalf("ci-gate command = %v, want %v", gate.Command, wantCmd)
+		if orch.Command[i] != wantCmd[i] {
+			t.Fatalf("orchestrator command = %v, want %v", orch.Command, wantCmd)
 		}
 	}
-
-	if egress.ContainerName == "" || gate.Environment["CI_EGRESS_CONTAINER"] != egress.ContainerName {
-		t.Fatalf("CI_EGRESS_CONTAINER=%q does not match ci-egress container_name=%q",
-			gate.Environment["CI_EGRESS_CONTAINER"], egress.ContainerName)
+	if !slices.Equal(orch.DependsOn, []string{"egress", "registry"}) {
+		t.Fatalf("orchestrator depends_on = %v, want [egress registry]", orch.DependsOn)
+	}
+	if !slices.Equal(egress.DependsOn, []string{"registry"}) {
+		t.Fatalf("egress depends_on = %v, want [registry]", egress.DependsOn)
 	}
 
-	regCacheDir := strings.TrimSpace(gate.Environment["CI_REGISTRY_CACHE_DIR"])
+	if egress.ContainerName == "" || orch.Environment["CI_EGRESS_CONTAINER"] != egress.ContainerName {
+		t.Fatalf("CI_EGRESS_CONTAINER=%q does not match egress container_name=%q",
+			orch.Environment["CI_EGRESS_CONTAINER"], egress.ContainerName)
+	}
+
+	regCacheDir := strings.TrimSpace(orch.Environment["CI_REGISTRY_CACHE_DIR"])
 	if regCacheDir == "" {
-		t.Fatalf("ci-gate must set CI_REGISTRY_CACHE_DIR")
+		t.Fatalf("orchestrator must set CI_REGISTRY_CACHE_DIR")
 	}
 
 	regVol := ""
@@ -521,13 +548,17 @@ func TestDockerComposeWiring(t *testing.T) {
 		}
 	}
 	if regVol == "" {
-		t.Fatalf("ci-registry must mount a volume at /var/lib/registry, got %v", reg.Volumes)
+		t.Fatalf("registry must mount a volume at /var/lib/registry, got %v", reg.Volumes)
 	}
 
+	foundConfigBind := false
 	foundStateBind := false
 	foundRegMount := false
-	for _, v := range gate.Volumes {
-		if v == "${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate" {
+	for _, v := range orch.Volumes {
+		if v == "${CI_RUNNERS_CONFIG_DIR:-./config}:/etc/ci-runners:ro" {
+			foundConfigBind = true
+		}
+		if v == "${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}:/var/lib/ci-runners" {
 			foundStateBind = true
 		}
 		src, dst, hasColon := strings.Cut(v, ":")
@@ -535,14 +566,17 @@ func TestDockerComposeWiring(t *testing.T) {
 			foundRegMount = true
 		}
 	}
-	if !foundStateBind {
-		t.Fatalf("ci-gate must bind mount ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate, got %v", gate.Volumes)
+	if !foundConfigBind {
+		t.Fatalf("orchestrator must bind mount ${CI_RUNNERS_CONFIG_DIR:-./config}:/etc/ci-runners:ro, got %v", orch.Volumes)
 	}
-	if gate.Environment["CI_GATE_STATE_DIR"] != "${CI_GATE_STATE_DIR:-/var/lib/ci-gate}" {
-		t.Fatalf("ci-gate CI_GATE_STATE_DIR = %q, want ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}", gate.Environment["CI_GATE_STATE_DIR"])
+	if !foundStateBind {
+		t.Fatalf("orchestrator must bind mount ${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}:/var/lib/ci-runners, got %v", orch.Volumes)
+	}
+	if orch.Environment["CI_RUNNERS_STATE_DIR"] != "${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}" {
+		t.Fatalf("orchestrator CI_RUNNERS_STATE_DIR = %q, want ${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}", orch.Environment["CI_RUNNERS_STATE_DIR"])
 	}
 	if !foundRegMount {
-		t.Fatalf("ci-gate must mount volume %q at CI_REGISTRY_CACHE_DIR %q, got %v", regVol, regCacheDir, gate.Volumes)
+		t.Fatalf("orchestrator must mount volume %q at CI_REGISTRY_CACHE_DIR %q, got %v", regVol, regCacheDir, orch.Volumes)
 	}
 
 	for _, wantNet := range []string{"ciegress0", "cidirect0"} {
@@ -560,9 +594,9 @@ func TestDockerComposeWiring(t *testing.T) {
 }
 
 func TestLocalGitSeedManagerHostScratchRoot(t *testing.T) {
-	mgr := NewLocalGitSeedManager(filepath.Join(t.TempDir(), "mirrors"), "/var/lib/ci-gate/scratch")
-	if got := mgr.hostScratchPath("pod-1"); got != filepath.Join("/var/lib/ci-gate/scratch", "pod-1") {
-		t.Fatalf("default hostScratchPath = %q, want /var/lib/ci-gate/scratch/pod-1", got)
+	mgr := NewLocalGitSeedManager(filepath.Join(t.TempDir(), "mirrors"), "/var/lib/ci-runners/scratch")
+	if got := mgr.hostScratchPath("pod-1"); got != filepath.Join("/var/lib/ci-runners/scratch", "pod-1") {
+		t.Fatalf("default hostScratchPath = %q, want /var/lib/ci-runners/scratch/pod-1", got)
 	}
 	mgr.WithHostScratchRoot("/srv/ci/scratch")
 	if got := mgr.hostScratchPath("pod-1"); got != filepath.Join("/srv/ci/scratch", "pod-1") {
