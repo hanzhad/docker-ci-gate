@@ -81,7 +81,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 			fmt.Fprintf(stderr, "version takes no arguments\n")
 			return 2
 		}
-		fmt.Fprintf(stdout, "ci-gate %s (%s)\n", version, commit)
+		fmt.Fprintf(stdout, "ci-runners %s (%s)\n", version, commit)
 		return 0
 
 	case "--help", "-h", "help":
@@ -90,63 +90,63 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 
 	case "daemon":
 		if err := runDaemonCmd(rest, stderr); err != nil {
-			fmt.Fprintf(stderr, "ci-gate daemon: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners daemon: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "unlock":
 		if err := runUnlockCmd(rest, stdin, stdout, stderr, deps); err != nil {
-			fmt.Fprintf(stderr, "ci-gate unlock: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners unlock: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "status":
 		if err := runStatusCmd(rest, stdout, stderr, deps); err != nil {
-			fmt.Fprintf(stderr, "ci-gate status: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners status: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "pause":
 		if err := runPauseCmd(rest, stdout, stderr, deps); err != nil {
-			fmt.Fprintf(stderr, "ci-gate pause: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners pause: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "resume":
 		if err := runResumeCmd(rest, stdout, stderr, deps); err != nil {
-			fmt.Fprintf(stderr, "ci-gate resume: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners resume: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "setup":
 		if err := runSetupCmd(rest, stdout, stderr, deps); err != nil {
-			fmt.Fprintf(stderr, "ci-gate setup: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners setup: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "doctor":
 		if err := runDoctorCmd(rest, stdout, stderr, deps); err != nil {
-			fmt.Fprintf(stderr, "ci-gate doctor: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners doctor: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "mcp":
 		if err := runMCPCmd(rest, stdin, stdout, stderr, deps); err != nil {
-			fmt.Fprintf(stderr, "ci-gate mcp: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners mcp: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "_sock-proxy":
 		if err := runSockProxyCmd(rest, stdin, stdout, stderr, deps); err != nil {
-			fmt.Fprintf(stderr, "ci-gate _sock-proxy: %v\n", err)
+			fmt.Fprintf(stderr, "ci-runners _sock-proxy: %v\n", err)
 			return 1
 		}
 		return 0
@@ -159,10 +159,10 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "Usage: ci-gate <command> [flags]")
+	_, _ = fmt.Fprintln(w, "Usage: ci-runners <command> [flags]")
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Commands:")
-	_, _ = fmt.Fprintln(w, "  daemon        Run the ci-gate scheduler daemon and Control API")
+	_, _ = fmt.Fprintln(w, "  daemon        Run the ci-runners scheduler daemon and Control API")
 	_, _ = fmt.Fprintln(w, "  unlock        Read a GitHub PAT from stdin and unlock the gate")
 	_, _ = fmt.Fprintln(w, "  status        Show current gate status")
 	_, _ = fmt.Fprintln(w, "  pause         Pause spawning new runner containers")
@@ -219,7 +219,7 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	logger := log.New(stderr, "ci-gate: ", log.LstdFlags)
+	logger := log.New(stderr, "ci-runners: ", log.LstdFlags)
 	logf := func(format string, args ...any) {
 		logger.Printf(format, args...)
 	}
@@ -236,7 +236,7 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		filepath.Join(cfg.Paths.StateDir, "mirrors"),
 		filepath.Join(cfg.Paths.StateDir, "scratch"),
 	).WithLogger(logf)
-	if hostStateDir := strings.TrimSpace(os.Getenv("CI_GATE_STATE_DIR")); hostStateDir != "" {
+	if hostStateDir := strings.TrimSpace(os.Getenv("CI_RUNNERS_STATE_DIR")); hostStateDir != "" {
 		gitSeedMgr.WithHostScratchRoot(filepath.Join(hostStateDir, "scratch"))
 	}
 	opts := newDaemonOptions(cfg, runnerImage, logf, podNetMgr, gitSeedMgr)
@@ -608,7 +608,7 @@ func runStatusCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 }
 
 func printHumanStatus(w io.Writer, snap daemon.StatusSnapshot) {
-	_, _ = fmt.Fprintf(w, "ci-gate %s (%s) schema=%d locked=%t paused=%t\n",
+	_, _ = fmt.Fprintf(w, "ci-runners %s (%s) schema=%d locked=%t paused=%t\n",
 		snap.Version, snap.Commit, snap.Schema, snap.Locked, snap.Paused)
 	_, _ = fmt.Fprintf(w, "slots: little=%d/%d big=%d/%d mega=%d/%d\n",
 		snap.Slots.Little.Used, snap.Slots.Little.Count,
@@ -731,7 +731,7 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	var configPath string
 	fs.BoolVar(&asJSON, "json", false, "Print readiness report as JSON")
 	fs.BoolVar(&printFirewall, "print-firewall", false, "Print the firewall script and systemd unit to stdout")
-	fs.BoolVar(&installFirewall, "install-firewall", false, "Install and enable ci-gate-firewall.service (requires root)")
+	fs.BoolVar(&installFirewall, "install-firewall", false, "Install and enable ci-runners-firewall.service (requires root)")
 	fs.StringVar(&profileRaw, "profile", "", "Runtime profile (kata-dragonball, kata-vz, sysbox)")
 	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
 
@@ -885,14 +885,14 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 			Name:        "control_api",
 			Status:      setup.StatusFail,
 			Detail:      fmt.Sprintf("resolve control client: %v", err),
-			Remediation: "Start the ci-gate daemon (docker compose up -d) or pass --socket/--addr.",
+			Remediation: "Start the ci-runners daemon (docker compose up -d) or pass --socket/--addr.",
 		})
 	} else if _, err := client.do(ctx, http.MethodGet, "/v2/health"); err != nil {
 		checks = append(checks, setup.CheckResult{
 			Name:        "control_api",
 			Status:      setup.StatusFail,
 			Detail:      fmt.Sprintf("GET /v2/health failed: %v", err),
-			Remediation: "Start the ci-gate daemon (docker compose up -d) and verify Control API socket/port.",
+			Remediation: "Start the ci-runners daemon (docker compose up -d) and verify Control API socket/port.",
 		})
 	} else {
 		checks = append(checks, setup.CheckResult{
@@ -929,7 +929,7 @@ func runSockProxyCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, d
 	fs := flag.NewFlagSet("_sock-proxy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	defaultSock := strings.TrimSpace(os.Getenv("CI_GATE_SOCKET"))
+	defaultSock := strings.TrimSpace(os.Getenv("CI_RUNNERS_SOCKET"))
 	if defaultSock == "" {
 		defaultSock = deps.defaultSocketPath
 	}
