@@ -526,9 +526,13 @@ func TestDockerComposeWiring(t *testing.T) {
 
 	foundStateBind := false
 	foundRegMount := false
+	foundFirewallReadyMount := false
 	for _, v := range gate.Volumes {
 		if v == "${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate" {
 			foundStateBind = true
+		}
+		if v == "/run/ci-gate-firewall:/run/ci-gate-firewall:ro" {
+			foundFirewallReadyMount = true
 		}
 		src, dst, hasColon := strings.Cut(v, ":")
 		if hasColon && src == regVol && dst == regCacheDir {
@@ -537,6 +541,9 @@ func TestDockerComposeWiring(t *testing.T) {
 	}
 	if !foundStateBind {
 		t.Fatalf("ci-gate must bind mount ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}:/var/lib/ci-gate, got %v", gate.Volumes)
+	}
+	if !foundFirewallReadyMount {
+		t.Fatalf("ci-gate must bind mount /run/ci-gate-firewall:/run/ci-gate-firewall:ro, got %v", gate.Volumes)
 	}
 	if gate.Environment["CI_GATE_STATE_DIR"] != "${CI_GATE_STATE_DIR:-/var/lib/ci-gate}" {
 		t.Fatalf("ci-gate CI_GATE_STATE_DIR = %q, want ${CI_GATE_STATE_DIR:-/var/lib/ci-gate}", gate.Environment["CI_GATE_STATE_DIR"])

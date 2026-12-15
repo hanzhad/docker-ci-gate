@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1432,6 +1433,110 @@ func TestCheckDirectEgressReady(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "cidirect0") || !strings.Contains(err.Error(), "ci-gate setup --install-firewall") {
 			t.Fatalf("error = %q, want actionable mention of cidirect0 and ci-gate setup --install-firewall", err.Error())
+		}
+	})
+
+	t.Run("default ready marker path", func(t *testing.T) {
+		if DirectFirewallReadyPath != "/run/ci-gate-firewall/cidirect0.ready" {
+			t.Fatalf("DirectFirewallReadyPath = %q, want /run/ci-gate-firewall/cidirect0.ready", DirectFirewallReadyPath)
+		}
+	})
+
+	withReadyMarker := func(t *testing.T, path string) {
+		t.Helper()
+		orig := DirectFirewallReadyPath
+		DirectFirewallReadyPath = path
+		t.Cleanup(func() { DirectFirewallReadyPath = orig })
+	}
+
+	makeIptablesFallbackRunner := func(iptOut string, iptErr error) CommandRunner {
+		return func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "docker" && slices.Contains(args, "network") && slices.Contains(args, "inspect") {
+				return []byte("cidirect0\n"), nil
+			}
+			if name == "iptables" || name == "ip6tables" {
+				return []byte(iptOut), iptErr
+			}
+			return nil, fmt.Errorf("unexpected command: %s %v", name, args)
+		}
+	}
+
+	t.Run("falls back to ready marker when iptables is missing", func(t *testing.T) {
+		markerPath := filepath.Join(t.TempDir(), "cidirect0.ready")
+		if err := os.WriteFile(markerPath, []byte("cidirect0=ready\n"), 0o644); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		withReadyMarker(t, markerPath)
+
+		runner := makeIptablesFallbackRunner("", &exec.Error{Name: "iptables", Err: exec.ErrNotFound})
+		if err := CheckDirectEgressReady(context.Background(), runner); err != nil {
+			t.Fatalf("CheckDirectEgressReady() unexpected error = %v", err)
+		}
+	})
+
+	t.Run("falls back to ready marker when iptables returns permission denied", func(t *testing.T) {
+		markerPath := filepath.Join(t.TempDir(), "cidirect0.ready")
+		if err := os.WriteFile(markerPath, []byte("cidirect0=ready\n"), 0o644); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		withReadyMarker(t, markerPath)
+
+		runner := makeIptablesFallbackRunner(
+			"iptables v1.8.9 (nf_tables): Could not fetch rule set generation id: Permission denied (you must be root)",
+			errors.New("exit status 4"),
+		)
+		if err := CheckDirectEgressReady(context.Background(), runner); err != nil {
+			t.Fatalf("CheckDirectEgressReady() unexpected error = %v", err)
+		}
+	})
+
+	t.Run("fails closed when iptables is missing and marker is missing", func(t *testing.T) {
+		withReadyMarker(t, filepath.Join(t.TempDir(), "cidirect0.ready"))
+
+		runner := makeIptablesFallbackRunner("", &exec.Error{Name: "iptables", Err: exec.ErrNotFound})
+		err := CheckDirectEgressReady(context.Background(), runner)
+		if err == nil {
+			t.Fatalf("expected error when ready marker is missing")
+		}
+		if !strings.Contains(err.Error(), "sudo ci-gate setup --install-firewall") {
+			t.Fatalf("error = %q, want mention of sudo ci-gate setup --install-firewall", err.Error())
+		}
+	})
+
+	t.Run("fails closed when iptables is missing and marker is empty", func(t *testing.T) {
+		markerPath := filepath.Join(t.TempDir(), "cidirect0.ready")
+		if err := os.WriteFile(markerPath, []byte(""), 0o644); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		withReadyMarker(t, markerPath)
+
+		runner := makeIptablesFallbackRunner("", &exec.Error{Name: "iptables", Err: exec.ErrNotFound})
+		err := CheckDirectEgressReady(context.Background(), runner)
+		if err == nil {
+			t.Fatalf("expected error when ready marker is empty")
+		}
+		if !strings.Contains(err.Error(), "sudo ci-gate setup --install-firewall") {
+			t.Fatalf("error = %q, want mention of sudo ci-gate setup --install-firewall", err.Error())
+		}
+	})
+
+	t.Run("fails closed when iptables returns permission denied and marker is invalid", func(t *testing.T) {
+		markerPath := filepath.Join(t.TempDir(), "cidirect0.ready")
+		if err := os.WriteFile(markerPath, []byte("cidirect0=not-ready\n"), 0o644); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		withReadyMarker(t, markerPath)
+
+		runner := makeIptablesFallbackRunner(
+			"iptables: Permission denied (you must be root)",
+			errors.New("exit status 4"),
+		)
+		err := CheckDirectEgressReady(context.Background(), runner)
+		if err == nil {
+			t.Fatalf("expected error when ready marker has invalid content")
+		}
+		if !strings.Contains(err.Error(), "sudo ci-gate setup --install-firewall") {
+			t.Fatalf("error = %q, want mention of sudo ci-gate setup --install-firewall", err.Error())
 		}
 	})
 }

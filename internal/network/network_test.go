@@ -284,6 +284,44 @@ func TestDirectBridgeFirewallScriptRules(t *testing.T) {
 	}
 }
 
+func TestDirectBridgeFirewallReadyMarker(t *testing.T) {
+	script := RenderFirewallScript()
+
+	const (
+		readyDir  = "/run/ci-gate-firewall"
+		readyFile = "/run/ci-gate-firewall/cidirect0.ready"
+	)
+	for _, want := range []string{
+		"mkdir -p " + readyDir,
+		readyFile,
+		"cidirect0=ready",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("firewall script missing ready marker directive %q", want)
+		}
+	}
+
+	lastIPv6RuleIdx := strings.LastIndex(script, "ip6tables -C FORWARD -j DOCKER-USER")
+	if lastIPv6RuleIdx < 0 {
+		t.Fatalf("firewall script missing final ip6tables FORWARD rule")
+	}
+	markerIdx := strings.Index(script, readyFile)
+	readyContentIdx := strings.Index(script, "cidirect0=ready")
+	if markerIdx <= lastIPv6RuleIdx || readyContentIdx <= lastIPv6RuleIdx {
+		t.Fatalf("ready marker must be created only after all cidirect0 IPv4/IPv6 rules succeed")
+	}
+	markerSection := script[lastIPv6RuleIdx:]
+	if !strings.Contains(markerSection, "0755") || !strings.Contains(markerSection, "0644") {
+		t.Fatalf("ready marker section must set directory mode 0755 and file mode 0644:\n%s", markerSection)
+	}
+
+	unit := RenderFirewallSystemdUnit("/usr/local/sbin/ci-gate-firewall.sh")
+	wantExecStop := "ExecStop=/bin/rm -f " + readyFile
+	if !strings.Contains(unit, wantExecStop) {
+		t.Fatalf("systemd unit missing %q:\n%s", wantExecStop, unit)
+	}
+}
+
 func TestRunCanaryChecksVerifiesDenials(t *testing.T) {
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Upstream-Https-Proxy") != "" {

@@ -89,7 +89,8 @@ func TestInstallFirewallSuccess(t *testing.T) {
 
 	wantCalls := [][]string{
 		{"systemctl", "daemon-reload"},
-		{"systemctl", "enable", "--now", DefaultFirewallUnitName},
+		{"systemctl", "enable", DefaultFirewallUnitName},
+		{"systemctl", "restart", DefaultFirewallUnitName},
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("systemctl calls = %v, want %v", calls, wantCalls)
@@ -147,8 +148,27 @@ func TestInstallFirewallErrors(t *testing.T) {
 				return nil, nil
 			},
 		})
-		if err == nil || !strings.Contains(err.Error(), "systemctl enable --now") || !strings.Contains(err.Error(), "systemd") {
+		if err == nil || !strings.Contains(err.Error(), "systemctl enable "+DefaultFirewallUnitName) || !strings.Contains(err.Error(), "systemd") {
 			t.Fatalf("expected wrapped systemctl enable error, got %v", err)
+		}
+	})
+
+	t.Run("systemctl_restart_failure", func(t *testing.T) {
+		tmp := t.TempDir()
+		err := InstallFirewall(context.Background(), FirewallInstallOptions{
+			ScriptPath: filepath.Join(tmp, "ci-gate-firewall.sh"),
+			UnitPath:   filepath.Join(tmp, "ci-gate-firewall.service"),
+			GOOS:       "linux",
+			GetEUID:    func() int { return 0 },
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "restart" {
+					return []byte("Job for ci-gate-firewall.service failed"), errors.New("exit status 1")
+				}
+				return nil, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "systemctl restart "+DefaultFirewallUnitName) || !strings.Contains(err.Error(), "failed") {
+			t.Fatalf("expected wrapped systemctl restart error, got %v", err)
 		}
 	})
 }
