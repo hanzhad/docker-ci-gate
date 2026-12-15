@@ -470,6 +470,10 @@ func TestDockerComposeWiring(t *testing.T) {
 			Environment   map[string]string `yaml:"environment"`
 			Volumes       []string          `yaml:"volumes"`
 		} `yaml:"services"`
+		Networks map[string]struct {
+			Driver     string            `yaml:"driver"`
+			DriverOpts map[string]string `yaml:"driver_opts"`
+		} `yaml:"networks"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("unmarshal docker-compose.yml: %v", err)
@@ -539,6 +543,19 @@ func TestDockerComposeWiring(t *testing.T) {
 	}
 	if !foundRegMount {
 		t.Fatalf("ci-gate must mount volume %q at CI_REGISTRY_CACHE_DIR %q, got %v", regVol, regCacheDir, gate.Volumes)
+	}
+
+	for _, wantNet := range []string{"ciegress0", "cidirect0"} {
+		netCfg, ok := doc.Networks[wantNet]
+		if !ok {
+			t.Fatalf("missing networks.%s in docker-compose.yml", wantNet)
+		}
+		if netCfg.Driver != "bridge" {
+			t.Fatalf("networks.%s driver = %q, want bridge", wantNet, netCfg.Driver)
+		}
+		if got := netCfg.DriverOpts["com.docker.network.bridge.name"]; got != wantNet {
+			t.Fatalf("networks.%s driver_opts[com.docker.network.bridge.name] = %q, want %q", wantNet, got, wantNet)
+		}
 	}
 }
 

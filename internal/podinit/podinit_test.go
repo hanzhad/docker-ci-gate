@@ -558,3 +558,231 @@ func TestCIRunnerDockerfileParity(t *testing.T) {
 		}
 	})
 }
+
+func TestConfigFromEnvEgressMode(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{name: "unset defaults to allowlist", val: "", want: "allowlist"},
+		{name: "whitespace defaults to allowlist", val: "   ", want: "allowlist"},
+		{name: "explicit allowlist", val: "allowlist", want: "allowlist"},
+		{name: "explicit direct trimmed", val: " direct ", want: "direct"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ConfigFromEnv(func(k string) string {
+				if k == "EGRESS_MODE" {
+					return tc.val
+				}
+				return ""
+			})
+			if cfg.EgressMode != tc.want {
+				t.Fatalf("EgressMode = %q, want %q", cfg.EgressMode, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunnerEnvAllowlistVsDirect(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/local/bin:/usr/bin",
+		"JITCONFIG=super-secret-jit",
+		"HTTP_PROXY=http://stale:3128",
+		"HTTPS_PROXY=http://stale:3128",
+		"http_proxy=http://stale:3128",
+		"https_proxy=http://stale:3128",
+		"NO_PROXY=stale.local",
+		"no_proxy=stale.local",
+		"NODE_USE_ENV_PROXY=1",
+	}
+
+	envMap := func(kvs []string) map[string]string {
+		m := make(map[string]string, len(kvs))
+		for _, kv := range kvs {
+			k, v, ok := strings.Cut(kv, "=")
+			if ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+
+	t.Run("allowlist injects proxy vars and strips JITCONFIG", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressMode:       "allowlist",
+			EgressProxy:      "http://10.249.0.2:3128",
+			NoProxy:          DefaultNoProxy,
+			RunnerHome:       "/home/runner",
+			DockerPublicSock: "/var/run/docker.sock",
+		}
+		got := envMap(RunnerEnv(cfg, baseEnv))
+		if _, hasJIT := got["JITCONFIG"]; hasJIT {
+			t.Fatalf("RunnerEnv must strip JITCONFIG")
+		}
+		if got["CI_GATE_EGRESS_MODE"] != "allowlist" {
+			t.Fatalf("CI_GATE_EGRESS_MODE = %q, want allowlist", got["CI_GATE_EGRESS_MODE"])
+		}
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			if got[key] != cfg.EgressProxy {
+				t.Fatalf("%s = %q, want %q", key, got[key], cfg.EgressProxy)
+			}
+		}
+		for _, key := range []string{"NO_PROXY", "no_proxy"} {
+			if got[key] != DefaultNoProxy {
+				t.Fatalf("%s = %q, want %q", key, got[key], DefaultNoProxy)
+			}
+		}
+		if got["PATH"] != "/usr/local/bin:/usr/bin" {
+			t.Fatalf("PATH = %q, want preserved base PATH", got["PATH"])
+		}
+	})
+
+	t.Run("direct omits and strips all proxy vars and strips JITCONFIG", func(t *testing.T) {
+		cfg := PodConfig{
+			EgressMode:       "direct",
+			EgressProxy:      "http://10.249.0.2:3128",
+			NoProxy:          DefaultNoProxy,
+			RunnerHome:       "/home/runner",
+			DockerPublicSock: "/var/run/docker.sock",
+		}
+		got := envMap(RunnerEnv(cfg, baseEnv))
+		if _, hasJIT := got["JITCONFIG"]; hasJIT {
+			t.Fatalf("RunnerEnv must strip JITCONFIG")
+		}
+		if got["CI_GATE_EGRESS_MODE"] != "direct" {
+			t.Fatalf("CI_GATE_EGRESS_MODE = %q, want direct", got["CI_GATE_EGRESS_MODE"])
+		}
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"} {
+			if val, exists := got[key]; exists {
+				t.Fatalf("direct mode must omit/strip %s, got %q", key, val)
+			}
+		}
+		if got["PATH"] != "/usr/local/bin:/usr/bin" {
+			t.Fatalf("PATH = %q, want preserved base PATH", got["PATH"])
+		}
+	})
+}
+
+func TestStartupBannerEgressMode(t *testing.T) {
+	t.Run("allowlist logs mode and troubleshooting hints", func(t *testing.T) {
+		banner := StartupBanner(PodConfig{EgressMode: "allowlist"})
+		lower := strings.ToLower(banner)
+		if !strings.Contains(lower, "allowlist") {
+			t.Fatalf("allowlist banner missing mode: %q", banner)
+		}
+		if !strings.Contains(lower, "ssh-keyscan") && !strings.Contains(lower, "22") {
+			t.Fatalf("allowlist banner must mention ssh-keyscan or port 22: %q", banner)
+		}
+		if !strings.Contains(lower, "playwright") || !strings.Contains(banner, "HTTP_PROXY") {
+			t.Fatalf("allowlist banner must mention Playwright and HTTP_PROXY: %q", banner)
+		}
+		if !strings.Contains(banner, "egress_mode: direct") {
+			t.Fatalf("allowlist banner must mention egress_mode: direct: %q", banner)
+		}
+	})
+
+	t.Run("direct logs direct mode", func(t *testing.T) {
+		banner := StartupBanner(PodConfig{EgressMode: "direct"})
+		lower := strings.ToLower(banner)
+		if !strings.Contains(lower, "direct") {
+			t.Fatalf("direct banner missing mode: %q", banner)
+		}
+	})
+}
+
+func TestConfigurePodDNSAllowlistVsDirect(t *testing.T) {
+	t.Run("direct mode skips dnsmasq and writes public nameservers", func(t *testing.T) {
+		resolvPath := filepath.Join(t.TempDir(), "resolv.conf")
+		started := false
+		stop, err := configurePodDNS(context.Background(), PodConfig{EgressMode: "direct"}, resolvPath, func(context.Context) func() {
+			started = true
+			return func() {}
+		})
+		if err != nil {
+			t.Fatalf("configurePodDNS(direct) error = %v", err)
+		}
+		if stop != nil {
+			stop()
+		}
+		if started {
+			t.Fatalf("direct mode must not start dnsmasq")
+		}
+		raw, err := os.ReadFile(resolvPath)
+		if err != nil {
+			t.Fatalf("read resolv.conf: %v", err)
+		}
+		content := string(raw)
+		if !strings.Contains(content, "nameserver 1.1.1.1") || !strings.Contains(content, "nameserver 8.8.8.8") {
+			t.Fatalf("direct resolv.conf = %q, want nameserver 1.1.1.1 and nameserver 8.8.8.8", content)
+		}
+		if strings.Contains(content, "127.0.0.1") {
+			t.Fatalf("direct resolv.conf must not point to 127.0.0.1: %q", content)
+		}
+	})
+
+	t.Run("allowlist mode starts dnsmasq and writes loopback nameserver", func(t *testing.T) {
+		resolvPath := filepath.Join(t.TempDir(), "resolv.conf")
+		started := false
+		stopped := false
+		stop, err := configurePodDNS(context.Background(), PodConfig{EgressMode: "allowlist"}, resolvPath, func(context.Context) func() {
+			started = true
+			return func() { stopped = true }
+		})
+		if err != nil {
+			t.Fatalf("configurePodDNS(allowlist) error = %v", err)
+		}
+		if !started {
+			t.Fatalf("allowlist mode must start dnsmasq")
+		}
+		raw, err := os.ReadFile(resolvPath)
+		if err != nil {
+			t.Fatalf("read resolv.conf: %v", err)
+		}
+		if !strings.Contains(string(raw), "nameserver 127.0.0.1") {
+			t.Fatalf("allowlist resolv.conf = %q, want nameserver 127.0.0.1", string(raw))
+		}
+		if stop == nil {
+			t.Fatalf("allowlist mode must return non-nil stop func")
+		}
+		stop()
+		if !stopped {
+			t.Fatalf("stop func must stop dnsmasq")
+		}
+	})
+}
+
+func TestRenderDockerConfigsOmitProxiesInDirectMode(t *testing.T) {
+	cfg := PodConfig{
+		EgressMode:     "direct",
+		EphemeralDir:   "/mnt/ephemeral",
+		EgressProxy:    "http://10.249.0.2:3128",
+		RegistryMirror: "http://10.249.0.2:5000",
+		NoProxy:        DefaultNoProxy,
+	}
+
+	daemonRaw, err := RenderDockerDaemonJSON(cfg)
+	if err != nil {
+		t.Fatalf("RenderDockerDaemonJSON(direct) error = %v", err)
+	}
+	var daemonParsed map[string]any
+	if err := json.Unmarshal(daemonRaw, &daemonParsed); err != nil {
+		t.Fatalf("unmarshal daemon.json: %v", err)
+	}
+	if _, hasProxies := daemonParsed["proxies"]; hasProxies {
+		t.Fatalf("RenderDockerDaemonJSON(direct) must omit proxies, got %s", string(daemonRaw))
+	}
+
+	clientRaw, err := RenderDockerClientConfigJSON(cfg)
+	if err != nil {
+		t.Fatalf("RenderDockerClientConfigJSON(direct) error = %v", err)
+	}
+	var clientParsed map[string]any
+	if err := json.Unmarshal(clientRaw, &clientParsed); err != nil {
+		t.Fatalf("unmarshal client config.json: %v", err)
+	}
+	if _, hasProxies := clientParsed["proxies"]; hasProxies {
+		t.Fatalf("RenderDockerClientConfigJSON(direct) must omit proxies, got %s", string(clientRaw))
+	}
+}
