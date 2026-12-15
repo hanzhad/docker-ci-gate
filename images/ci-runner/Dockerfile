@@ -1,12 +1,14 @@
 # Unified v2 Kata micro-VM runner image (tini PID 1 + ci-pod-init + inner dockerd).
-FROM golang:1.25 AS podinit-builder
+FROM --platform=$BUILDPLATFORM golang:1.25 AS podinit-builder
+
+ARG TARGETARCH
 
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ci-pod-init ./cmd/ci-pod-init
 COPY internal/podinit ./internal/podinit
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/ci-pod-init ./cmd/ci-pod-init
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/ci-pod-init ./cmd/ci-pod-init
 
 FROM ubuntu:24.04
 
