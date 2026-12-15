@@ -30,7 +30,12 @@ check() {
 rc_zero() { [ "$RC" -eq 0 ]; }
 rc_nonzero() { [ "$RC" -ne 0 ]; }
 out_has() { printf '%s\n' "$OUT" | grep -Eq -- "$1"; }
-out_lacks_re() { ! printf '%s\n' "$OUT" | grep -Eq -- "$1"; }
+out_lacks_re() {
+  local strip_root=${2:-$HERE}
+  local sanitized=${OUT//"$strip_root"/<REPO>}
+  ! printf '%s\n' "$sanitized" | grep -Eq -- "$1"
+}
+not_ok() { ! "$@"; }
 called() { grep -Eq -- "$1" "$CALLS"; }
 not_called() { ! grep -Eq -- "$1" "$CALLS"; }
 called_before() {
@@ -360,6 +365,29 @@ check "--dry-run does not run docker compose" not_called '^docker compose'
 check "--dry-run plans ci-runners-kata-vz.yaml" out_has 'ci-runners-kata-vz\.yaml'
 check "--dry-run plans /usr/local/bin/ci-runners" out_has '/usr/local/bin/ci-runners'
 check "--dry-run contains zero legacy references" out_lacks_re "$LEGACY_RE"
+
+# 4b. Checkout path containing legacy repo name is ignored while real legacy strings still fail.
+fresh
+mock_uname Darwin 24.0.0 arm64
+mock_sysctl "Apple M3 Pro" 1
+mock_brew
+mock_go
+mock_docker
+LEGACY_CHECKOUT="$T/$LEGACY_REPO"
+ln -s "$HERE" "$LEGACY_CHECKOUT"
+OUT=$(
+  env -i \
+    HOME="$HOME_DIR" \
+    PATH="$MOCKBIN:$SYSBIN" \
+    CALLS="$CALLS" \
+    CI_RUNNERS_PROC_VERSION="$PROC_VER" \
+    bash "$LEGACY_CHECKOUT/scripts/install.sh" --dry-run --bin-path "$PREBUILT" 2>&1
+)
+RC=$?
+check "--dry-run via legacy-named checkout exits 0" rc_zero
+check "--dry-run ignores legacy checkout path in output" out_lacks_re "$LEGACY_RE" "$LEGACY_CHECKOUT"
+OUT="would run ${LEGACY_SLUG} setup"
+check "out_lacks_re still rejects real legacy string" not_ok out_lacks_re "$LEGACY_RE"
 
 # ==============================================================================
 # 5. macOS Apple Silicon detection, Lima install/start, --lima-name, --skip-vm
