@@ -25,7 +25,7 @@ func main() {
 
 	proxyAddr := flag.String("proxy-addr", ":3128", "listen address for HTTP/HTTPS egress proxy")
 	registryAddr := flag.String("registry-addr", ":5000", "listen address for read-only registry mirror proxy")
-	registryUpstream := flag.String("registry-upstream", "http://ci-registry:5000", "upstream registry:2 URL")
+	registryUpstream := flag.String("registry-upstream", "http://registry:5000", "upstream registry:2 URL")
 	allowedPortsCSV := flag.String("allowed-ports", "80,443", "comma-separated allowed egress ports")
 	extraDenyCSV := flag.String("deny-cidrs", "", "comma-separated extra deny IPs or CIDRs (host LAN/Tailscale/WAN)")
 	flag.Parse()

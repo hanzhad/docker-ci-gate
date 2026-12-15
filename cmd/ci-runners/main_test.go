@@ -82,9 +82,17 @@ func TestCLIVersionAndPhase1Boundaries(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("%s exit code=%d stderr=%s", arg, code, stderr.String())
 		}
-		if !strings.Contains(stdout.String(), "ci-gate ") {
+		if !strings.Contains(stdout.String(), "ci-runners ") {
 			t.Fatalf("%s unexpected stdout: %q", arg, stdout.String())
 		}
+	}
+
+	var usageOut, usageErr bytes.Buffer
+	if code := runCLI([]string{}, strings.NewReader(""), &usageOut, &usageErr, defaultCLIDeps()); code != 2 {
+		t.Fatalf("empty args exit code = %d, want 2", code)
+	}
+	if !strings.Contains(usageErr.String(), "ci-runners") || strings.Contains(usageErr.String(), "ci-"+"gate") {
+		t.Fatalf("unexpected usage output: %q", usageErr.String())
 	}
 
 	for _, unsupported := range []string{"unknown-cmd"} {
@@ -284,7 +292,7 @@ func TestCLITransportPrecedenceAndCommands(t *testing.T) {
 	if code := runCLI([]string{"status"}, strings.NewReader(""), &stdout, &stderr, depsMissingSocket); code != 0 {
 		t.Fatalf("human status failed: %s", stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "ci-gate tcp-ver (testsha)") {
+	if !strings.Contains(stdout.String(), "ci-runners tcp-ver (testsha)") {
 		t.Fatalf("unexpected human status output: %q", stdout.String())
 	}
 }
@@ -319,7 +327,8 @@ func TestSockProxyHalfCloseAndControlRelay(t *testing.T) {
 	}()
 
 	var stdout, stderr bytes.Buffer
-	t.Setenv("CI_GATE_SOCKET", halfCloseSock)
+	t.Setenv("CI_"+"GATE_SOCKET", filepath.Join(dir, "ignored-legacy.sock"))
+	t.Setenv("CI_RUNNERS_SOCKET", halfCloseSock)
 	code := runCLI(
 		[]string{"_sock-proxy"},
 		strings.NewReader("hello-half-close"),
@@ -528,7 +537,7 @@ func TestBinLauncherStderrOnlyAndOfflineUnlock(t *testing.T) {
 		t.Skip("POSIX shell launcher test runs on Unix")
 	}
 
-	launcherPath := filepath.Join("..", "..", "bin", "ci-gate")
+	launcherPath := filepath.Join("..", "..", "bin", "ci-runners")
 	info, err := os.Stat(launcherPath)
 	if err != nil {
 		t.Fatalf("stat %s: %v", launcherPath, err)
@@ -543,16 +552,16 @@ func TestBinLauncherStderrOnlyAndOfflineUnlock(t *testing.T) {
 	}
 	for _, netTool := range []string{"curl", "wget", "nc ", "gh "} {
 		if strings.Contains(string(rawLauncher), netTool) {
-			t.Fatalf("bin/ci-gate must not invoke network tool %q", netTool)
+			t.Fatalf("bin/ci-runners must not invoke network tool %q", netTool)
 		}
 	}
 
 	// 1. Missing binary writes strictly to stderr, keeping stdout empty.
-	missingBin := filepath.Join(t.TempDir(), "missing-ci-gate")
+	missingBin := filepath.Join(t.TempDir(), "missing-ci-runners")
 	cmd := exec.Command(launcherPath, "--version")
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
-		"CI_GATE_BIN=" + missingBin,
+		"CI_RUNNERS_BIN=" + missingBin,
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -569,7 +578,7 @@ func TestBinLauncherStderrOnlyAndOfflineUnlock(t *testing.T) {
 	}
 
 	// 2. Non-executable binary writes strictly to stderr, keeping stdout empty.
-	nonExec := filepath.Join(t.TempDir(), "non-exec-ci-gate")
+	nonExec := filepath.Join(t.TempDir(), "non-exec-ci-runners")
 	if err := os.WriteFile(nonExec, []byte("#!/bin/sh\necho ok\n"), 0o644); err != nil {
 		t.Fatalf("write non-exec: %v", err)
 	}
@@ -578,7 +587,7 @@ func TestBinLauncherStderrOnlyAndOfflineUnlock(t *testing.T) {
 	cmd = exec.Command(launcherPath, "--version")
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
-		"CI_GATE_BIN=" + nonExec,
+		"CI_RUNNERS_BIN=" + nonExec,
 	}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -595,11 +604,11 @@ func TestBinLauncherStderrOnlyAndOfflineUnlock(t *testing.T) {
 
 	// 3. XDG_DATA_HOME resolution and offline unlock forwarding without network calls.
 	xdgData := t.TempDir()
-	targetDir := filepath.Join(xdgData, "ci-gate", "bin")
+	targetDir := filepath.Join(xdgData, "ci-runners", "bin")
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		t.Fatalf("mkdir targetDir: %v", err)
 	}
-	stubBin := filepath.Join(targetDir, "ci-gate")
+	stubBin := filepath.Join(targetDir, "ci-runners")
 	recordFile := filepath.Join(t.TempDir(), "recorded")
 	stubScript := "#!/usr/bin/env sh\nprintf 'ARGS:%s\\n' \"$*\" > \"" + recordFile + "\"\ncat >> \"" + recordFile + "\"\necho 'unlocked'\n"
 	if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
@@ -612,6 +621,7 @@ func TestBinLauncherStderrOnlyAndOfflineUnlock(t *testing.T) {
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"XDG_DATA_HOME=" + xdgData,
+		"CI_" + "GATE_BIN=" + missingBin,
 	}
 	cmd.Stdin = strings.NewReader("offline-stub-token\n")
 	cmd.Stdout = &stdout
@@ -642,7 +652,7 @@ func TestCLIUnlockWaitEndToEndForwardsGitHubURL(t *testing.T) {
 		t.Skip("detached Setsid unlock --wait worker runs on Unix")
 	}
 
-	shmBase, err := os.MkdirTemp("/dev/shm", "ci-gate-unlock-e2e-*")
+	shmBase, err := os.MkdirTemp("/dev/shm", "ci-runners-unlock-e2e-*")
 	if err != nil {
 		t.Skipf("/dev/shm unavailable for tmpfs E2E unlock test: %v", err)
 	}
@@ -677,10 +687,10 @@ func TestCLIUnlockWaitEndToEndForwardsGitHubURL(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	binPath := filepath.Join(t.TempDir(), "ci-gate")
+	binPath := filepath.Join(t.TempDir(), "ci-runners")
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build ./cmd/ci-gate failed: %v\n%s", err, out)
+		t.Fatalf("go build ./cmd/ci-runners failed: %v\n%s", err, out)
 	}
 
 	patDir := filepath.Join(shmBase, "pat.d")
@@ -702,7 +712,7 @@ func TestCLIUnlockWaitEndToEndForwardsGitHubURL(t *testing.T) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("ci-gate unlock --wait failed: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+		t.Fatalf("ci-runners unlock --wait failed: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 	}
 
 	if hits.Load() < 1 {
@@ -757,7 +767,7 @@ func TestCLISetupAndDoctorCommands(t *testing.T) {
 		{Name: "kvm", Status: setup.StatusFail, Detail: "/dev/kvm missing", Remediation: "enable nestedVirtualization"},
 	})
 
-	// 1. ci-gate setup --json (ready -> exit 0)
+	// 1. ci-runners setup --json (ready -> exit 0)
 	deps := defaultCLIDeps()
 	deps.defaultSocketPath = sockPath
 	deps.setupChecker = func(context.Context) setup.Report { return readyReport }
@@ -775,7 +785,7 @@ func TestCLISetupAndDoctorCommands(t *testing.T) {
 		t.Fatalf("unexpected setup report: %+v", got)
 	}
 
-	// 2. ci-gate setup (failing -> exit 1, prints remediation)
+	// 2. ci-runners setup (failing -> exit 1, prints remediation)
 	depsFail := deps
 	depsFail.setupChecker = func(context.Context) setup.Report { return failingReport }
 	stdout.Reset()
@@ -788,7 +798,7 @@ func TestCLISetupAndDoctorCommands(t *testing.T) {
 		t.Fatalf("expected remediation in setup stdout, got %q", stdout.String())
 	}
 
-	// 3. ci-gate doctor --json with healthy Control API /v2/health and valid --config -> exit 0
+	// 3. ci-runners doctor --json with healthy Control API /v2/health and valid --config -> exit 0
 	cfgPath := filepath.Join(dir, "config.yaml")
 	cfgYAML := "host_tag: test-host\nrepos:\n  - acme/demo\ncontrol_socket: " + sockPath + "\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
@@ -820,7 +830,7 @@ func TestCLISetupAndDoctorCommands(t *testing.T) {
 		t.Fatalf("expected config and control_api pass checks, got %+v", got.Checks)
 	}
 
-	// 4. ci-gate doctor --json with unreachable Control API -> exit 1
+	// 4. ci-runners doctor --json with unreachable Control API -> exit 1
 	depsUnreachable := deps
 	depsUnreachable.defaultSocketPath = filepath.Join(dir, "missing.sock")
 	depsUnreachable.defaultTokenFile = filepath.Join(dir, "missing.token")
@@ -918,7 +928,7 @@ func TestCLIAndLauncherHaveNoExcludedTerms(t *testing.T) {
 		"main_test.go",
 		"unlock_unix.go",
 		"unlock_other.go",
-		filepath.Join("..", "..", "bin", "ci-gate"),
+		filepath.Join("..", "..", "bin", "ci-runners"),
 	}
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
