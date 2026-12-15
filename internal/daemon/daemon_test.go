@@ -1336,102 +1336,57 @@ func TestCLIDockerClientBuildRunArgsEgressMode(t *testing.T) {
 }
 
 func TestCheckDirectEgressReady(t *testing.T) {
-	validIPv4Input := strings.Join([]string{
-		"-N CI-GATE-INPUT",
-		"-A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-		"-A CI-GATE-INPUT -i cidirect0 -j DROP",
-		"-A CI-GATE-INPUT -j RETURN",
-	}, "\n")
-	validIPv4User := strings.Join([]string{
-		"-N DOCKER-USER",
-		"-A DOCKER-USER -i cidirect0 -m addrtype --dst-type LOCAL -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d 10.0.0.0/8 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d 172.16.0.0/12 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d 192.168.0.0/16 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d 100.64.0.0/10 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d 169.254.0.0/16 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d 127.0.0.0/8 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d 224.0.0.0/4 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -o eth0 -j RETURN",
-		"-A DOCKER-USER -i cidirect0 -j DROP",
-		"-A DOCKER-USER -j RETURN",
-	}, "\n")
-	validIPv6Input := strings.Join([]string{
-		"-N CI-GATE-INPUT",
-		"-A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-		"-A CI-GATE-INPUT -i cidirect0 -j DROP",
-		"-A CI-GATE-INPUT -j RETURN",
-	}, "\n")
-	validIPv6User := strings.Join([]string{
-		"-N DOCKER-USER",
-		"-A DOCKER-USER -i cidirect0 -m addrtype --dst-type LOCAL -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d fc00::/7 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d fe80::/10 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d ::1/128 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -d ff00::/8 -j DROP",
-		"-A DOCKER-USER -i cidirect0 -o eth0 -j RETURN",
-		"-A DOCKER-USER -i cidirect0 -j DROP",
-		"-A DOCKER-USER -j RETURN",
-	}, "\n")
-
-	makeRunner := func(netErr error, v4In, v4User, v6In, v6User string) CommandRunner {
-		return func(_ context.Context, name string, args ...string) ([]byte, error) {
-			if name == "docker" && slices.Contains(args, "network") && slices.Contains(args, "inspect") {
-				if netErr != nil {
-					return []byte("Error: No such network: cidirect0"), netErr
-				}
+	t.Run("succeeds when cidirect0 docker network exists without invoking iptables or ip6tables", func(t *testing.T) {
+		var calls [][]string
+		runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, append([]string{name}, args...))
+			if name == "iptables" || name == "ip6tables" {
+				t.Fatalf("unexpected %s invocation: %s %v", name, name, args)
+			}
+			if name == "docker" && reflect.DeepEqual(args, []string{"network", "inspect", "cidirect0"}) {
 				return []byte("cidirect0\n"), nil
-			}
-			if name == "iptables" && slices.Contains(args, "CI-GATE-INPUT") {
-				return []byte(v4In), nil
-			}
-			if name == "iptables" && slices.Contains(args, "DOCKER-USER") {
-				return []byte(v4User), nil
-			}
-			if name == "ip6tables" && slices.Contains(args, "CI-GATE-INPUT") {
-				return []byte(v6In), nil
-			}
-			if name == "ip6tables" && slices.Contains(args, "DOCKER-USER") {
-				return []byte(v6User), nil
 			}
 			return nil, fmt.Errorf("unexpected command: %s %v", name, args)
 		}
-	}
 
-	t.Run("succeeds when cidirect0 network and IPv4/IPv6 firewall rules exist", func(t *testing.T) {
-		err := CheckDirectEgressReady(context.Background(), makeRunner(nil, validIPv4Input, validIPv4User, validIPv6Input, validIPv6User))
-		if err != nil {
+		if err := CheckDirectEgressReady(context.Background(), runner); err != nil {
 			t.Fatalf("CheckDirectEgressReady() unexpected error = %v", err)
+		}
+		wantCalls := [][]string{
+			{"docker", "network", "inspect", "cidirect0"},
+		}
+		if !reflect.DeepEqual(calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
 		}
 	})
 
 	t.Run("fails closed when cidirect0 docker network is missing", func(t *testing.T) {
-		err := CheckDirectEgressReady(context.Background(), makeRunner(errors.New("not found"), validIPv4Input, validIPv4User, validIPv6Input, validIPv6User))
+		var calls [][]string
+		runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, append([]string{name}, args...))
+			if name == "iptables" || name == "ip6tables" {
+				t.Fatalf("unexpected %s invocation: %s %v", name, name, args)
+			}
+			if name == "docker" && reflect.DeepEqual(args, []string{"network", "inspect", "cidirect0"}) {
+				return []byte("Error: No such network: cidirect0"), errors.New("exit status 1")
+			}
+			return nil, fmt.Errorf("unexpected command: %s %v", name, args)
+		}
+
+		err := CheckDirectEgressReady(context.Background(), runner)
 		if err == nil {
 			t.Fatalf("expected error when cidirect0 network is missing")
 		}
-		if !strings.Contains(err.Error(), "cidirect0") || !strings.Contains(err.Error(), "ci-gate setup --install-firewall") {
-			t.Fatalf("error = %q, want actionable mention of cidirect0 and ci-gate setup --install-firewall", err.Error())
+		for _, want := range []string{"cidirect0", "docker compose", "sudo ci-gate setup --install-firewall"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want actionable mention of %q", err.Error(), want)
+			}
 		}
-	})
-
-	t.Run("fails closed when IPv4 firewall rules are missing", func(t *testing.T) {
-		err := CheckDirectEgressReady(context.Background(), makeRunner(nil, validIPv4Input, "-N DOCKER-USER\n", validIPv6Input, validIPv6User))
-		if err == nil {
-			t.Fatalf("expected error when IPv4 DOCKER-USER rules are missing")
+		wantCalls := [][]string{
+			{"docker", "network", "inspect", "cidirect0"},
 		}
-		if !strings.Contains(err.Error(), "cidirect0") || !strings.Contains(err.Error(), "ci-gate setup --install-firewall") {
-			t.Fatalf("error = %q, want actionable mention of cidirect0 and ci-gate setup --install-firewall", err.Error())
-		}
-	})
-
-	t.Run("fails closed when IPv6 firewall rules are missing", func(t *testing.T) {
-		err := CheckDirectEgressReady(context.Background(), makeRunner(nil, validIPv4Input, validIPv4User, "-N CI-GATE-INPUT\n", validIPv6User))
-		if err == nil {
-			t.Fatalf("expected error when IPv6 CI-GATE-INPUT rules are missing")
-		}
-		if !strings.Contains(err.Error(), "cidirect0") || !strings.Contains(err.Error(), "ci-gate setup --install-firewall") {
-			t.Fatalf("error = %q, want actionable mention of cidirect0 and ci-gate setup --install-firewall", err.Error())
+		if !reflect.DeepEqual(calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
 		}
 	})
 }
