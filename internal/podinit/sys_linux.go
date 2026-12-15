@@ -5,6 +5,7 @@ package podinit
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -190,6 +191,21 @@ func SetupEphemeralExt4(cfg PodConfig) error {
 func MountSeedOverlays(cfg PodConfig) error {
 	return mountSeedOverlaysWith(cfg, syscall.Mount, func(name string, args ...string) ([]byte, error) {
 		return exec.Command(name, args...).CombinedOutput()
+	}, os.Chown)
+}
+
+func chownDirs(root string, uid, gid int, chownFn func(string, int, int) error) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if err := chownFn(path, uid, gid); err != nil {
+			return fmt.Errorf("chown %s: %w", path, err)
+		}
+		return nil
 	})
 }
 
@@ -197,6 +213,7 @@ func mountSeedOverlaysWith(
 	cfg PodConfig,
 	mountFn func(source, target, fstype string, flags uintptr, data string) error,
 	runCmd func(name string, args ...string) ([]byte, error),
+	chownFn func(string, int, int) error,
 ) error {
 	overlays := []struct {
 		name  string
@@ -208,6 +225,12 @@ func mountSeedOverlaysWith(
 	}
 	for _, ov := range overlays {
 		if _, err := os.Stat(ov.lower); err != nil {
+			if err := os.MkdirAll(ov.mount, 0o755); err != nil {
+				return fmt.Errorf("mkdir %s: %w", ov.mount, err)
+			}
+			if err := chownDirs(ov.mount, cfg.RunnerUID, cfg.RunnerGID, chownFn); err != nil {
+				return err
+			}
 			continue
 		}
 		upper := filepath.Join(cfg.EphemeralDir, "overlay-"+ov.name+"-upper")
@@ -217,10 +240,15 @@ func mountSeedOverlaysWith(
 				return fmt.Errorf("mkdir %s: %w", dir, err)
 			}
 		}
-		_ = os.Chown(upper, cfg.RunnerUID, cfg.RunnerGID)
+		if err := chownFn(upper, cfg.RunnerUID, cfg.RunnerGID); err != nil {
+			return fmt.Errorf("chown %s: %w", upper, err)
+		}
 		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", ov.lower, upper, work)
 		err := mountFn("overlay", ov.mount, "overlay", 0, opts)
 		if err == nil {
+			if err := chownDirs(ov.mount, cfg.RunnerUID, cfg.RunnerGID, chownFn); err != nil {
+				return err
+			}
 			continue
 		}
 		if cfg.RuntimeProfile != "sysbox" {
@@ -231,6 +259,9 @@ func mountSeedOverlaysWith(
 		}
 		retryErr := mountFn("overlay", ov.mount, "overlay", 0, "userxattr,"+opts)
 		if retryErr == nil {
+			if err := chownDirs(ov.mount, cfg.RunnerUID, cfg.RunnerGID, chownFn); err != nil {
+				return err
+			}
 			continue
 		}
 		if !errors.Is(retryErr, syscall.EPERM) {

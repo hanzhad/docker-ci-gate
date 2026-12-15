@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       lsof \
       zstd \
       git \
+      openssh-client \
       curl \
       jq \
       ca-certificates \
@@ -123,20 +124,24 @@ RUN groupadd -g "${RUNNER_GID}" runner \
     && printf '[safe]\n\tdirectory = *\n' > /etc/gitconfig \
     && chmod 0644 /etc/gitconfig
 
-# GitHub Actions Runner installed under /home/runner/actions-runner.
+# GitHub Actions Runner installed under /home/runner/actions-runner and multi-arch gh CLI.
 ARG RUNNER_VERSION=2.339.0
+ARG GH_VERSION=2.97.0
 RUN arch="${TARGETARCH:-amd64}"; \
     case "$arch" in \
-      amd64) runner_arch=x64 ;; \
-      arm64) runner_arch=arm64 ;; \
+      amd64) runner_arch=x64; gh_arch=amd64 ;; \
+      arm64) runner_arch=arm64; gh_arch=arm64 ;; \
       *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
     esac; \
+    curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" \
+      | tar -xz -C /usr/local --strip-components=1 "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh"; \
     mkdir -p /home/runner/actions-runner /opt/hostedtoolcache /opt/ms-playwright /mnt/seed /mnt/ephemeral /mnt/pod-scratch; \
     curl -fsSL "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-${runner_arch}-${RUNNER_VERSION}.tar.gz" \
       -o /tmp/runner.tar.gz; \
     tar -xzf /tmp/runner.tar.gz -C /home/runner/actions-runner; \
     rm -f /tmp/runner.tar.gz; \
-    chown -R runner:runner /home/runner /opt/hostedtoolcache /opt/ms-playwright
+    chown -R runner:runner /home/runner /opt/hostedtoolcache /opt/ms-playwright; \
+    chown runner:runner /usr/local/bin
 
 ENV RUNNER_MANUALLY_TRAP_SIG=1 \
     AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache \
