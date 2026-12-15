@@ -11,7 +11,8 @@ Single-use GitHub Actions runners inside isolated micro-VMs or Sysbox sandboxes 
 
 - **`ci-gate`:** Runs as an unprivileged Go daemon (`127.0.0.1:47291` and `/run/gate/api.sock`). It stores GitHub PATs only in `tmpfs` RAM (`/run/gate/pat.d`), polls queued jobs outbound, and spawns single-use pods.
 - **`ci-runner`:** Boots under `tini` and `ci-pod-init` with lazy inner `dockerd`, read-only tool seed overlays, and one-way `.git` seeds. Each pod runs one job with a single-use JIT token and exits.
-- **`ci-egress`:** Filters all pod HTTP and HTTPS traffic on port `3128` over per-pod `/29` bridges. It enforces IPv4-only egress and denies private, link-local, CGNAT, and loopback IP ranges.
+- **`ci-egress`:** Filters pod HTTP and HTTPS traffic on port `3128` over per-pod `/29` bridges in `allowlist` mode. It enforces IPv4-only egress and denies private, link-local, CGNAT, and loopback IP ranges.
+- **`cidirect0` (optional `direct` mode):** Connects pods directly to public WAN endpoints with public DNS (`1.1.1.1`, `8.8.8.8`) and no `HTTP_PROXY`, while host iptables block local host, LAN, CGNAT, and metadata ranges.
 - **`ci-registry`:** Serves a `registry:2` pull-through cache on port `5000` through `ci-egress` to accelerate container pulls inside jobs.
 
 ## Architecture
@@ -36,6 +37,21 @@ flowchart LR
 6. Run `ci-gate status` and `ci-gate doctor` to verify daemon readiness.
 
 On macOS (`darwin`), `ci-gate unlock --stdin` forwards stdin into the Lima VM via `limactl shell`. On native Linux or VPS hosts using [`pin-vault`](https://github.com/hanzhad/pin-vault), pass `--unwrap` with `PIN_VAULT_WRAP` set.
+
+## Dual Egress Modes (`allowlist` and `direct`)
+
+Configure pod egress globally with `egress_mode` (default `allowlist`) and override per repository with `repo_egress_modes` in `config.yaml`:
+
+```yaml
+egress_mode: allowlist
+repo_egress_modes:
+  acme/e2e-app: direct
+```
+
+- **`allowlist` (default):** Routes HTTP/HTTPS through `ci-egress:3128` on isolated per-pod `/29` bridges, runs a local `dnsmasq` NXDOMAIN sinkhole (`127.0.0.1`), and exports `HTTP_PROXY`/`HTTPS_PROXY` plus `CI_GATE_EGRESS_MODE=allowlist`.
+- **`direct`:** Attaches pods to `cidirect0`, omits `HTTP_PROXY`/`HTTPS_PROXY`, writes public DNS (`1.1.1.1`, `8.8.8.8`) to `/etc/resolv.conf`, and exports `CI_GATE_EGRESS_MODE=direct`. The daemon fails closed if the `cidirect0` bridge or firewall rules are missing.
+
+See [Architecture (v2)](docs/architecture.md) for the 3-layer `direct` security boundary and [Operations Runbook (v2)](docs/operations.md) for the Troubleshooting & AI Agent Guide.
 
 ## Host Runtime Profiles
 

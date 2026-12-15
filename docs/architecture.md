@@ -13,10 +13,11 @@ Each runner pod starts with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/
 
 1. `ci-pod-init` validates `JITCONFIG` and `CI_RUNTIME_PROFILE` (`kata-dragonball`, `kata-vz`, or `sysbox`).
 2. It prepares the ephemeral disk, read-only seed overlays, and cgroup v2 hierarchy according to the active runtime profile.
-3. It writes `/etc/docker/daemon.json`, `/etc/apt/apt.conf.d/99proxy`, `/etc/sudoers.d/ci-proxy`, and `/home/runner/.docker/config.json`.
-4. It starts a local `dnsmasq` NXDOMAIN resolver on `127.0.0.1` and rewrites `/etc/resolv.conf` so pods resolve external hosts only through `ci-egress`.
-5. It opens `LazyDockerProxy` on `/var/run/docker.sock` (`0660`, `root:runner`), starting inner `dockerd` on `/run/docker-internal/docker.sock` on first socket access.
-6. It copies the one-way `.git` seed (when present) into `/home/runner/actions-runner/_work/<repo>/<repo>/.git` and runs `Runner.Listener` as UID/GID `1001`.
+3. In `allowlist` mode, it writes proxy settings to `/etc/docker/daemon.json`, `/etc/apt/apt.conf.d/99proxy`, `/etc/sudoers.d/ci-proxy`, and `/home/runner/.docker/config.json`. In `direct` mode, it omits all proxy configs and proxy environment variables.
+4. In `allowlist` mode, it starts a local `dnsmasq` NXDOMAIN sinkhole on `127.0.0.1` and writes `nameserver 127.0.0.1` to `/etc/resolv.conf`. In `direct` mode, it skips `dnsmasq` and writes public DNS (`1.1.1.1`, `8.8.8.8`) to `/etc/resolv.conf`.
+5. It logs a startup diagnostic banner to stderr and exports `CI_GATE_EGRESS_MODE=allowlist|direct` to the runner job environment.
+6. It opens `LazyDockerProxy` on `/var/run/docker.sock` (`0660`, `root:runner`), starting inner `dockerd` on `/run/docker-internal/docker.sock` on first socket access.
+7. It copies the one-way `.git` seed (when present) into `/home/runner/actions-runner/_work/<repo>/<repo>/.git` and runs `Runner.Listener` as UID/GID `1001`.
 
 ## Runtime Profiles
 
@@ -26,11 +27,24 @@ Each runner pod starts with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/
 | `kata-vz` | `io.containerd.kata.v2` | Same Kata prep inside a Lima `vz` Linux VM on Apple M3/M4 | Same Kata flags inside the Linux guest |
 | `sysbox` | `sysbox-runc` | Skips `PrepareKataFS` and ext4 loopback, creates `/mnt/ephemeral`, retries overlayfs with `userxattr` or falls back to `cp -a`, tolerates read-only `cgroup.subtree_control` in root cgroup namespace | Omits `--cap-add=ALL`, seccomp/apparmor unconfined, and `--device-cgroup-rule`; keeps `--sysctl net.ipv4.ip_forward=1` |
 
-## Outbound-Only Networking and Firewall (`CI-GATE-INPUT` + `DOCKER-USER`)
+## Dual Egress Modes and Firewall (`CI-GATE-INPUT` + `DOCKER-USER`)
 
-The daemon allocates an isolated `/29` Docker bridge (`cipod-<hex8>`) for each pod and attaches `ci-egress` to both `ciegress0` and that bridge.
+`ci-gate` supports two egress modes configured via `egress_mode` (default `allowlist`) and per-repo `repo_egress_modes`.
 
-- **Egress proxy (`ci-egress`):** Allows only ports `80` and `443` and resolves targets to IPv4. It rejects IPv6 (`::/0`), private, loopback, link-local, CGNAT, and reserved CIDRs, and `X-Upstream-Https-Proxy`.
+### `direct` Mode: 3-Layer Security Boundary (`cidirect0`)
+
+When a repository uses `egress_mode: direct`, the daemon verifies `cidirect0` and active IPv4/IPv6 firewall rules before spawning (fail-closed). It attaches the pod to `cidirect0`, sets `EGRESS_MODE=direct`, and omits proxy variables. `ci-gate-firewall.service` enforces three isolation layers on `cidirect0`:
+
+1. **Host `LOCAL` block:** `CI-GATE-INPUT` drops new packets from `cidirect0` (accepting only `ESTABLISHED,RELATED`), and `DOCKER-USER` drops `-m addrtype --dst-type LOCAL` for IPv4 and IPv6.
+2. **WAN-only forwarding:** `DOCKER-USER` allows forwarding from `cidirect0` only out of the detected default WAN interface (`DEFAULT_WAN_IF` / `DEFAULT_WAN_IF6`) and drops all other destinations (fail-closed if unset).
+3. **IANA private, CGNAT, and metadata drop:** `DOCKER-USER` drops non-routable IPv4 CIDRs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `127.0.0.0/8`, `224.0.0.0/4`) and IPv6 CIDRs (`fc00::/7`, `fe80::/10`, `::1/128`, `ff00::/8`).
+
+### `allowlist` Mode: Adds Proxy Allowlist and DNS Exfiltration Defense
+
+In `allowlist` mode, the daemon allocates an isolated `/29` Docker bridge (`cipod-<hex8>`) per pod, attaches `ci-egress`, and passes `EGRESS_MODE=allowlist` with `CI_EGRESS_PROXY`.
+
+- **Egress proxy (`ci-egress`):** Allows only ports `80` and `443` and resolves targets to IPv4. It rejects IPv6 (`::/0`), private, loopback, link-local, CGNAT, and reserved CIDRs, and `X-Upstream-Https-Proxy`. On policy blocks, it returns `403 Forbidden` with header `X-CI-Egress-Block: allowlist` and an actionable body naming `host=<host>`.
+- **DNS exfiltration defense:** `ci-pod-init` runs a local `dnsmasq` NXDOMAIN sinkhole on `127.0.0.1` so pods cannot exfiltrate data over raw UDP/TCP DNS queries.
 - **Host firewall (`ci-gate-firewall.service`):** Installs `CI-GATE-INPUT` on `INPUT` to drop packets from `cipod-+` and accept only established replies on `ciegress0`. It also installs `DOCKER-USER` on `FORWARD` using `xt_physdev` (`--physdev-is-bridged`) so intra-bridge traffic reaches `ci-egress` while cross-bridge and IPv6 pod forwarding drop.
 - **No inbound ports:** Both `ci-gate` and `ci-runner` dial GitHub outward over HTTPS, so no public IP or tunnel is required.
 
