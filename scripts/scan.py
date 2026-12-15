@@ -20,7 +20,7 @@ import sys
 # Highest issue or pull request number that exists in this repository.
 # A bare reference above it points somewhere else.
 MAX_PUBLIC_ISSUE = 99
-OWN_REPO = "hanzhad/docker-ci-gate"
+OWN_REPO = "hanzhad/self-hosted-ci-runners"
 
 GENERIC_HOME_NAMES = {"node", "user", "runner"}
 ALLOWED_EMAILS = {"noreply@github.com", "noreply@anthropic.com"}
