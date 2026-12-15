@@ -91,8 +91,13 @@ func Run(ctx context.Context, cfg PodConfig) error {
 		return fmt.Errorf("write proxy configs: %w", err)
 	}
 
-	stopDNS := startLocalNXDomainDNS(ctx)
+	stopDNS, err := configurePodDNS(ctx, cfg, "/etc/resolv.conf", startLocalNXDomainDNS)
+	if err != nil {
+		return fmt.Errorf("configure pod DNS: %w", err)
+	}
 	defer stopDNS()
+
+	fmt.Fprint(os.Stderr, StartupBanner(cfg))
 
 	proxy := &LazyDockerProxy{
 		PublicSock:   cfg.DockerPublicSock,
@@ -126,7 +131,7 @@ func WriteProxyConfigs(cfg PodConfig) error {
 		return err
 	}
 
-	if cfg.EgressProxy != "" {
+	if !cfg.isDirectEgress() && cfg.EgressProxy != "" {
 		if err := os.MkdirAll("/etc/apt/apt.conf.d", 0o755); err != nil {
 			return err
 		}
@@ -155,9 +160,35 @@ func WriteProxyConfigs(cfg PodConfig) error {
 	return nil
 }
 
+func configurePodDNS(
+	ctx context.Context,
+	cfg PodConfig,
+	resolvPath string,
+	startDNS func(context.Context) func(),
+) (func(), error) {
+	if cfg.isDirectEgress() {
+		if err := os.WriteFile(resolvPath, []byte("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return func() {}, nil
+	}
+	if startDNS == nil {
+		startDNS = startLocalNXDomainDNS
+	}
+	stop := startDNS(ctx)
+	if stop == nil {
+		return func() {}, nil
+	}
+	if err := os.WriteFile(resolvPath, []byte("nameserver 127.0.0.1\n"), 0o644); err != nil {
+		stop()
+		return nil, err
+	}
+	return stop, nil
+}
+
 func startLocalNXDomainDNS(ctx context.Context) func() {
 	if _, err := exec.LookPath("dnsmasq"); err != nil {
-		return func() {}
+		return nil
 	}
 	cmd := exec.CommandContext(ctx, "dnsmasq",
 		"--no-resolv",
@@ -167,9 +198,8 @@ func startLocalNXDomainDNS(ctx context.Context) func() {
 		"--keep-in-foreground",
 	)
 	if err := cmd.Start(); err != nil {
-		return func() {}
+		return nil
 	}
-	_ = os.WriteFile("/etc/resolv.conf", []byte("nameserver 127.0.0.1\n"), 0o644)
 	return func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Signal(syscall.SIGTERM)
@@ -207,20 +237,7 @@ func runRunnerListener(ctx context.Context, cfg PodConfig) error {
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = RunnerCredential(cfg.RunnerUID, cfg.RunnerGID)
 
-	env := make([]string, 0, len(os.Environ())+12)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "JITCONFIG=") {
-			continue
-		}
-		env = append(env, kv)
-	}
-	env = append(env,
-		"HOME="+cfg.RunnerHome,
-		"USER=runner",
-		"DOCKER_HOST=unix://"+cfg.DockerPublicSock,
-	)
-	env = append(env, ProxyEnv(cfg)...)
-	cmd.Env = env
+	cmd.Env = RunnerEnv(cfg, os.Environ())
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start Runner.Listener: %w", err)

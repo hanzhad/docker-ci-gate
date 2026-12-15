@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1261,4 +1262,320 @@ func TestDaemonRuntimeProfileDefaultsAndRunOncePropagation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCLIDockerClientBuildRunArgsEgressMode(t *testing.T) {
+	cli := NewCLIDockerClient()
+	hasArgPair := func(args []string, flag, value string) bool {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == flag && args[i+1] == value {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("direct mode attaches cidirect0 and omits proxy envs", func(t *testing.T) {
+		args, err := cli.BuildRunArgs(RunPodSpec{
+			Name:           "box-org-app-direct01",
+			RuntimeProfile: config.RuntimeKataDragonball,
+			JITConfig:      "jit-secret",
+			Repo:           "org/app",
+			JobID:          101,
+			SlotClass:      config.SlotLittle,
+			CPUs:           2,
+			MemoryMiB:      2048,
+			EgressMode:     config.EgressModeDirect,
+			EgressProxy:    "http://10.249.0.2:3128",
+		})
+		if err != nil {
+			t.Fatalf("BuildRunArgs(direct) error = %v", err)
+		}
+		if !hasArgPair(args, "--network", "cidirect0") {
+			t.Fatalf("direct mode missing --network cidirect0 in %v", args)
+		}
+		if !hasArgPair(args, "--env", "EGRESS_MODE=direct") {
+			t.Fatalf("direct mode missing --env EGRESS_MODE=direct in %v", args)
+		}
+		for _, a := range args {
+			for _, forbidden := range []string{"CI_EGRESS_PROXY=", "HTTP_PROXY=", "HTTPS_PROXY=", "http_proxy=", "https_proxy="} {
+				if strings.HasPrefix(a, forbidden) {
+					t.Fatalf("direct mode must omit %s, got %q in %v", forbidden, a, args)
+				}
+			}
+		}
+	})
+
+	t.Run("allowlist mode preserves network, proxy, and EGRESS_MODE=allowlist", func(t *testing.T) {
+		args, err := cli.BuildRunArgs(RunPodSpec{
+			Name:           "box-org-app-allow01",
+			RuntimeProfile: config.RuntimeKataDragonball,
+			JITConfig:      "jit-secret",
+			Repo:           "org/app",
+			JobID:          102,
+			SlotClass:      config.SlotLittle,
+			CPUs:           2,
+			MemoryMiB:      2048,
+			Network:        "ciegress0",
+			EgressMode:     config.EgressModeAllowlist,
+			EgressProxy:    "http://10.249.0.2:3128",
+		})
+		if err != nil {
+			t.Fatalf("BuildRunArgs(allowlist) error = %v", err)
+		}
+		if !hasArgPair(args, "--network", "ciegress0") {
+			t.Fatalf("allowlist mode missing --network ciegress0 in %v", args)
+		}
+		if !hasArgPair(args, "--env", "CI_EGRESS_PROXY=http://10.249.0.2:3128") {
+			t.Fatalf("allowlist mode missing CI_EGRESS_PROXY in %v", args)
+		}
+		if !hasArgPair(args, "--env", "EGRESS_MODE=allowlist") {
+			t.Fatalf("allowlist mode missing EGRESS_MODE=allowlist in %v", args)
+		}
+	})
+}
+
+func TestCheckDirectEgressReady(t *testing.T) {
+	validIPv4Input := strings.Join([]string{
+		"-N CI-GATE-INPUT",
+		"-A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+		"-A CI-GATE-INPUT -i cidirect0 -j DROP",
+		"-A CI-GATE-INPUT -j RETURN",
+	}, "\n")
+	validIPv4User := strings.Join([]string{
+		"-N DOCKER-USER",
+		"-A DOCKER-USER -i cidirect0 -m addrtype --dst-type LOCAL -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d 10.0.0.0/8 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d 172.16.0.0/12 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d 192.168.0.0/16 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d 100.64.0.0/10 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d 169.254.0.0/16 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d 127.0.0.0/8 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d 224.0.0.0/4 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -o eth0 -j RETURN",
+		"-A DOCKER-USER -i cidirect0 -j DROP",
+		"-A DOCKER-USER -j RETURN",
+	}, "\n")
+	validIPv6Input := strings.Join([]string{
+		"-N CI-GATE-INPUT",
+		"-A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+		"-A CI-GATE-INPUT -i cidirect0 -j DROP",
+		"-A CI-GATE-INPUT -j RETURN",
+	}, "\n")
+	validIPv6User := strings.Join([]string{
+		"-N DOCKER-USER",
+		"-A DOCKER-USER -i cidirect0 -m addrtype --dst-type LOCAL -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d fc00::/7 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d fe80::/10 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d ::1/128 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -d ff00::/8 -j DROP",
+		"-A DOCKER-USER -i cidirect0 -o eth0 -j RETURN",
+		"-A DOCKER-USER -i cidirect0 -j DROP",
+		"-A DOCKER-USER -j RETURN",
+	}, "\n")
+
+	makeRunner := func(netErr error, v4In, v4User, v6In, v6User string) CommandRunner {
+		return func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "docker" && slices.Contains(args, "network") && slices.Contains(args, "inspect") {
+				if netErr != nil {
+					return []byte("Error: No such network: cidirect0"), netErr
+				}
+				return []byte("cidirect0\n"), nil
+			}
+			if name == "iptables" && slices.Contains(args, "CI-GATE-INPUT") {
+				return []byte(v4In), nil
+			}
+			if name == "iptables" && slices.Contains(args, "DOCKER-USER") {
+				return []byte(v4User), nil
+			}
+			if name == "ip6tables" && slices.Contains(args, "CI-GATE-INPUT") {
+				return []byte(v6In), nil
+			}
+			if name == "ip6tables" && slices.Contains(args, "DOCKER-USER") {
+				return []byte(v6User), nil
+			}
+			return nil, fmt.Errorf("unexpected command: %s %v", name, args)
+		}
+	}
+
+	t.Run("succeeds when cidirect0 network and IPv4/IPv6 firewall rules exist", func(t *testing.T) {
+		err := CheckDirectEgressReady(context.Background(), makeRunner(nil, validIPv4Input, validIPv4User, validIPv6Input, validIPv6User))
+		if err != nil {
+			t.Fatalf("CheckDirectEgressReady() unexpected error = %v", err)
+		}
+	})
+
+	t.Run("fails closed when cidirect0 docker network is missing", func(t *testing.T) {
+		err := CheckDirectEgressReady(context.Background(), makeRunner(errors.New("not found"), validIPv4Input, validIPv4User, validIPv6Input, validIPv6User))
+		if err == nil {
+			t.Fatalf("expected error when cidirect0 network is missing")
+		}
+		if !strings.Contains(err.Error(), "cidirect0") || !strings.Contains(err.Error(), "ci-gate setup --install-firewall") {
+			t.Fatalf("error = %q, want actionable mention of cidirect0 and ci-gate setup --install-firewall", err.Error())
+		}
+	})
+
+	t.Run("fails closed when IPv4 firewall rules are missing", func(t *testing.T) {
+		err := CheckDirectEgressReady(context.Background(), makeRunner(nil, validIPv4Input, "-N DOCKER-USER\n", validIPv6Input, validIPv6User))
+		if err == nil {
+			t.Fatalf("expected error when IPv4 DOCKER-USER rules are missing")
+		}
+		if !strings.Contains(err.Error(), "cidirect0") || !strings.Contains(err.Error(), "ci-gate setup --install-firewall") {
+			t.Fatalf("error = %q, want actionable mention of cidirect0 and ci-gate setup --install-firewall", err.Error())
+		}
+	})
+
+	t.Run("fails closed when IPv6 firewall rules are missing", func(t *testing.T) {
+		err := CheckDirectEgressReady(context.Background(), makeRunner(nil, validIPv4Input, validIPv4User, "-N CI-GATE-INPUT\n", validIPv6User))
+		if err == nil {
+			t.Fatalf("expected error when IPv6 CI-GATE-INPUT rules are missing")
+		}
+		if !strings.Contains(err.Error(), "cidirect0") || !strings.Contains(err.Error(), "ci-gate setup --install-firewall") {
+			t.Fatalf("error = %q, want actionable mention of cidirect0 and ci-gate setup --install-firewall", err.Error())
+		}
+	})
+}
+
+func TestDaemonRunOnceDirectEgressGating(t *testing.T) {
+	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("direct repo fails closed without spawning when checker fails", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.RepoEgressModes = map[string]config.EgressMode{
+			"org/app": config.EgressModeDirect,
+		}
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{{ID: 50, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+		fg.jobs[50] = []forge.WorkflowJob{{
+			ID: 501, RunID: 50, Repo: "org/app", Name: "e2e", Status: "queued",
+			Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0,
+		}}
+		dk := &fakeDocker{}
+		planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "d1e2f3a4" }))
+		checkerCalls := 0
+		var logs []string
+
+		d, err := NewDaemon(
+			cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+			WithPlanner(planner),
+			WithLogger(func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			}),
+			WithDirectEgressChecker(func(context.Context) error {
+				checkerCalls++
+				return errors.New("cidirect0 firewall rules missing; run ci-gate setup --install-firewall")
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if checkerCalls != 1 {
+			t.Fatalf("direct checker calls = %d, want 1", checkerCalls)
+		}
+		if len(dk.runCalls) != 0 {
+			t.Fatalf("expected 0 RunPod calls on failed direct check, got %d", len(dk.runCalls))
+		}
+		if _, exists := planner.State.Issued[501]; exists {
+			t.Fatalf("expected Issued[501] to be cleared when direct check fails")
+		}
+		joinedLogs := strings.Join(logs, "\n")
+		if !strings.Contains(joinedLogs, "cidirect0") || !strings.Contains(joinedLogs, "ci-gate setup --install-firewall") {
+			t.Fatalf("expected actionable direct-egress error in logs, got %v", logs)
+		}
+	})
+
+	t.Run("direct repo spawns on cidirect0 with empty EgressProxy when checker passes", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.RepoEgressModes = map[string]config.EgressMode{
+			"org/app": config.EgressModeDirect,
+		}
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{{ID: 51, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+		fg.jobs[51] = []forge.WorkflowJob{{
+			ID: 502, RunID: 51, Repo: "org/app", Name: "e2e", Status: "queued",
+			Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0,
+		}}
+		dk := &fakeDocker{}
+		podNet := &fakePodNetwork{}
+		checkerCalls := 0
+
+		d, err := NewDaemon(
+			cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+			WithPodNetwork(podNet),
+			WithDirectEgressChecker(func(context.Context) error {
+				checkerCalls++
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if checkerCalls != 1 {
+			t.Fatalf("direct checker calls = %d, want 1", checkerCalls)
+		}
+		if len(dk.runCalls) != 1 {
+			t.Fatalf("expected 1 RunPod call, got %d", len(dk.runCalls))
+		}
+		spec := dk.runCalls[0]
+		if spec.EgressMode != config.EgressModeDirect {
+			t.Fatalf("RunPodSpec.EgressMode = %q, want direct", spec.EgressMode)
+		}
+		if spec.Network != "cidirect0" {
+			t.Fatalf("RunPodSpec.Network = %q, want cidirect0", spec.Network)
+		}
+		if spec.EgressProxy != "" {
+			t.Fatalf("RunPodSpec.EgressProxy = %q, want empty in direct mode", spec.EgressProxy)
+		}
+		if len(podNet.allocateCalls) != 0 {
+			t.Fatalf("direct mode should not allocate allowlist per-pod network, got %v", podNet.allocateCalls)
+		}
+	})
+
+	t.Run("allowlist repo spawns with EgressMode=allowlist without calling direct checker", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.EgressMode = config.EgressModeAllowlist
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{{ID: 52, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+		fg.jobs[52] = []forge.WorkflowJob{{
+			ID: 503, RunID: 52, Repo: "org/app", Name: "unit", Status: "queued",
+			Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0,
+		}}
+		dk := &fakeDocker{}
+		checkerCalls := 0
+
+		d, err := NewDaemon(
+			cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+			WithDirectEgressChecker(func(context.Context) error {
+				checkerCalls++
+				return errors.New("direct checker must not run for allowlist repo")
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if checkerCalls != 0 {
+			t.Fatalf("direct checker calls = %d, want 0 for allowlist repo", checkerCalls)
+		}
+		if len(dk.runCalls) != 1 {
+			t.Fatalf("expected 1 RunPod call, got %d", len(dk.runCalls))
+		}
+		if dk.runCalls[0].EgressMode != config.EgressModeAllowlist {
+			t.Fatalf("RunPodSpec.EgressMode = %q, want allowlist", dk.runCalls[0].EgressMode)
+		}
+	})
 }

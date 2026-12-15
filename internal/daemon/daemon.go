@@ -13,6 +13,7 @@ import (
 	"github.com/hanzhad/docker-ci-gate/internal/auth"
 	"github.com/hanzhad/docker-ci-gate/internal/config"
 	"github.com/hanzhad/docker-ci-gate/internal/forge"
+	"github.com/hanzhad/docker-ci-gate/internal/network"
 	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
 )
 
@@ -117,6 +118,15 @@ func WithRegistryCacheCap(capper RegistryCacheCapper, interval time.Duration) Op
 	}
 }
 
+// WithDirectEgressChecker overrides the fail-closed cidirect0 readiness check.
+func WithDirectEgressChecker(fn func(context.Context) error) Option {
+	return func(d *Daemon) {
+		if fn != nil {
+			d.directEgressCheck = fn
+		}
+	}
+}
+
 // Daemon coordinates forge polling, pure scheduling, container lifecycle,
 // pause persistence, and StatusSnapshot publication.
 type Daemon struct {
@@ -137,6 +147,7 @@ type Daemon struct {
 	registryCache        RegistryCacheCapper
 	registryCapInterval  time.Duration
 	lastRegistryCapCheck time.Time
+	directEgressCheck    func(context.Context) error
 
 	tickMu sync.Mutex
 	mu     sync.RWMutex
@@ -172,6 +183,9 @@ func NewDaemon(
 		runnerImage:         DefaultRunnerImage,
 		runtimeProfile:      cfg.EffectiveRuntimeProfile(),
 		registryCapInterval: DefaultRegistryCapInterval,
+		directEgressCheck: func(ctx context.Context) error {
+			return CheckDirectEgressReady(ctx, defaultCommandRunner)
+		},
 	}
 	for _, opt := range opts {
 		opt(d)
@@ -490,6 +504,15 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			break
 		}
 
+		egressMode := d.cfg.EffectiveEgressMode(sp.Repo)
+		if egressMode == config.EgressModeDirect {
+			if checkErr := d.directEgressCheck(ctx); checkErr != nil {
+				d.planner.ClearIssued(sp.JobID)
+				d.logf("%s: direct egress check failed for job %d (rolled back issued): %v", sp.Repo, sp.JobID, checkErr)
+				continue
+			}
+		}
+
 		jit, jitErr := d.forge.CreateJITConfig(ctx, sp.Repo, sp.RunnerName, sp.JobLabels)
 		if jitErr != nil {
 			d.planner.ClearIssued(sp.JobID)
@@ -512,20 +535,23 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			Name:           sp.RunnerName,
 			Image:          d.runnerImage,
 			RuntimeProfile: d.runtimeProfile,
-			JITConfig:   jit,
-			Repo:        sp.Repo,
-			JobID:       sp.JobID,
-			RunnerID:    sp.RunnerName,
-			SlotClass:   sp.SlotClass,
-			JobClass:    sp.JobClass,
-			CPUs:        sp.CPUs,
-			MemoryMiB:   sp.MemoryMiB,
-			AutoRemove:  false,
-			StopTimeout: DefaultStopTimeoutSeconds,
+			JITConfig:      jit,
+			Repo:           sp.Repo,
+			JobID:          sp.JobID,
+			RunnerID:       sp.RunnerName,
+			SlotClass:      sp.SlotClass,
+			JobClass:       sp.JobClass,
+			CPUs:           sp.CPUs,
+			MemoryMiB:      sp.MemoryMiB,
+			AutoRemove:     false,
+			StopTimeout:    DefaultStopTimeoutSeconds,
+			EgressMode:     egressMode,
 		}
 
 		var allocatedNet string
-		if d.podNet != nil {
+		if egressMode == config.EgressModeDirect {
+			spec.Network = network.DirectBridgeName
+		} else if d.podNet != nil {
 			netAlloc, netErr := d.podNet.Allocate(ctx, sp.RunnerName)
 			if netErr != nil {
 				d.planner.ClearIssued(sp.JobID)

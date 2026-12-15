@@ -66,6 +66,10 @@ networks:
     driver: bridge
     driver_opts:
       com.docker.network.bridge.name: ciegress0
+  cidirect0:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: cidirect0
 
 volumes:
   ci-registry-data:

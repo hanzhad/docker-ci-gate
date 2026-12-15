@@ -2,6 +2,7 @@ package egress
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -119,5 +120,162 @@ func TestRegistryReadOnlyProxyAllowsGetHeadAndRejectsPush(t *testing.T) {
 	h.ServeHTTP(rrOther, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rrOther.Code != http.StatusNotFound {
 		t.Fatalf("GET /metrics got %d, want 404", rrOther.Code)
+	}
+}
+
+func TestProxyAllowlist403Diagnostics(t *testing.T) {
+	p, err := NewProxy(Config{
+		AllowedPorts: []int{80, 443},
+		LookupIPv4: func(_ context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "tailscale.example":
+				return []netip.Addr{netip.MustParseAddr("100.64.0.1")}, nil
+			default:
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		method   string
+		target   string
+		host     string
+		wantHost string
+	}{
+		{
+			name:     "CONNECT disallowed port 22",
+			method:   http.MethodConnect,
+			target:   "http://example.com:22",
+			host:     "example.com:22",
+			wantHost: "example.com",
+		},
+		{
+			name:     "GET disallowed port 5432",
+			method:   http.MethodGet,
+			target:   "http://blocked.example:5432/",
+			wantHost: "blocked.example",
+		},
+		{
+			name:     "CONNECT denied IP",
+			method:   http.MethodConnect,
+			target:   "http://tailscale.example:443",
+			host:     "tailscale.example:443",
+			wantHost: "tailscale.example",
+		},
+		{
+			name:     "GET denied IP",
+			method:   http.MethodGet,
+			target:   "http://tailscale.example/",
+			wantHost: "tailscale.example",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			rr := httptest.NewRecorder()
+			p.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 (body=%q)", rr.Code, rr.Body.String())
+			}
+			if got := rr.Header().Get("X-CI-Egress-Block"); got != "allowlist" {
+				t.Fatalf("X-CI-Egress-Block = %q, want %q", got, "allowlist")
+			}
+			wantMsg := "blocked by ci-egress allowlist (host=" + tc.wantHost + "); add host to allowlist or switch repo to egress_mode: direct in config.yaml"
+			if !strings.Contains(rr.Body.String(), wantMsg) {
+				t.Fatalf("body = %q, want substring %q", rr.Body.String(), wantMsg)
+			}
+		})
+	}
+}
+
+func TestProxyTransportErrorsDoNotEmitAllowlistBlock(t *testing.T) {
+	p, err := NewProxy(Config{
+		AllowedPorts: []int{80, 443},
+		LookupIPv4: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "nxdomain.example" {
+				return nil, errors.New("dns lookup failed")
+			}
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		method    string
+		target    string
+		host      string
+		cancelCtx bool
+		wantText  string
+	}{
+		{
+			name:     "CONNECT DNS lookup error",
+			method:   http.MethodConnect,
+			target:   "http://nxdomain.example:443",
+			host:     "nxdomain.example:443",
+			wantText: "dns lookup failed",
+		},
+		{
+			name:     "GET DNS lookup error",
+			method:   http.MethodGet,
+			target:   "http://nxdomain.example/",
+			wantText: "dns lookup failed",
+		},
+		{
+			name:      "CONNECT dial failure",
+			method:    http.MethodConnect,
+			target:    "http://up.example:443",
+			host:      "up.example:443",
+			cancelCtx: true,
+			wantText:  "canceled",
+		},
+		{
+			name:      "GET dial failure",
+			method:    http.MethodGet,
+			target:    "http://up.example/",
+			cancelCtx: true,
+			wantText:  "canceled",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.cancelCtx {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			req := httptest.NewRequest(tc.method, tc.target, nil).WithContext(ctx)
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			rr := httptest.NewRecorder()
+			p.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502 (body=%q)", rr.Code, rr.Body.String())
+			}
+			if got := rr.Header().Get("X-CI-Egress-Block"); got != "" {
+				t.Fatalf("X-CI-Egress-Block = %q, want empty on non-policy error", got)
+			}
+			if strings.Contains(rr.Body.String(), "blocked by ci-egress allowlist") {
+				t.Fatalf("body = %q, must not emit allowlist block message on transport/DNS error", rr.Body.String())
+			}
+			if !strings.Contains(rr.Body.String(), tc.wantText) {
+				t.Fatalf("body = %q, want substring %q", rr.Body.String(), tc.wantText)
+			}
+		})
 	}
 }

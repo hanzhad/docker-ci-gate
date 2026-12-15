@@ -9,6 +9,11 @@ import (
 )
 
 const (
+	// EgressModeAllowlist routes pod traffic through ci-egress and local NXDOMAIN DNS.
+	EgressModeAllowlist = "allowlist"
+	// EgressModeDirect routes pod traffic directly over cidirect0 with public DNS.
+	EgressModeDirect = "direct"
+
 	// DefaultNoProxy bypasses the egress proxy for loopback and pod/inner-docker CIDRs.
 	DefaultNoProxy = "localhost,127.0.0.1,::1,.localhost,10.249.0.0/16,10.250.0.0/16"
 
@@ -29,6 +34,7 @@ const (
 // PodConfig holds runtime settings for ci-pod-init inside a runner pod.
 type PodConfig struct {
 	RuntimeProfile    string
+	EgressMode        string
 	EgressProxy       string
 	RegistryMirror    string
 	NoProxy           string
@@ -71,8 +77,10 @@ func ConfigFromEnv(getenv func(string) string) PodConfig {
 	if runtimeProfile == "" {
 		runtimeProfile = "kata-dragonball"
 	}
+	egressMode := normalizeEgressMode(getenv("EGRESS_MODE"))
 	return PodConfig{
 		RuntimeProfile:    runtimeProfile,
+		EgressMode:        egressMode,
 		EgressProxy:       strings.TrimSpace(getenv("CI_EGRESS_PROXY")),
 		RegistryMirror:    strings.TrimSpace(getenv("CI_REGISTRY_MIRROR")),
 		NoProxy:           noProxy,
@@ -103,9 +111,32 @@ func (c PodConfig) DockerInternalSock() string {
 	return filepath.Join(dir, "docker.sock")
 }
 
+func normalizeEgressMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), EgressModeDirect) {
+		return EgressModeDirect
+	}
+	return EgressModeAllowlist
+}
+
+func (c PodConfig) effectiveEgressMode() string {
+	return normalizeEgressMode(c.EgressMode)
+}
+
+func (c PodConfig) isDirectEgress() bool {
+	return c.effectiveEgressMode() == EgressModeDirect
+}
+
+// StartupBanner returns a concise startup diagnostic banner for the active egress mode.
+func StartupBanner(cfg PodConfig) string {
+	if cfg.isDirectEgress() {
+		return "ci-pod-init: egress_mode=direct (CI_GATE_EGRESS_MODE=direct); direct WAN egress via cidirect0 with public DNS and no HTTP proxy.\n"
+	}
+	return "ci-pod-init: egress_mode=allowlist (CI_GATE_EGRESS_MODE=allowlist); DNS sinkhole and HTTP_PROXY active. For ssh-keyscan (port 22) failures, Playwright HTTP_PROXY timeouts on mocked domains, or 403 allowlist blocks, add the host or switch the repo to egress_mode: direct in config.yaml.\n"
+}
+
 // ProxyEnv returns proxy environment variables for the runner and child jobs.
 func ProxyEnv(cfg PodConfig) []string {
-	if cfg.EgressProxy == "" {
+	if cfg.isDirectEgress() || cfg.EgressProxy == "" {
 		return nil
 	}
 	noProxy := cfg.NoProxy
@@ -121,6 +152,39 @@ func ProxyEnv(cfg PodConfig) []string {
 		"no_proxy=" + noProxy,
 		"NODE_USE_ENV_PROXY=1",
 	}
+}
+
+func isProxyEnvKey(key string) bool {
+	switch key {
+	case "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY":
+		return true
+	default:
+		return false
+	}
+}
+
+// RunnerEnv builds the environment slice for Runner.Listener.
+// It strips JITCONFIG, exports CI_GATE_EGRESS_MODE, and omits all proxy variables in direct mode.
+func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
+	env := make([]string, 0, len(baseEnv)+12)
+	for _, kv := range baseEnv {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if key == "JITCONFIG" || key == "CI_GATE_EGRESS_MODE" || isProxyEnvKey(key) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+cfg.RunnerHome,
+		"USER=runner",
+		"DOCKER_HOST=unix://"+cfg.DockerPublicSock,
+		"CI_GATE_EGRESS_MODE="+cfg.effectiveEgressMode(),
+	)
+	env = append(env, ProxyEnv(cfg)...)
+	return env
 }
 
 type daemonAddrPool struct {
@@ -159,7 +223,7 @@ func RenderDockerDaemonJSON(cfg PodConfig) ([]byte, error) {
 			{Base: "10.250.128.0/17", Size: 24},
 		},
 	}
-	if cfg.EgressProxy != "" {
+	if !cfg.isDirectEgress() && cfg.EgressProxy != "" {
 		noProxy := cfg.NoProxy
 		if noProxy == "" {
 			noProxy = DefaultNoProxy
@@ -183,7 +247,7 @@ func RenderDockerDaemonJSON(cfg PodConfig) ([]byte, error) {
 // RenderDockerClientConfigJSON builds ~/.docker/config.json proxy settings for builds and containers.
 func RenderDockerClientConfigJSON(cfg PodConfig) ([]byte, error) {
 	doc := map[string]any{}
-	if cfg.EgressProxy != "" {
+	if !cfg.isDirectEgress() && cfg.EgressProxy != "" {
 		noProxy := cfg.NoProxy
 		if noProxy == "" {
 			noProxy = DefaultNoProxy
