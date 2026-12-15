@@ -43,13 +43,13 @@ type FirewallPrereqs struct {
 // unmanaged ufw/firewalld services, and missing xt_physdev kernel support.
 func ValidateFirewallPrereqs(p FirewallPrereqs) error {
 	if strings.EqualFold(strings.TrimSpace(p.DockerFirewallBackend), "nftables") {
-		return errors.New("Docker nftables firewall-backend is unsupported; configure iptables backend for DOCKER-USER/CI-GATE-INPUT")
+		return errors.New("Docker nftables firewall-backend is unsupported; configure iptables backend for DOCKER-USER/CI-RUNNERS-INPUT")
 	}
 	if p.UFWActive {
-		return errors.New("unmanaged ufw is active and conflicts with CI-GATE-INPUT/DOCKER-USER rules")
+		return errors.New("unmanaged ufw is active and conflicts with CI-RUNNERS-INPUT/DOCKER-USER rules")
 	}
 	if p.FirewalldActive {
-		return errors.New("unmanaged firewalld is active and conflicts with CI-GATE-INPUT/DOCKER-USER rules")
+		return errors.New("unmanaged firewalld is active and conflicts with CI-RUNNERS-INPUT/DOCKER-USER rules")
 	}
 	if !p.HasXTPhysdev {
 		return errors.New("kernel module xt_physdev is missing; required for cipod-+ bridged RETURN rule")
@@ -58,7 +58,7 @@ func ValidateFirewallPrereqs(p FirewallPrereqs) error {
 }
 
 // RenderFirewallScript returns the idempotent iptables/ip6tables setup script
-// executed by ci-gate-firewall.service.
+// executed by ci-runners-firewall.service.
 func RenderFirewallScript() string {
 	return `#!/usr/bin/env bash
 set -euo pipefail
@@ -67,27 +67,27 @@ set -euo pipefail
 DEFAULT_WAN_IF="$(ip -4 route show default 2>/dev/null | awk '/^default/ {for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}')"
 DEFAULT_WAN_IF6="$(ip -6 route show default 2>/dev/null | awk '/^default/ {for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}')"
 
-# IPv4 CI-GATE-INPUT
-iptables -N CI-GATE-INPUT 2>/dev/null || true
-iptables -F CI-GATE-INPUT
-iptables -A CI-GATE-INPUT -i cipod-+ -j DROP
-iptables -A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -A CI-GATE-INPUT -i ciegress0 -j DROP
-iptables -A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -A CI-GATE-INPUT -i cidirect0 -j DROP
-iptables -A CI-GATE-INPUT -j RETURN
-iptables -C INPUT -j CI-GATE-INPUT 2>/dev/null || iptables -I INPUT 1 -j CI-GATE-INPUT
+# IPv4 CI-RUNNERS-INPUT
+iptables -N CI-RUNNERS-INPUT 2>/dev/null || true
+iptables -F CI-RUNNERS-INPUT
+iptables -A CI-RUNNERS-INPUT -i cipod-+ -j DROP
+iptables -A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A CI-RUNNERS-INPUT -i ciegress0 -j DROP
+iptables -A CI-RUNNERS-INPUT -i cidirect0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A CI-RUNNERS-INPUT -i cidirect0 -j DROP
+iptables -A CI-RUNNERS-INPUT -j RETURN
+iptables -C INPUT -j CI-RUNNERS-INPUT 2>/dev/null || iptables -I INPUT 1 -j CI-RUNNERS-INPUT
 
-# IPv6 CI-GATE-INPUT
-ip6tables -N CI-GATE-INPUT 2>/dev/null || true
-ip6tables -F CI-GATE-INPUT
-ip6tables -A CI-GATE-INPUT -i cipod-+ -j DROP
-ip6tables -A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-ip6tables -A CI-GATE-INPUT -i ciegress0 -j DROP
-ip6tables -A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-ip6tables -A CI-GATE-INPUT -i cidirect0 -j DROP
-ip6tables -A CI-GATE-INPUT -j RETURN
-ip6tables -C INPUT -j CI-GATE-INPUT 2>/dev/null || ip6tables -I INPUT 1 -j CI-GATE-INPUT
+# IPv6 CI-RUNNERS-INPUT
+ip6tables -N CI-RUNNERS-INPUT 2>/dev/null || true
+ip6tables -F CI-RUNNERS-INPUT
+ip6tables -A CI-RUNNERS-INPUT -i cipod-+ -j DROP
+ip6tables -A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ip6tables -A CI-RUNNERS-INPUT -i ciegress0 -j DROP
+ip6tables -A CI-RUNNERS-INPUT -i cidirect0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ip6tables -A CI-RUNNERS-INPUT -i cidirect0 -j DROP
+ip6tables -A CI-RUNNERS-INPUT -j RETURN
+ip6tables -C INPUT -j CI-RUNNERS-INPUT 2>/dev/null || ip6tables -I INPUT 1 -j CI-RUNNERS-INPUT
 
 # IPv4 DOCKER-USER (allow intra-bridge pod<->ci-egress; allow cidirect0 only to WAN public IPs)
 iptables -N DOCKER-USER 2>/dev/null || true
@@ -129,13 +129,13 @@ ip6tables -C FORWARD -j DOCKER-USER 2>/dev/null || ip6tables -I FORWARD 1 -j DOC
 `
 }
 
-// RenderFirewallSystemdUnit returns the systemd unit for ci-gate-firewall.service.
+// RenderFirewallSystemdUnit returns the systemd unit for ci-runners-firewall.service.
 func RenderFirewallSystemdUnit(scriptPath string) string {
 	if strings.TrimSpace(scriptPath) == "" {
-		scriptPath = "/usr/local/sbin/ci-gate-firewall.sh"
+		scriptPath = "/usr/local/sbin/ci-runners-firewall.sh"
 	}
 	return fmt.Sprintf(`[Unit]
-Description=ci-gate pod isolation firewall rules (CI-GATE-INPUT and DOCKER-USER)
+Description=ci-runners pod isolation firewall rules (CI-RUNNERS-INPUT and DOCKER-USER)
 After=network-online.target docker.service
 Wants=docker.service
 
@@ -149,12 +149,12 @@ WantedBy=multi-user.target
 `, scriptPath)
 }
 
-// ValidateDirectFirewallRules verifies that active IPv4 and IPv6 CI-GATE-INPUT
+// ValidateDirectFirewallRules verifies that active IPv4 and IPv6 CI-RUNNERS-INPUT
 // and DOCKER-USER rule dumps enforce cidirect0 isolation.
 func ValidateDirectFirewallRules(ipv4Input, ipv4User, ipv6Input, ipv6User string) error {
 	var missing []string
 	if !hasDirectInputDrop(ipv4Input) {
-		missing = append(missing, "IPv4 CI-GATE-INPUT cidirect0 drop")
+		missing = append(missing, "IPv4 CI-RUNNERS-INPUT cidirect0 drop")
 	}
 	if !hasDirectLocalDrop(ipv4User) {
 		missing = append(missing, "IPv4 DOCKER-USER cidirect0 local-host drop")
@@ -168,7 +168,7 @@ func ValidateDirectFirewallRules(ipv4Input, ipv4User, ipv6Input, ipv6User string
 		missing = append(missing, "IPv4 DOCKER-USER cidirect0 fail-closed drop")
 	}
 	if !hasDirectInputDrop(ipv6Input) {
-		missing = append(missing, "IPv6 CI-GATE-INPUT cidirect0 drop")
+		missing = append(missing, "IPv6 CI-RUNNERS-INPUT cidirect0 drop")
 	}
 	if !hasDirectLocalDrop(ipv6User) {
 		missing = append(missing, "IPv6 DOCKER-USER cidirect0 local-host drop")
@@ -189,7 +189,7 @@ func ValidateDirectFirewallRules(ipv4Input, ipv4User, ipv6Input, ipv6User string
 
 func hasDirectInputDrop(rules string) bool {
 	for _, line := range strings.Split(rules, "\n") {
-		if hasRuleTokens(strings.Fields(line), "-A", "CI-GATE-INPUT", "-i", DirectBridgeName, "-j", "DROP") {
+		if hasRuleTokens(strings.Fields(line), "-A", "CI-RUNNERS-INPUT", "-i", DirectBridgeName, "-j", "DROP") {
 			return true
 		}
 	}

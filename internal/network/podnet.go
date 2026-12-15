@@ -12,7 +12,7 @@ import (
 
 const (
 	// LabelPodNet marks per-pod isolated Docker bridge networks for orphan sweeping.
-	LabelPodNet = "ci-gate.pod-net"
+	LabelPodNet = "ci-runners.pod-net"
 	// MaxPodSubnets is the number of /29 blocks inside 10.249.0.0/16 (65536 / 8).
 	MaxPodSubnets = 8192
 )
@@ -115,7 +115,7 @@ func parseSubnetIndex(subnet string) (uint16, bool) {
 	return uint16(idx), true
 }
 
-// Reconcile seeds inUse and byNetName from existing Docker ci-gate.pod-net=true networks.
+// Reconcile seeds inUse and byNetName from existing Docker ci-runners.pod-net=true networks.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	lsOut, err := m.runCmd(ctx, "docker",
 		"network", "ls",
@@ -286,7 +286,7 @@ func (m *Manager) RemovePodNet(ctx context.Context, netName, egressContainer str
 	return nil
 }
 
-// SweepOrphans disconnects egressContainer and removes any ci-gate.pod-net=true
+// SweepOrphans disconnects egressContainer and removes any ci-runners.pod-net=true
 // networks not present in activeNets.
 func (m *Manager) SweepOrphans(ctx context.Context, activeNets map[string]bool, egressContainer string) error {
 	out, err := m.runCmd(ctx, "docker",

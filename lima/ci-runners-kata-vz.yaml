@@ -1,4 +1,4 @@
-# Lima template for Apple M3/M4 macOS hosts running ci-gate with Kata Containers (vz).
+# Lima template for Apple M3/M4 macOS hosts running ci-runners with Kata Containers (vz).
 vmType: "vz"
 arch: "aarch64"
 nestedVirtualization: true
@@ -44,17 +44,17 @@ provision:
       }
       EOF
 
-      echo "xt_physdev" > /etc/modules-load.d/ci-gate.conf
+      echo "xt_physdev" > /etc/modules-load.d/ci-runners.conf
       modprobe xt_physdev || true
 
-      mkdir -p /run/gate
-      if ! grep -q " /run/gate " /etc/fstab; then
-        echo "tmpfs /run/gate tmpfs rw,nosuid,nodev,mode=0755 0 0" >> /etc/fstab
+      mkdir -p /run/ci-runners
+      if ! grep -q " /run/ci-runners " /etc/fstab; then
+        echo "tmpfs /run/ci-runners tmpfs rw,nosuid,nodev,mode=0755 0 0" >> /etc/fstab
       fi
-      mountpoint -q /run/gate || mount /run/gate
+      mountpoint -q /run/ci-runners || mount /run/ci-runners
 
       systemctl enable --now docker
 
-      if [ ! -x /usr/local/bin/ci-gate ]; then
-        echo "ci-gate: install Linux arm64 ci-gate binary to /usr/local/bin/ci-gate" >&2
+      if [ ! -x /usr/local/bin/ci-runners ]; then
+        echo "ci-runners: install Linux arm64 ci-runners binary to /usr/local/bin/ci-runners" >&2
       fi

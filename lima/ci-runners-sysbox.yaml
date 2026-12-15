@@ -1,4 +1,4 @@
-# Lima template for Apple M1/M2 macOS hosts (or any Apple Silicon) running ci-gate with Sysbox.
+# Lima template for Apple M1/M2 macOS hosts (or any Apple Silicon) running ci-runners with Sysbox.
 vmType: "vz"
 arch: "aarch64"
 nestedVirtualization: false
@@ -34,7 +34,7 @@ provision:
 
       # Install Sysbox >= 0.7.2 package before enabling sysbox-runc in Docker.
       if ! command -v sysbox-runc >/dev/null 2>&1; then
-        echo "ci-gate: install sysbox-ce >= 0.7.2 arm64 deb before starting runner pods" >&2
+        echo "ci-runners: install sysbox-ce >= 0.7.2 arm64 deb before starting runner pods" >&2
       fi
 
       mkdir -p /etc/docker
@@ -49,20 +49,20 @@ provision:
       }
       EOF
 
-      echo "xt_physdev" > /etc/modules-load.d/ci-gate.conf
+      echo "xt_physdev" > /etc/modules-load.d/ci-runners.conf
       modprobe xt_physdev || true
 
-      mkdir -p /run/gate
-      if ! grep -q " /run/gate " /etc/fstab; then
-        echo "tmpfs /run/gate tmpfs rw,nosuid,nodev,mode=0755 0 0" >> /etc/fstab
+      mkdir -p /run/ci-runners
+      if ! grep -q " /run/ci-runners " /etc/fstab; then
+        echo "tmpfs /run/ci-runners tmpfs rw,nosuid,nodev,mode=0755 0 0" >> /etc/fstab
       fi
-      mountpoint -q /run/gate || mount /run/gate
+      mountpoint -q /run/ci-runners || mount /run/ci-runners
 
       systemctl enable --now docker
       if systemctl list-unit-files sysbox.service >/dev/null 2>&1; then
         systemctl enable --now sysbox.service || true
       fi
 
-      if [ ! -x /usr/local/bin/ci-gate ]; then
-        echo "ci-gate: install Linux arm64 ci-gate binary to /usr/local/bin/ci-gate" >&2
+      if [ ! -x /usr/local/bin/ci-runners ]; then
+        echo "ci-runners: install Linux arm64 ci-runners binary to /usr/local/bin/ci-runners" >&2
       fi

@@ -14,14 +14,14 @@ import (
 
 const (
 	// DefaultFirewallScriptPath is the default location for the firewall setup script.
-	DefaultFirewallScriptPath = "/usr/local/sbin/ci-gate-firewall.sh"
+	DefaultFirewallScriptPath = "/usr/local/sbin/ci-runners-firewall.sh"
 	// DefaultFirewallUnitPath is the default location for the systemd unit file.
-	DefaultFirewallUnitPath = "/etc/systemd/system/ci-gate-firewall.service"
+	DefaultFirewallUnitPath = "/etc/systemd/system/ci-runners-firewall.service"
 	// DefaultFirewallUnitName is the systemd service name for pod firewall rules.
-	DefaultFirewallUnitName = "ci-gate-firewall.service"
+	DefaultFirewallUnitName = "ci-runners-firewall.service"
 )
 
-// FirewallInstallOptions configures installation of ci-gate-firewall.service.
+// FirewallInstallOptions configures installation of ci-runners-firewall.service.
 type FirewallInstallOptions struct {
 	ScriptPath string
 	UnitPath   string

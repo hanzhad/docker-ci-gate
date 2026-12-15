@@ -161,7 +161,7 @@ func NewLocalGitSeedManager(mirrorDir, scratchRoot string) *LocalGitSeedManager 
 }
 
 // WithHostScratchRoot sets the host-side scratch root returned to Docker for bind mounts
-// when ci-gate runs inside a container whose state mount path differs from the host path.
+// when ci-runners runs inside a container whose state mount path differs from the host path.
 func (m *LocalGitSeedManager) WithHostScratchRoot(hostScratchRoot string) *LocalGitSeedManager {
 	m.hostScratchRoot = strings.TrimSpace(hostScratchRoot)
 	return m

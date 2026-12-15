@@ -877,20 +877,20 @@ func isIPv6FirewallCmd(name string) bool {
 
 func directFirewallRunner(base CommandRunner, serviceActive, includeIPv4Direct, includeIPv6Direct, failFirewallCmds bool) CommandRunner {
 	const (
-		ipv4InputAllowlist = "-N CI-GATE-INPUT\n-A CI-GATE-INPUT -i cipod-+ -j DROP\n-A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i ciegress0 -j DROP\n-A CI-GATE-INPUT -j RETURN\n"
-		ipv4InputDirect    = "-N CI-GATE-INPUT\n-A CI-GATE-INPUT -i cipod-+ -j DROP\n-A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i ciegress0 -j DROP\n-A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i cidirect0 -j DROP\n-A CI-GATE-INPUT -j RETURN\n"
+		ipv4InputAllowlist = "-N CI-RUNNERS-INPUT\n-A CI-RUNNERS-INPUT -i cipod-+ -j DROP\n-A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i ciegress0 -j DROP\n-A CI-RUNNERS-INPUT -j RETURN\n"
+		ipv4InputDirect    = "-N CI-RUNNERS-INPUT\n-A CI-RUNNERS-INPUT -i cipod-+ -j DROP\n-A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i ciegress0 -j DROP\n-A CI-RUNNERS-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i cidirect0 -j DROP\n-A CI-RUNNERS-INPUT -j RETURN\n"
 		ipv4UserAllowlist  = "-N DOCKER-USER\n-A DOCKER-USER -i cipod-+ -m physdev --physdev-is-bridged -j RETURN\n-A DOCKER-USER -i cipod-+ -j DROP\n-A DOCKER-USER -o cipod-+ -j DROP\n-A DOCKER-USER -j RETURN\n"
 		ipv4UserDirect     = "-N DOCKER-USER\n-A DOCKER-USER -i cipod-+ -m physdev --physdev-is-bridged -j RETURN\n-A DOCKER-USER -i cipod-+ -j DROP\n-A DOCKER-USER -o cipod-+ -j DROP\n-A DOCKER-USER -i cidirect0 -m addrtype --dst-type LOCAL -j DROP\n-A DOCKER-USER -i cidirect0 -d 10.0.0.0/8 -j DROP\n-A DOCKER-USER -i cidirect0 -d 172.16.0.0/12 -j DROP\n-A DOCKER-USER -i cidirect0 -d 192.168.0.0/16 -j DROP\n-A DOCKER-USER -i cidirect0 -d 100.64.0.0/10 -j DROP\n-A DOCKER-USER -i cidirect0 -d 169.254.0.0/16 -j DROP\n-A DOCKER-USER -i cidirect0 -d 127.0.0.0/8 -j DROP\n-A DOCKER-USER -i cidirect0 -d 224.0.0.0/4 -j DROP\n-A DOCKER-USER -i cidirect0 -o eth0 -j RETURN\n-A DOCKER-USER -i cidirect0 -j DROP\n-A DOCKER-USER -j RETURN\n"
 
-		ipv6InputAllowlist = "-N CI-GATE-INPUT\n-A CI-GATE-INPUT -i cipod-+ -j DROP\n-A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i ciegress0 -j DROP\n-A CI-GATE-INPUT -j RETURN\n"
-		ipv6InputDirect    = "-N CI-GATE-INPUT\n-A CI-GATE-INPUT -i cipod-+ -j DROP\n-A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i ciegress0 -j DROP\n-A CI-GATE-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-GATE-INPUT -i cidirect0 -j DROP\n-A CI-GATE-INPUT -j RETURN\n"
+		ipv6InputAllowlist = "-N CI-RUNNERS-INPUT\n-A CI-RUNNERS-INPUT -i cipod-+ -j DROP\n-A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i ciegress0 -j DROP\n-A CI-RUNNERS-INPUT -j RETURN\n"
+		ipv6InputDirect    = "-N CI-RUNNERS-INPUT\n-A CI-RUNNERS-INPUT -i cipod-+ -j DROP\n-A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i ciegress0 -j DROP\n-A CI-RUNNERS-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i cidirect0 -j DROP\n-A CI-RUNNERS-INPUT -j RETURN\n"
 		ipv6UserAllowlist  = "-N DOCKER-USER\n-A DOCKER-USER -i cipod-+ -j DROP\n-A DOCKER-USER -o cipod-+ -j DROP\n-A DOCKER-USER -j RETURN\n"
 		ipv6UserDirect     = "-N DOCKER-USER\n-A DOCKER-USER -i cipod-+ -j DROP\n-A DOCKER-USER -o cipod-+ -j DROP\n-A DOCKER-USER -i cidirect0 -m addrtype --dst-type LOCAL -j DROP\n-A DOCKER-USER -i cidirect0 -d fc00::/7 -j DROP\n-A DOCKER-USER -i cidirect0 -d fe80::/10 -j DROP\n-A DOCKER-USER -i cidirect0 -d ::1/128 -j DROP\n-A DOCKER-USER -i cidirect0 -d ff00::/8 -j DROP\n-A DOCKER-USER -i cidirect0 -j DROP\n-A DOCKER-USER -j RETURN\n"
 	)
 
 	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
-		if name == "systemctl" && strings.Contains(joined, "ci-gate-firewall") {
+		if name == "systemctl" && strings.Contains(joined, "ci-runners-firewall") {
 			if serviceActive {
 				return []byte("active\n"), nil
 			}
@@ -905,7 +905,7 @@ func directFirewallRunner(base CommandRunner, serviceActive, includeIPv4Direct, 
 				inChain, userChain = ipv4InputDirect, ipv4UserDirect
 			}
 			switch {
-			case strings.Contains(joined, "CI-GATE-INPUT"):
+			case strings.Contains(joined, "CI-RUNNERS-INPUT"):
 				return []byte(inChain), nil
 			case strings.Contains(joined, "DOCKER-USER"):
 				return []byte(userChain), nil
@@ -922,7 +922,7 @@ func directFirewallRunner(base CommandRunner, serviceActive, includeIPv4Direct, 
 				inChain, userChain = ipv6InputDirect, ipv6UserDirect
 			}
 			switch {
-			case strings.Contains(joined, "CI-GATE-INPUT"):
+			case strings.Contains(joined, "CI-RUNNERS-INPUT"):
 				return []byte(inChain), nil
 			case strings.Contains(joined, "DOCKER-USER"):
 				return []byte(userChain), nil
@@ -939,7 +939,7 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 	globalDirectCfg := config.DefaultConfig()
 	globalDirectCfg.EgressMode = config.EgressModeDirect
 
-	perRepoDirectCfg, err := config.Parse([]byte("egress_mode: allowlist\nrepo_egress_modes:\n  hanzhad/docker-ci-gate: direct\n"))
+	perRepoDirectCfg, err := config.Parse([]byte("egress_mode: allowlist\nrepo_egress_modes:\n  hanzhad/self-hosted-ci-runners: direct\n"))
 	if err != nil {
 		t.Fatalf("config.Parse(per-repo direct) error = %v", err)
 	}
@@ -1018,8 +1018,8 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 				if !ok || c.Status != StatusFail {
 					t.Fatalf("expected failing check mentioning cidirect0/direct, got %+v", r.Checks)
 				}
-				if !strings.Contains(c.Remediation, "ci-gate setup --install-firewall") {
-					t.Fatalf("expected remediation with 'ci-gate setup --install-firewall', got %q", c.Remediation)
+				if !strings.Contains(c.Remediation, "ci-runners setup --install-firewall") {
+					t.Fatalf("expected remediation with 'ci-runners setup --install-firewall', got %q", c.Remediation)
 				}
 			})
 
@@ -1039,8 +1039,8 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 				if !ok || c.Status != StatusFail {
 					t.Fatalf("expected failing check mentioning cidirect0/direct, got %+v", r.Checks)
 				}
-				if !strings.Contains(c.Remediation, "ci-gate setup --install-firewall") {
-					t.Fatalf("expected remediation with 'ci-gate setup --install-firewall', got %q", c.Remediation)
+				if !strings.Contains(c.Remediation, "ci-runners setup --install-firewall") {
+					t.Fatalf("expected remediation with 'ci-runners setup --install-firewall', got %q", c.Remediation)
 				}
 			})
 
@@ -1060,8 +1060,8 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 				if !ok || c.Status != StatusFail {
 					t.Fatalf("expected failing check mentioning cidirect0/direct, got %+v", r.Checks)
 				}
-				if !strings.Contains(c.Remediation, "ci-gate setup --install-firewall") {
-					t.Fatalf("expected remediation with 'ci-gate setup --install-firewall', got %q", c.Remediation)
+				if !strings.Contains(c.Remediation, "ci-runners setup --install-firewall") {
+					t.Fatalf("expected remediation with 'ci-runners setup --install-firewall', got %q", c.Remediation)
 				}
 			})
 
@@ -1075,7 +1075,7 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 					IsWSL:          func() bool { return false },
 				})
 				if !r.OK {
-					t.Fatalf("expected OK=true when ci-gate-firewall.service is active and IPv4/IPv6 cidirect0 rules exist, got %+v", r)
+					t.Fatalf("expected OK=true when ci-runners-firewall.service is active and IPv4/IPv6 cidirect0 rules exist, got %+v", r)
 				}
 				c, ok := findDirectEgressCheck(r)
 				if !ok || c.Status != StatusPass {

@@ -18,12 +18,12 @@ import (
 )
 
 const (
-	// Container labels attached to every spawned ci-gate runner pod.
-	LabelRunnerID  = "ci-gate.runner-id"
-	LabelSlotClass = "ci-gate.slot-class"
-	LabelJobClass  = "ci-gate.job-class"
-	LabelRepo      = "ci-gate.repo"
-	LabelJobID     = "ci-gate.job-id"
+	// Container labels attached to every spawned ci-runners runner pod.
+	LabelRunnerID  = "ci-runners.runner-id"
+	LabelSlotClass = "ci-runners.slot-class"
+	LabelJobClass  = "ci-runners.job-class"
+	LabelRepo      = "ci-runners.repo"
+	LabelJobID     = "ci-runners.job-id"
 
 	// DefaultStopTimeoutSeconds is the SIGTERM grace window before SIGKILL.
 	DefaultStopTimeoutSeconds = 30
@@ -173,7 +173,7 @@ func defaultCommandRunner(ctx context.Context, name string, args ...string) ([]b
 }
 
 // BuildRunArgs constructs docker run CLI arguments enforcing AutoRemove=false,
-// StopTimeout=30, CI_CPUS, and all five ci-gate container labels.
+// StopTimeout=30, CI_CPUS, and all five ci-runners container labels.
 func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, errors.New("pod name must not be empty")
@@ -323,15 +323,15 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 
 // CheckDirectEgressReady verifies that the cidirect0 Docker network exists
 // before spawning a pod in direct egress mode. Host IPv4/IPv6 firewall rules
-// are verified on the host by sudo ci-gate setup and ci-gate doctor (symmetric
-// with ciegress0), because ci-gate runs inside an unprivileged container.
+// are verified on the host by sudo ci-runners setup and ci-runners doctor (symmetric
+// with ciegress0), because ci-runners runs inside an unprivileged container.
 func CheckDirectEgressReady(ctx context.Context, runCmd CommandRunner) error {
 	if runCmd == nil {
 		runCmd = defaultCommandRunner
 	}
 	if out, err := runCmd(ctx, "docker", "network", "inspect", network.DirectBridgeName); err != nil {
 		return fmt.Errorf(
-			"direct egress requires Docker network %s; create it via docker compose and run sudo ci-gate setup --install-firewall: %w (%s)",
+			"direct egress requires Docker network %s; create it via docker compose and run sudo ci-runners setup --install-firewall: %w (%s)",
 			network.DirectBridgeName,
 			err,
 			strings.TrimSpace(string(out)),
@@ -354,7 +354,7 @@ func (c *CLIDockerClient) RunPod(ctx context.Context, spec RunPodSpec) error {
 	return nil
 }
 
-// ListPods lists currently running ci-gate containers, excluding exited containers.
+// ListPods lists currently running ci-runners containers, excluding exited containers.
 func (c *CLIDockerClient) ListPods(ctx context.Context) ([]scheduler.PodState, error) {
 	args := []string{
 		"ps",
@@ -403,7 +403,7 @@ func (c *CLIDockerClient) ForceRemovePod(ctx context.Context, podName string) er
 	return nil
 }
 
-// CleanupExitedPods removes stopped (exited or dead) ci-gate runner containers
+// CleanupExitedPods removes stopped (exited or dead) ci-runners runner containers
 // along with their anonymous volumes.
 func (c *CLIDockerClient) CleanupExitedPods(ctx context.Context) error {
 	args := []string{

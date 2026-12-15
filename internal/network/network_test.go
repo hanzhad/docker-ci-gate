@@ -176,10 +176,19 @@ func TestFirewallPrereqsAndScriptRules(t *testing.T) {
 		t.Fatalf("must reject missing xt_physdev")
 	}
 
+	if LabelPodNet != "ci-runners.pod-net" {
+		t.Fatalf("LabelPodNet = %q, want ci-runners.pod-net", LabelPodNet)
+	}
+	unit := RenderFirewallSystemdUnit("")
+	for _, want := range []string{"ExecStart=/usr/local/sbin/ci-runners-firewall.sh", "CI-RUNNERS-INPUT"} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
+		}
+	}
 	script := RenderFirewallScript()
 	for _, want := range []string{
-		"iptables -I INPUT 1 -j CI-GATE-INPUT",
-		"ip6tables -I INPUT 1 -j CI-GATE-INPUT",
+		"iptables -I INPUT 1 -j CI-RUNNERS-INPUT",
+		"ip6tables -I INPUT 1 -j CI-RUNNERS-INPUT",
 		"iptables -I FORWARD 1 -j DOCKER-USER",
 		"ip6tables -I FORWARD 1 -j DOCKER-USER",
 		"-i cipod-+ -m physdev --physdev-is-bridged -j RETURN",
@@ -199,12 +208,12 @@ func TestDirectBridgeFirewallScriptRules(t *testing.T) {
 
 	// Existing ciegress0 and cipod-+ rules must remain intact in both iptables and ip6tables.
 	preserved := []string{
-		"iptables -A CI-GATE-INPUT -i cipod-+ -j DROP",
-		"iptables -A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-		"iptables -A CI-GATE-INPUT -i ciegress0 -j DROP",
-		"ip6tables -A CI-GATE-INPUT -i cipod-+ -j DROP",
-		"ip6tables -A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-		"ip6tables -A CI-GATE-INPUT -i ciegress0 -j DROP",
+		"iptables -A CI-RUNNERS-INPUT -i cipod-+ -j DROP",
+		"iptables -A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+		"iptables -A CI-RUNNERS-INPUT -i ciegress0 -j DROP",
+		"ip6tables -A CI-RUNNERS-INPUT -i cipod-+ -j DROP",
+		"ip6tables -A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+		"ip6tables -A CI-RUNNERS-INPUT -i ciegress0 -j DROP",
 		"iptables -A DOCKER-USER -i cipod-+ -m physdev --physdev-is-bridged -j RETURN",
 		"iptables -A DOCKER-USER -i cipod-+ -j DROP",
 		"iptables -A DOCKER-USER -o cipod-+ -j DROP",

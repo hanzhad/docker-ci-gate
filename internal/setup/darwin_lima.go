@@ -15,7 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const DefaultLimaInstance = "ci-gate"
+const DefaultLimaInstance = "ci-runners"
 
 var appleSiliconGenRe = regexp.MustCompile(`\bApple\s+M(\d+)\b`)
 
@@ -42,7 +42,7 @@ func resolveLimaInstance(override string) string {
 	if s := strings.TrimSpace(override); s != "" {
 		return s
 	}
-	if s := strings.TrimSpace(os.Getenv("CI_GATE_LIMA_INSTANCE")); s != "" {
+	if s := strings.TrimSpace(os.Getenv("CI_RUNNERS_LIMA_INSTANCE")); s != "" {
 		return s
 	}
 	return DefaultLimaInstance
@@ -106,7 +106,7 @@ func checkMacOSChipProfile(
 	const name = "macos_chip_profile"
 
 	if goarch != "arm64" {
-		return darwinFail(name, fmt.Sprintf("unsupported macOS architecture %q", goarch), "Use an Apple Silicon (arm64) Mac to run ci-gate."), ""
+		return darwinFail(name, fmt.Sprintf("unsupported macOS architecture %q", goarch), "Use an Apple Silicon (arm64) Mac to run ci-runners."), ""
 	}
 	brandOut, err := runCmd(ctx, "sysctl", "-n", "machdep.cpu.brand_string")
 	brand := strings.TrimSpace(string(brandOut))
@@ -114,7 +114,7 @@ func checkMacOSChipProfile(
 		return darwinFail(name, fmt.Sprintf("read CPU brand string failed: %v", err), "Verify Apple Silicon hardware with sysctl -n machdep.cpu.brand_string."), ""
 	}
 	if strings.Contains(strings.ToLower(brand), "intel") {
-		return darwinFail(name, fmt.Sprintf("unsupported CPU %q", brand), "Use an Apple Silicon (arm64) Mac to run ci-gate."), ""
+		return darwinFail(name, fmt.Sprintf("unsupported CPU %q", brand), "Use an Apple Silicon (arm64) Mac to run ci-runners."), ""
 	}
 	hvOut, hvErr := runCmd(ctx, "sysctl", "-n", "kern.hv_support")
 	if hvErr != nil || strings.TrimSpace(string(hvOut)) != "1" {
@@ -127,7 +127,7 @@ func checkMacOSChipProfile(
 		return darwinFail(name, "kata-dragonball is not supported on macOS", "Select runtime_profile kata-vz (Apple M3/M4) or sysbox (Apple M1/M2)."), ""
 	case config.RuntimeKataVZ:
 		if !supportsNested {
-			return darwinFail(name, fmt.Sprintf("%s does not support nested virtualization required by kata-vz", brand), "Use runtime_profile sysbox with lima/ci-gate-sysbox.yaml on Apple M1/M2."), ""
+			return darwinFail(name, fmt.Sprintf("%s does not support nested virtualization required by kata-vz", brand), "Use runtime_profile sysbox with lima/ci-runners-sysbox.yaml on Apple M1/M2."), ""
 		}
 		return darwinPass(name, fmt.Sprintf("%s supports kata-vz", brand)), config.RuntimeKataVZ
 	case config.RuntimeSysbox:
@@ -178,13 +178,13 @@ func checkLimaInstance(ctx context.Context, runCmd CommandRunner, instance strin
 	}
 
 	if matched == nil {
-		return darwinFail(name, fmt.Sprintf("Lima instance %q not found", instance), fmt.Sprintf("Create the Lima VM: limactl start --name=%s lima/ci-gate-kata-vz.yaml (M3/M4) or lima/ci-gate-sysbox.yaml (M1/M2).", instance)), nil
+		return darwinFail(name, fmt.Sprintf("Lima instance %q not found", instance), fmt.Sprintf("Create the Lima VM: limactl start --name=%s lima/ci-runners-kata-vz.yaml (M3/M4) or lima/ci-runners-sysbox.yaml (M1/M2).", instance)), nil
 	}
 	if matched.Status != "Running" {
 		return darwinFail(name, fmt.Sprintf("Lima instance %q status is %q, want Running", instance, matched.Status), fmt.Sprintf("Start the Lima instance: limactl start %s", instance)), matched
 	}
 	if matched.VMType != "vz" {
-		return darwinFail(name, fmt.Sprintf("Lima instance %q vmType is %q, want vz", instance, matched.VMType), fmt.Sprintf("Recreate %s with vmType: \"vz\" from lima/ci-gate-kata-vz.yaml or lima/ci-gate-sysbox.yaml.", instance)), matched
+		return darwinFail(name, fmt.Sprintf("Lima instance %q vmType is %q, want vz", instance, matched.VMType), fmt.Sprintf("Recreate %s with vmType: \"vz\" from lima/ci-runners-kata-vz.yaml or lima/ci-runners-sysbox.yaml.", instance)), matched
 	}
 	return darwinPass(name, fmt.Sprintf("Lima instance %q is Running with vmType vz", instance)), matched
 }
@@ -225,12 +225,12 @@ func checkLimaNoMounts(fsys FS, instance string, rec *limaInstanceRecord) CheckR
 func checkLimaGuestRuntime(ctx context.Context, runCmd CommandRunner, instance string, profile config.RuntimeProfile) CheckResult {
 	const name = "lima_guest_runtime"
 
-	if out, err := runCmd(ctx, "limactl", "shell", instance, "--", "sh", "-c", "test -x /usr/local/bin/ci-gate || command -v ci-gate"); err != nil {
+	if out, err := runCmd(ctx, "limactl", "shell", instance, "--", "sh", "-c", "test -x /usr/local/bin/ci-runners || command -v ci-runners"); err != nil {
 		detail := strings.TrimSpace(string(out))
 		if detail == "" {
 			detail = err.Error()
 		}
-		return darwinFail(name, fmt.Sprintf("guest ci-gate binary missing in %s: %s", instance, detail), "Install the Linux arm64 ci-gate binary at /usr/local/bin/ci-gate inside the Lima VM.")
+		return darwinFail(name, fmt.Sprintf("guest ci-runners binary missing in %s: %s", instance, detail), "Install the Linux arm64 ci-runners binary at /usr/local/bin/ci-runners inside the Lima VM.")
 	}
 
 	dockerOut, err := runCmd(ctx, "limactl", "shell", instance, "--", "docker", "info", "--format", "{{json .Runtimes}}")
@@ -255,7 +255,7 @@ func checkLimaGuestRuntime(ctx context.Context, runCmd CommandRunner, instance s
 			if strings.TrimSpace(rtName) == config.OCIRuntimeKataVZ ||
 				strings.TrimSpace(rt.RuntimeType) == config.OCIRuntimeKataVZ ||
 				path.Base(strings.TrimSpace(rt.Path)) == config.OCIRuntimeKataVZ {
-				return darwinPass(name, fmt.Sprintf("Lima VM %s provides ci-gate, Docker, and %s", instance, config.OCIRuntimeKataVZ))
+				return darwinPass(name, fmt.Sprintf("Lima VM %s provides ci-runners, Docker, and %s", instance, config.OCIRuntimeKataVZ))
 			}
 		}
 		return darwinFail(name, fmt.Sprintf("guest Docker missing runtime %s", config.OCIRuntimeKataVZ), "Register io.containerd.kata.v2 in guest /etc/docker/daemon.json and restart docker.")
@@ -294,5 +294,5 @@ func checkLimaGuestRuntime(ctx context.Context, runCmd CommandRunner, instance s
 		return darwinFail(name, fmt.Sprintf("guest kernel %q is older than 6.3", strings.TrimSpace(string(unameOut))), "Use Ubuntu 24.04 (kernel >= 6.3) inside the Lima VM.")
 	}
 
-	return darwinPass(name, fmt.Sprintf("Lima VM %s provides ci-gate, Docker, sysbox-runc %d.%d.%d, and kernel %s", instance, maj, min, pat, strings.TrimSpace(string(unameOut))))
+	return darwinPass(name, fmt.Sprintf("Lima VM %s provides ci-runners, Docker, sysbox-runc %d.%d.%d, and kernel %s", instance, maj, min, pat, strings.TrimSpace(string(unameOut))))
 }

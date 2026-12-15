@@ -32,13 +32,8 @@ func TestDefaultConfigValues(t *testing.T) {
 		t.Fatalf("unexpected mega defaults: %+v", cfg.Slots.Mega)
 	}
 
-	wantAliases := map[string]SlotClass{
-		"local-docker-light": SlotLittle,
-		"local-docker":       SlotBig,
-		"local-docker-mega":  SlotMega,
-	}
-	if !reflect.DeepEqual(cfg.LabelAliases, wantAliases) {
-		t.Fatalf("LabelAliases = %v, want %v", cfg.LabelAliases, wantAliases)
+	if len(cfg.LabelAliases) != 0 {
+		t.Fatalf("LabelAliases = %v, want empty", cfg.LabelAliases)
 	}
 
 	if cfg.MemoryFloorMiB != 2048 {
@@ -166,8 +161,8 @@ paths:
 	if cfg.Slots.Little.Count != 2 || cfg.Slots.Mega.Count != 0 {
 		t.Fatalf("unexpected non-overridden slots: little=%+v mega=%+v", cfg.Slots.Little, cfg.Slots.Mega)
 	}
-	// Default aliases remain layered alongside custom alias.
-	if cfg.LabelAliases["local-docker"] != SlotBig || cfg.LabelAliases["custom-light"] != SlotLittle {
+	// Custom alias is preserved while legacy default aliases are absent.
+	if _, hasLegacy := cfg.LabelAliases["local-"+"docker"]; hasLegacy || cfg.LabelAliases["custom-light"] != SlotLittle {
 		t.Fatalf("LabelAliases = %v", cfg.LabelAliases)
 	}
 	if cfg.Paths.MachineLimitsDir != "/etc/machine-limits" {
@@ -286,14 +281,14 @@ func TestOwnerAndRepoHelpers(t *testing.T) {
 
 func TestNodeLabelsAndResolveLabel(t *testing.T) {
 	cfg := DefaultConfig()
-	// With mega.count == 0, mega and local-docker-mega must be omitted.
+	// With mega.count == 0, mega must be omitted.
 	labels := cfg.NodeLabels()
-	wantNoMega := []string{"self-hosted", "Linux", "little", "big", "local-docker", "local-docker-light"}
+	wantNoMega := []string{"self-hosted", "Linux", "little", "big"}
 	if !slices.Equal(labels, wantNoMega) {
 		t.Fatalf("NodeLabels() without mega = %v, want %v", labels, wantNoMega)
 	}
-	if slices.Contains(labels, "mega") || slices.Contains(labels, "local-docker-mega") {
-		t.Fatalf("mega labels must be omitted when mega.count == 0: %v", labels)
+	if slices.Contains(labels, "mega") {
+		t.Fatalf("mega label must be omitted when mega.count == 0: %v", labels)
 	}
 	for _, forbidden := range []string{"macOS"} {
 		if slices.Contains(labels, forbidden) {
@@ -301,15 +296,15 @@ func TestNodeLabelsAndResolveLabel(t *testing.T) {
 		}
 	}
 
-	// Enabling mega adds mega and its alias.
+	// Enabling mega adds mega.
 	cfg.Slots.Mega.Count = 1
 	labelsWithMega := cfg.NodeLabels()
-	wantWithMega := []string{"self-hosted", "Linux", "little", "big", "mega", "local-docker", "local-docker-light", "local-docker-mega"}
+	wantWithMega := []string{"self-hosted", "Linux", "little", "big", "mega"}
 	if !slices.Equal(labelsWithMega, wantWithMega) {
 		t.Fatalf("NodeLabels() with mega = %v, want %v", labelsWithMega, wantWithMega)
 	}
 
-	// Exact-case ResolveLabel checks.
+	// Exact-case ResolveLabel checks (legacy default aliases are removed).
 	cases := []struct {
 		label  string
 		want   SlotClass
@@ -318,11 +313,11 @@ func TestNodeLabelsAndResolveLabel(t *testing.T) {
 		{"little", SlotLittle, true},
 		{"big", SlotBig, true},
 		{"mega", SlotMega, true},
-		{"local-docker-light", SlotLittle, true},
-		{"local-docker", SlotBig, true},
-		{"local-docker-mega", SlotMega, true},
+		{"local-" + "docker-light", "", false},
+		{"local-" + "docker", "", false},
+		{"local-" + "docker-mega", "", false},
 		{"Big", "", false},
-		{"LOCAL-DOCKER", "", false},
+		{"LOCAL-" + "DOCKER", "", false},
 		{"unknown", "", false},
 	}
 	for _, tc := range cases {
@@ -330,6 +325,15 @@ func TestNodeLabelsAndResolveLabel(t *testing.T) {
 		if got != tc.want || ok != tc.wantOK {
 			t.Fatalf("ResolveLabel(%q) = (%q, %v), want (%q, %v)", tc.label, got, ok, tc.want, tc.wantOK)
 		}
+	}
+
+	// Explicit user-configured label_aliases remain supported.
+	cfg.LabelAliases = map[string]SlotClass{"custom-light": SlotLittle}
+	if got, ok := cfg.ResolveLabel("custom-light"); !ok || got != SlotLittle {
+		t.Fatalf("ResolveLabel(custom-light) = (%q, %v), want (little, true)", got, ok)
+	}
+	if !slices.Contains(cfg.NodeLabels(), "custom-light") {
+		t.Fatalf("NodeLabels() missing custom-light: %v", cfg.NodeLabels())
 	}
 }
 

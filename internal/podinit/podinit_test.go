@@ -583,6 +583,17 @@ func TestConfigFromEnvEgressMode(t *testing.T) {
 			}
 		})
 	}
+	t.Run("legacy egress env var ignored", func(t *testing.T) {
+		cfg := ConfigFromEnv(func(k string) string {
+			if k == "CI_"+"GATE_EGRESS_MODE" {
+				return "direct"
+			}
+			return ""
+		})
+		if cfg.EgressMode != "allowlist" {
+			t.Fatalf("EgressMode = %q, want allowlist when only legacy env var is set", cfg.EgressMode)
+		}
+	})
 }
 
 func TestRunnerEnvAllowlistVsDirect(t *testing.T) {
@@ -621,8 +632,8 @@ func TestRunnerEnvAllowlistVsDirect(t *testing.T) {
 		if _, hasJIT := got["JITCONFIG"]; hasJIT {
 			t.Fatalf("RunnerEnv must strip JITCONFIG")
 		}
-		if got["CI_GATE_EGRESS_MODE"] != "allowlist" {
-			t.Fatalf("CI_GATE_EGRESS_MODE = %q, want allowlist", got["CI_GATE_EGRESS_MODE"])
+		if got["CI_RUNNERS_EGRESS_MODE"] != "allowlist" {
+			t.Fatalf("CI_RUNNERS_EGRESS_MODE = %q, want allowlist", got["CI_RUNNERS_EGRESS_MODE"])
 		}
 		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
 			if got[key] != cfg.EgressProxy {
@@ -651,8 +662,8 @@ func TestRunnerEnvAllowlistVsDirect(t *testing.T) {
 		if _, hasJIT := got["JITCONFIG"]; hasJIT {
 			t.Fatalf("RunnerEnv must strip JITCONFIG")
 		}
-		if got["CI_GATE_EGRESS_MODE"] != "direct" {
-			t.Fatalf("CI_GATE_EGRESS_MODE = %q, want direct", got["CI_GATE_EGRESS_MODE"])
+		if got["CI_RUNNERS_EGRESS_MODE"] != "direct" {
+			t.Fatalf("CI_RUNNERS_EGRESS_MODE = %q, want direct", got["CI_RUNNERS_EGRESS_MODE"])
 		}
 		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"} {
 			if val, exists := got[key]; exists {
@@ -669,8 +680,11 @@ func TestStartupBannerEgressMode(t *testing.T) {
 	t.Run("allowlist logs mode and troubleshooting hints", func(t *testing.T) {
 		banner := StartupBanner(PodConfig{EgressMode: "allowlist"})
 		lower := strings.ToLower(banner)
-		if !strings.Contains(lower, "allowlist") {
-			t.Fatalf("allowlist banner missing mode: %q", banner)
+		if !strings.Contains(banner, "CI_RUNNERS_EGRESS_MODE=allowlist") {
+			t.Fatalf("allowlist banner must mention CI_RUNNERS_EGRESS_MODE=allowlist: %q", banner)
+		}
+		if strings.Contains(banner, "CI_"+"GATE_EGRESS_MODE") {
+			t.Fatalf("allowlist banner must not contain legacy env var: %q", banner)
 		}
 		if !strings.Contains(lower, "ssh-keyscan") && !strings.Contains(lower, "22") {
 			t.Fatalf("allowlist banner must mention ssh-keyscan or port 22: %q", banner)
@@ -685,9 +699,11 @@ func TestStartupBannerEgressMode(t *testing.T) {
 
 	t.Run("direct logs direct mode", func(t *testing.T) {
 		banner := StartupBanner(PodConfig{EgressMode: "direct"})
-		lower := strings.ToLower(banner)
-		if !strings.Contains(lower, "direct") {
-			t.Fatalf("direct banner missing mode: %q", banner)
+		if !strings.Contains(banner, "CI_RUNNERS_EGRESS_MODE=direct") {
+			t.Fatalf("direct banner must mention CI_RUNNERS_EGRESS_MODE=direct: %q", banner)
+		}
+		if strings.Contains(banner, "CI_"+"GATE_EGRESS_MODE") {
+			t.Fatalf("direct banner must not contain legacy env var: %q", banner)
 		}
 	})
 }

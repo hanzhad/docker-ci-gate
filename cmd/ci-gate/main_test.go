@@ -851,10 +851,10 @@ func TestCLISetupFirewallFlags(t *testing.T) {
 	for _, want := range []string{
 		setup.DefaultFirewallScriptPath,
 		setup.DefaultFirewallUnitPath,
-		"CI-GATE-INPUT",
+		"CI-RUNNERS-INPUT",
 		"DOCKER-USER",
 		"[Unit]",
-		"ExecStart=/usr/local/sbin/ci-gate-firewall.sh",
+		"ExecStart=/usr/local/sbin/ci-runners-firewall.sh",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("setup --print-firewall missing %q in output:\n%s", want, out)
