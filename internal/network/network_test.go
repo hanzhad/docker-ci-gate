@@ -190,6 +190,100 @@ func TestFirewallPrereqsAndScriptRules(t *testing.T) {
 	}
 }
 
+func TestDirectBridgeFirewallScriptRules(t *testing.T) {
+	if DirectBridgeName != "cidirect0" {
+		t.Fatalf("DirectBridgeName = %q, want cidirect0", DirectBridgeName)
+	}
+
+	script := RenderFirewallScript()
+
+	// Existing ciegress0 and cipod-+ rules must remain intact in both iptables and ip6tables.
+	preserved := []string{
+		"iptables -A CI-GATE-INPUT -i cipod-+ -j DROP",
+		"iptables -A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+		"iptables -A CI-GATE-INPUT -i ciegress0 -j DROP",
+		"ip6tables -A CI-GATE-INPUT -i cipod-+ -j DROP",
+		"ip6tables -A CI-GATE-INPUT -i ciegress0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+		"ip6tables -A CI-GATE-INPUT -i ciegress0 -j DROP",
+		"iptables -A DOCKER-USER -i cipod-+ -m physdev --physdev-is-bridged -j RETURN",
+		"iptables -A DOCKER-USER -i cipod-+ -j DROP",
+		"iptables -A DOCKER-USER -o cipod-+ -j DROP",
+		"ip6tables -A DOCKER-USER -i cipod-+ -j DROP",
+		"ip6tables -A DOCKER-USER -o cipod-+ -j DROP",
+	}
+	for _, want := range preserved {
+		if !strings.Contains(script, want) {
+			t.Fatalf("firewall script missing preserved rule %q", want)
+		}
+	}
+
+	// Local host drop for cidirect0.
+	if !strings.Contains(script, "cidirect0") {
+		t.Fatalf("firewall script missing cidirect0 rules")
+	}
+	if !strings.Contains(script, "--dst-type LOCAL") && !strings.Contains(script, "fib daddr type local drop") {
+		t.Fatalf("firewall script missing local host drop (--dst-type LOCAL or fib daddr type local drop)")
+	}
+
+	// Dynamic default WAN interface detection via ip route default.
+	hasDefaultRouteLookup := false
+	hasIPv4DirectDrop := false
+	hasIPv6DirectDrop := false
+	for _, rawLine := range strings.Split(script, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.Contains(line, "ip") && strings.Contains(line, "route") && strings.Contains(line, "default") {
+			hasDefaultRouteLookup = true
+		}
+		if strings.Contains(line, "iptables ") && strings.Contains(line, "DOCKER-USER") &&
+			strings.Contains(line, "-i cidirect0") && strings.Contains(line, "-j DROP") {
+			hasIPv4DirectDrop = true
+		}
+		if strings.Contains(line, "ip6tables ") && strings.Contains(line, "DOCKER-USER") &&
+			strings.Contains(line, "-i cidirect0") && strings.Contains(line, "-j DROP") {
+			hasIPv6DirectDrop = true
+		}
+	}
+	if !hasDefaultRouteLookup {
+		t.Fatalf("firewall script missing dynamic default WAN interface detection (ip + route + default)")
+	}
+	if !hasIPv4DirectDrop {
+		t.Fatalf("firewall script missing fail-closed IPv4 DOCKER-USER drop for -i cidirect0")
+	}
+	if !hasIPv6DirectDrop {
+		t.Fatalf("firewall script missing fail-closed IPv6 DOCKER-USER drop for -i cidirect0")
+	}
+
+	// All IANA non-routable IPv4 CIDRs must be blocked.
+	for _, cidr := range []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"100.64.0.0/10",
+		"169.254.0.0/16",
+		"127.0.0.0/8",
+		"224.0.0.0/4",
+	} {
+		if !strings.Contains(script, cidr) {
+			t.Fatalf("firewall script missing non-routable IPv4 CIDR drop %q", cidr)
+		}
+	}
+
+	// All IANA non-routable IPv6 CIDRs must be blocked.
+	for _, cidr := range []string{
+		"fc00::/7",
+		"fe80::/10",
+		"::1/128",
+		"ff00::/8",
+	} {
+		if !strings.Contains(script, cidr) {
+			t.Fatalf("firewall script missing non-routable IPv6 CIDR drop %q", cidr)
+		}
+	}
+}
+
 func TestRunCanaryChecksVerifiesDenials(t *testing.T) {
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Upstream-Https-Proxy") != "" {

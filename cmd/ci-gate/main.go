@@ -787,6 +787,8 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 				Status: setup.StatusPass,
 				Detail: fmt.Sprintf("loaded %s (%d repos)", configPath, len(cfg.Repos)),
 			})
+			cfgCopy := cfg
+			opts.Config = &cfgCopy
 			if hasProfile {
 				opts.RuntimeProfile = cfg.RuntimeProfile
 			}
@@ -854,6 +856,8 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 				Status: setup.StatusPass,
 				Detail: fmt.Sprintf("loaded %s (%d repos)", configPath, len(cfg.Repos)),
 			})
+			cfgCopy := cfg
+			opts.Config = &cfgCopy
 			if hasProfile {
 				opts.RuntimeProfile = cfg.RuntimeProfile
 			}

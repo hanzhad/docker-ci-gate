@@ -560,3 +560,192 @@ func TestRuntimeProfileYAMLRoundTripAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestEgressModeDefaultsAndEffectiveResolution(t *testing.T) {
+	if EgressModeAllowlist != "allowlist" {
+		t.Fatalf("EgressModeAllowlist = %q, want allowlist", EgressModeAllowlist)
+	}
+	if EgressModeDirect != "direct" {
+		t.Fatalf("EgressModeDirect = %q, want direct", EgressModeDirect)
+	}
+
+	def := DefaultConfig()
+	if def.EgressMode != EgressModeAllowlist {
+		t.Fatalf("DefaultConfig().EgressMode = %q, want %q", def.EgressMode, EgressModeAllowlist)
+	}
+	if def.UsesDirectEgress() {
+		t.Fatal("DefaultConfig().UsesDirectEgress() = true, want false")
+	}
+	if got := def.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+		t.Fatalf("DefaultConfig().EffectiveEgressMode() = %q, want %q", got, EgressModeAllowlist)
+	}
+
+	// Zero-value Config defaults to allowlist and does not use direct egress.
+	var zero Config
+	if zero.UsesDirectEgress() {
+		t.Fatal("Config{}.UsesDirectEgress() = true, want false")
+	}
+	if got := zero.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+		t.Fatalf("Config{}.EffectiveEgressMode() = %q, want %q", got, EgressModeAllowlist)
+	}
+
+	// Global allowlist + direct repo override.
+	globalAllowWithDirectRepo, err := Parse([]byte(`
+egress_mode: allowlist
+repo_egress_modes:
+  hanzhad/docker-ci-gate: direct
+`))
+	if err != nil {
+		t.Fatalf("Parse(allowlist + direct repo) error = %v", err)
+	}
+	if !globalAllowWithDirectRepo.UsesDirectEgress() {
+		t.Fatal("UsesDirectEgress() = false, want true when a repo override uses direct")
+	}
+	if got := globalAllowWithDirectRepo.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeDirect {
+		t.Fatalf("EffectiveEgressMode(direct repo) = %q, want %q", got, EgressModeDirect)
+	}
+	if got := globalAllowWithDirectRepo.EffectiveEgressMode("other/repo"); got != EgressModeAllowlist {
+		t.Fatalf("EffectiveEgressMode(other repo) = %q, want %q", got, EgressModeAllowlist)
+	}
+
+	// Global allowlist + allowlist-only repo override.
+	globalAllowWithAllowRepo, err := Parse([]byte(`
+egress_mode: allowlist
+repo_egress_modes:
+  hanzhad/docker-ci-gate: allowlist
+`))
+	if err != nil {
+		t.Fatalf("Parse(allowlist + allowlist repo) error = %v", err)
+	}
+	if globalAllowWithAllowRepo.UsesDirectEgress() {
+		t.Fatal("UsesDirectEgress() = true, want false when all overrides are allowlist")
+	}
+	if got := globalAllowWithAllowRepo.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+		t.Fatalf("EffectiveEgressMode(allowlist repo) = %q, want %q", got, EgressModeAllowlist)
+	}
+
+	// Global direct + allowlist repo override.
+	globalDirectWithAllowRepo, err := Parse([]byte(`
+egress_mode: direct
+repo_egress_modes:
+  hanzhad/docker-ci-gate: allowlist
+`))
+	if err != nil {
+		t.Fatalf("Parse(direct + allowlist repo) error = %v", err)
+	}
+	if !globalDirectWithAllowRepo.UsesDirectEgress() {
+		t.Fatal("UsesDirectEgress() = false, want true when global egress_mode is direct")
+	}
+	if got := globalDirectWithAllowRepo.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+		t.Fatalf("EffectiveEgressMode(allowlist override) = %q, want %q", got, EgressModeAllowlist)
+	}
+	if got := globalDirectWithAllowRepo.EffectiveEgressMode("other/repo"); got != EgressModeDirect {
+		t.Fatalf("EffectiveEgressMode(other repo) = %q, want %q", got, EgressModeDirect)
+	}
+}
+
+func TestEgressModeYAMLRoundTripAndValidation(t *testing.T) {
+	// Omitting egress_mode and repo_egress_modes defaults to allowlist.
+	omitted, err := Parse([]byte("host_tag: testbox\n"))
+	if err != nil {
+		t.Fatalf("Parse(omitted) error = %v", err)
+	}
+	if omitted.EgressMode != EgressModeAllowlist {
+		t.Fatalf("omitted EgressMode = %q, want %q", omitted.EgressMode, EgressModeAllowlist)
+	}
+	if omitted.UsesDirectEgress() {
+		t.Fatal("omitted UsesDirectEgress() = true, want false")
+	}
+
+	// YAML round-trip preserves egress_mode and repo_egress_modes.
+	inputYAML := `
+egress_mode: direct
+repo_egress_modes:
+  hanzhad/docker-ci-gate: allowlist
+  example-org/sample.repo: direct
+`
+	parsed, err := Parse([]byte(inputYAML))
+	if err != nil {
+		t.Fatalf("Parse(inputYAML) error = %v", err)
+	}
+	raw, err := yaml.Marshal(parsed)
+	if err != nil {
+		t.Fatalf("yaml.Marshal() error = %v", err)
+	}
+	if !strings.Contains(string(raw), "egress_mode: direct") || !strings.Contains(string(raw), "repo_egress_modes:") {
+		t.Fatalf("marshaled YAML missing egress fields:\n%s", string(raw))
+	}
+	roundTrip, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse(round-trip) error = %v", err)
+	}
+	if roundTrip.EgressMode != EgressModeDirect {
+		t.Fatalf("round-trip EgressMode = %q, want %q", roundTrip.EgressMode, EgressModeDirect)
+	}
+	if roundTrip.EffectiveEgressMode("hanzhad/docker-ci-gate") != EgressModeAllowlist {
+		t.Fatalf("round-trip EffectiveEgressMode(allowlist repo) = %q", roundTrip.EffectiveEgressMode("hanzhad/docker-ci-gate"))
+	}
+	if roundTrip.EffectiveEgressMode("example-org/sample.repo") != EgressModeDirect {
+		t.Fatalf("round-trip EffectiveEgressMode(direct repo) = %q", roundTrip.EffectiveEgressMode("example-org/sample.repo"))
+	}
+
+	// Empty Config.EgressMode validates and defaults via EffectiveEgressMode.
+	emptyModeCfg := DefaultConfig()
+	emptyModeCfg.EgressMode = ""
+	if err := emptyModeCfg.Validate(); err != nil {
+		t.Fatalf("Validate() with empty EgressMode error = %v", err)
+	}
+	if got := emptyModeCfg.EffectiveEgressMode("hanzhad/docker-ci-gate"); got != EgressModeAllowlist {
+		t.Fatalf("EffectiveEgressMode() with empty EgressMode = %q, want %q", got, EgressModeAllowlist)
+	}
+
+	// Invalid global egress_mode values rejected by both Validate() and Parse().
+	for _, badMode := range []string{"open", "proxy", "DIRECT"} {
+		t.Run("invalid_egress_mode_"+badMode, func(t *testing.T) {
+			cfg := DefaultConfig()
+			if err := yaml.Unmarshal([]byte("egress_mode: "+badMode+"\n"), &cfg); err != nil {
+				t.Fatalf("yaml.Unmarshal error = %v", err)
+			}
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("Validate() accepted invalid egress_mode %q", badMode)
+			}
+			if _, err := Parse([]byte("egress_mode: " + badMode + "\n")); err == nil {
+				t.Errorf("Parse() accepted invalid egress_mode %q", badMode)
+			}
+		})
+	}
+
+	// Invalid repo_egress_modes keys rejected by both Validate() and Parse().
+	for _, badKey := range []string{"noslash", "a/b/c", "owner/..", "-bad/repo", ""} {
+		t.Run("invalid_repo_key_"+badKey, func(t *testing.T) {
+			doc := "repo_egress_modes:\n  " + `"` + badKey + `": direct` + "\n"
+			cfg := DefaultConfig()
+			if err := yaml.Unmarshal([]byte(doc), &cfg); err != nil {
+				t.Fatalf("yaml.Unmarshal error = %v", err)
+			}
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("Validate() accepted invalid repo_egress_modes key %q", badKey)
+			}
+			if _, err := Parse([]byte(doc)); err == nil {
+				t.Errorf("Parse() accepted invalid repo_egress_modes key %q", badKey)
+			}
+		})
+	}
+
+	// Invalid repo_egress_modes mode values rejected by both Validate() and Parse().
+	for _, badVal := range []string{"", "open", "DIRECT"} {
+		t.Run("invalid_repo_mode_"+badVal, func(t *testing.T) {
+			doc := "repo_egress_modes:\n  hanzhad/docker-ci-gate: " + `"` + badVal + `"` + "\n"
+			cfg := DefaultConfig()
+			if err := yaml.Unmarshal([]byte(doc), &cfg); err != nil {
+				t.Fatalf("yaml.Unmarshal error = %v", err)
+			}
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("Validate() accepted invalid repo_egress_modes value %q", badVal)
+			}
+			if _, err := Parse([]byte(doc)); err == nil {
+				t.Errorf("Parse() accepted invalid repo_egress_modes value %q", badVal)
+			}
+		})
+	}
+}
