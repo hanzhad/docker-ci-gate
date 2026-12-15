@@ -44,13 +44,13 @@ func TestLimaTemplatesValidAndZeroHostMounts(t *testing.T) {
 	}{
 		{
 			name:              "kata-vz",
-			relPath:           filepath.Join("..", "..", "lima", "ci-gate-kata-vz.yaml"),
+			relPath:           filepath.Join("..", "..", "lima", "ci-runners-kata-vz.yaml"),
 			wantNestedVirt:    true,
 			requiredProvision: []string{"io.containerd.kata.v2", "xt_physdev"},
 		},
 		{
 			name:              "sysbox",
-			relPath:           filepath.Join("..", "..", "lima", "ci-gate-sysbox.yaml"),
+			relPath:           filepath.Join("..", "..", "lima", "ci-runners-sysbox.yaml"),
 			wantNestedVirt:    false,
 			requiredProvision: []string{"sysbox-runc", "sysbox"},
 		},
@@ -103,9 +103,14 @@ func TestLimaTemplatesValidAndZeroHostMounts(t *testing.T) {
 				scripts.WriteByte('\n')
 			}
 			allScripts := scripts.String()
-			for _, req := range append([]string{"firewall-backend", "iptables", "/run/gate", "/usr/local/bin/ci-gate"}, tc.requiredProvision...) {
+			for _, req := range append([]string{"firewall-backend", "iptables", "/etc/modules-load.d/ci-runners.conf", "/run/ci-runners", "/usr/local/bin/ci-runners"}, tc.requiredProvision...) {
 				if !strings.Contains(allScripts, req) {
 					t.Fatalf("provision scripts in %s missing %q", tc.relPath, req)
+				}
+			}
+			for _, old := range []string{"ci-" + "gate", "/run/" + "gate"} {
+				if strings.Contains(rawText, old) {
+					t.Fatalf("template %s unexpectedly contains %q", tc.relPath, old)
 				}
 			}
 		})
@@ -184,11 +189,11 @@ func (m *darwinMockConfig) runCmd() CommandRunner {
 				}
 				guestCmd := strings.Join(args[3:], " ")
 				switch {
-				case strings.Contains(guestCmd, "ci-gate"):
+				case strings.Contains(guestCmd, "ci-runners"):
 					if !m.guestCIGateOK {
-						return []byte("ci-gate not found"), errors.New("exit status 1")
+						return []byte("ci-runners not found"), errors.New("exit status 1")
 					}
-					return []byte("/usr/local/bin/ci-gate\n"), nil
+					return []byte("/usr/local/bin/ci-runners\n"), nil
 				case strings.Contains(guestCmd, "docker"):
 					if m.guestDockerError != nil {
 						return []byte("Cannot connect to the Docker daemon"), m.guestDockerError
@@ -209,8 +214,8 @@ func (m *darwinMockConfig) runCmd() CommandRunner {
 }
 
 func TestRunDarwinReadyProfilesAndSkipsWSLChecks(t *testing.T) {
-	if DefaultLimaInstance != "ci-gate" {
-		t.Fatalf("DefaultLimaInstance = %q, want ci-gate", DefaultLimaInstance)
+	if DefaultLimaInstance != "ci-runners" {
+		t.Fatalf("DefaultLimaInstance = %q, want ci-runners", DefaultLimaInstance)
 	}
 
 	cases := []struct {
@@ -364,7 +369,8 @@ func TestRunDarwinChipAndProfileRejections(t *testing.T) {
 
 func TestRunDarwinLimaInstanceNDJSONAndMounts(t *testing.T) {
 	t.Run("NDJSON skips blank lines and selects matching instance", func(t *testing.T) {
-		t.Setenv("CI_GATE_LIMA_INSTANCE", "env-vm")
+		t.Setenv("CI_"+"GATE_LIMA_INSTANCE", "legacy-vm")
+		t.Setenv("CI_RUNNERS_LIMA_INSTANCE", "env-vm")
 		mock := newReadyDarwinMock(t, "Apple M3", "env-vm")
 		mock.limaListOutput = strings.Join([]string{
 			"",
@@ -392,8 +398,24 @@ func TestRunDarwinLimaInstanceNDJSONAndMounts(t *testing.T) {
 		}
 	})
 
+	t.Run("ignores legacy Lima env var", func(t *testing.T) {
+		t.Setenv("CI_"+"GATE_LIMA_INSTANCE", "legacy-vm")
+		t.Setenv("CI_RUNNERS_LIMA_INSTANCE", "")
+		mock := newReadyDarwinMock(t, "Apple M3", DefaultLimaInstance)
+		r := Run(context.Background(), Options{
+			GOOS:           "darwin",
+			GOARCH:         "arm64",
+			RuntimeProfile: config.RuntimeKataVZ,
+			FS:             &fakeFS{},
+			RunCmd:         mock.runCmd(),
+		})
+		if !r.OK {
+			t.Fatalf("expected OK=true when legacy Lima env var is ignored, got %+v", r)
+		}
+	})
+
 	t.Run("Options.LimaInstance overrides env", func(t *testing.T) {
-		t.Setenv("CI_GATE_LIMA_INSTANCE", "env-vm")
+		t.Setenv("CI_RUNNERS_LIMA_INSTANCE", "env-vm")
 		mock := newReadyDarwinMock(t, "Apple M3", "opt-vm")
 		r := Run(context.Background(), Options{
 			GOOS:           "darwin",
@@ -415,8 +437,8 @@ func TestRunDarwinLimaInstanceNDJSONAndMounts(t *testing.T) {
 		{name: "empty output", output: ""},
 		{name: "malformed JSON line", output: "{not-json\n"},
 		{name: "missing instance", output: `{"name":"other","status":"Running","vmType":"vz","config":{"mounts":[]}}` + "\n"},
-		{name: "stopped instance", output: `{"name":"ci-gate","status":"Stopped","vmType":"vz","config":{"mounts":[]}}` + "\n"},
-		{name: "wrong vmType", output: `{"name":"ci-gate","status":"Running","vmType":"qemu","config":{"mounts":[]}}` + "\n"},
+		{name: "stopped instance", output: `{"name":"ci-runners","status":"Stopped","vmType":"vz","config":{"mounts":[]}}` + "\n"},
+		{name: "wrong vmType", output: `{"name":"ci-runners","status":"Running","vmType":"qemu","config":{"mounts":[]}}` + "\n"},
 	}
 	for _, tc := range instanceFailures {
 		t.Run(tc.name, func(t *testing.T) {
@@ -440,7 +462,7 @@ func TestRunDarwinLimaInstanceNDJSONAndMounts(t *testing.T) {
 
 	t.Run("rejects active mount in limactl JSON", func(t *testing.T) {
 		mock := newReadyDarwinMock(t, "Apple M3", DefaultLimaInstance)
-		mock.limaListOutput = `{"name":"ci-gate","status":"Running","vmType":"vz","config":{"mounts":[{"location":"/tmp/host-data"}]}}` + "\n"
+		mock.limaListOutput = `{"name":"ci-runners","status":"Running","vmType":"vz","config":{"mounts":[{"location":"/tmp/host-data"}]}}` + "\n"
 		r := Run(context.Background(), Options{
 			GOOS:           "darwin",
 			GOARCH:         "arm64",
@@ -459,7 +481,7 @@ func TestRunDarwinLimaInstanceNDJSONAndMounts(t *testing.T) {
 	t.Run("falls back to lima.yaml when config omitted in JSON", func(t *testing.T) {
 		fakeHome := t.TempDir()
 		t.Setenv("HOME", fakeHome)
-		limaYAMLPath := filepath.Join(fakeHome, ".lima", "ci-gate", "lima.yaml")
+		limaYAMLPath := filepath.Join(fakeHome, ".lima", "ci-runners", "lima.yaml")
 
 		yamlCases := []struct {
 			name       string
@@ -499,7 +521,7 @@ func TestRunDarwinLimaInstanceNDJSONAndMounts(t *testing.T) {
 					fsys.files[limaYAMLPath] = tc.yamlBody
 				}
 				mock := newReadyDarwinMock(t, "Apple M3", DefaultLimaInstance)
-				mock.limaListOutput = `{"name":"ci-gate","status":"Running","vmType":"vz"}` + "\n"
+				mock.limaListOutput = `{"name":"ci-runners","status":"Running","vmType":"vz"}` + "\n"
 				r := Run(context.Background(), Options{
 					GOOS:           "darwin",
 					GOARCH:         "arm64",
@@ -524,7 +546,7 @@ func TestRunDarwinGuestRuntimeFailures(t *testing.T) {
 		mutate  func(*darwinMockConfig)
 	}{
 		{
-			name:    "missing ci-gate binary",
+			name:    "missing ci-runners binary",
 			brand:   "Apple M3",
 			profile: config.RuntimeKataVZ,
 			mutate:  func(m *darwinMockConfig) { m.guestCIGateOK = false },

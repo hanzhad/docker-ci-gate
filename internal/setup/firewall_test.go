@@ -36,8 +36,8 @@ func TestPrintFirewall(t *testing.T) {
 
 func TestInstallFirewallSuccess(t *testing.T) {
 	tmp := t.TempDir()
-	scriptPath := filepath.Join(tmp, "sbin", "ci-gate-firewall.sh")
-	unitPath := filepath.Join(tmp, "systemd", "ci-gate-firewall.service")
+	scriptPath := filepath.Join(tmp, "sbin", "ci-runners-firewall.sh")
+	unitPath := filepath.Join(tmp, "systemd", "ci-runners-firewall.service")
 
 	var calls [][]string
 	err := InstallFirewall(context.Background(), FirewallInstallOptions{
@@ -100,8 +100,8 @@ func TestInstallFirewallSuccess(t *testing.T) {
 func TestInstallFirewallErrors(t *testing.T) {
 	t.Run("non_root", func(t *testing.T) {
 		tmp := t.TempDir()
-		scriptPath := filepath.Join(tmp, "ci-gate-firewall.sh")
-		unitPath := filepath.Join(tmp, "ci-gate-firewall.service")
+		scriptPath := filepath.Join(tmp, "ci-runners-firewall.sh")
+		unitPath := filepath.Join(tmp, "ci-runners-firewall.service")
 		called := false
 		err := InstallFirewall(context.Background(), FirewallInstallOptions{
 			ScriptPath: scriptPath,
@@ -138,8 +138,8 @@ func TestInstallFirewallErrors(t *testing.T) {
 		tmp := t.TempDir()
 		var calls [][]string
 		err := InstallFirewall(context.Background(), FirewallInstallOptions{
-			ScriptPath: filepath.Join(tmp, "ci-gate-firewall.sh"),
-			UnitPath:   filepath.Join(tmp, "ci-gate-firewall.service"),
+			ScriptPath: filepath.Join(tmp, "ci-runners-firewall.sh"),
+			UnitPath:   filepath.Join(tmp, "ci-runners-firewall.service"),
 			GOOS:       "linux",
 			GetEUID:    func() int { return 0 },
 			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -166,14 +166,14 @@ func TestInstallFirewallErrors(t *testing.T) {
 		tmp := t.TempDir()
 		var calls [][]string
 		err := InstallFirewall(context.Background(), FirewallInstallOptions{
-			ScriptPath: filepath.Join(tmp, "ci-gate-firewall.sh"),
-			UnitPath:   filepath.Join(tmp, "ci-gate-firewall.service"),
+			ScriptPath: filepath.Join(tmp, "ci-runners-firewall.sh"),
+			UnitPath:   filepath.Join(tmp, "ci-runners-firewall.service"),
 			GOOS:       "linux",
 			GetEUID:    func() int { return 0 },
 			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				calls = append(calls, append([]string{name}, args...))
 				if len(args) > 0 && args[0] == "restart" {
-					return []byte("Job for ci-gate-firewall.service failed"), errors.New("exit status 1")
+					return []byte("Job for ci-runners-firewall.service failed"), errors.New("exit status 1")
 				}
 				return nil, nil
 			},

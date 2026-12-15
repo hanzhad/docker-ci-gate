@@ -52,16 +52,16 @@ func TestLabelMatchingAndVerbatimPreservation(t *testing.T) {
 			"org/alpha": {
 				PollOK: true,
 				QueuedJobs: []forge.WorkflowJob{
-					// Valid alias job: preserves original labels verbatim.
-					{ID: 1, RunID: 10, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "local-docker"}, CreatedAt: t0},
+					// Valid big job: preserves original labels verbatim.
+					{ID: 1, RunID: 10, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0},
 					// Wrong case ("linux") -> non-local.
 					{ID: 2, RunID: 11, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "linux", "big"}, CreatedAt: t0},
-					// Two slot class labels ("big" + "local-docker") -> rejected.
-					{ID: 3, RunID: 12, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big", "local-docker"}, CreatedAt: t0},
+					// Two slot class labels ("big" + "little") -> rejected.
+					{ID: 3, RunID: 12, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big", "little"}, CreatedAt: t0},
 					// Zero slot class labels -> rejected.
 					{ID: 4, RunID: 13, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux"}, CreatedAt: t0},
 					// Disabled mega class -> rejected when Slots.Mega.Count == 0.
-					{ID: 5, RunID: 14, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "local-docker-mega"}, CreatedAt: t0},
+					{ID: 5, RunID: 14, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0},
 					// Unknown extra label -> rejected.
 					{ID: 6, RunID: 15, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big", "gpu"}, CreatedAt: t0},
 					// Completed sibling job -> ignored (neither spawned nor counted in NonLocalQueued).
@@ -81,7 +81,7 @@ func TestLabelMatchingAndVerbatimPreservation(t *testing.T) {
 	if sp.SlotClass != config.SlotBig || sp.JobClass != config.SlotBig {
 		t.Fatalf("expected big/big, got %s/%s", sp.SlotClass, sp.JobClass)
 	}
-	wantLabels := []string{"self-hosted", "Linux", "local-docker"}
+	wantLabels := []string{"self-hosted", "Linux", "big"}
 	if !slices.Equal(sp.JobLabels, wantLabels) {
 		t.Fatalf("JobLabels = %v, want %v", sp.JobLabels, wantLabels)
 	}
@@ -430,7 +430,7 @@ func TestBigStealsLittleAfterStealAfterAndImmediateWhenZeroLittleSlots(t *testin
 	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 
 	littlePod := PodState{Name: "little-1", RunnerName: "little-1", Repo: "org/alpha", JobID: 1, SlotClass: config.SlotLittle, JobClass: config.SlotLittle, CreatedAt: t0}
-	queuedLittle := forge.WorkflowJob{ID: 2, RunID: 2, Status: "queued", Labels: []string{"self-hosted", "Linux", "local-docker-light"}, CreatedAt: t0}
+	queuedLittle := forge.WorkflowJob{ID: 2, RunID: 2, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0}
 
 	p := NewPlanner(WithIDGenerator(seqIDGen()))
 
@@ -462,7 +462,7 @@ func TestBigStealsLittleAfterStealAfterAndImmediateWhenZeroLittleSlots(t *testin
 	if sp.CPUs != cfg.Slots.Little.CPUs || sp.MemoryMiB != cfg.Slots.Little.MemoryMiB {
 		t.Fatalf("expected little limits (%d/%d), got %d/%d", cfg.Slots.Little.CPUs, cfg.Slots.Little.MemoryMiB, sp.CPUs, sp.MemoryMiB)
 	}
-	if !slices.Equal(sp.JobLabels, []string{"self-hosted", "Linux", "local-docker-light"}) {
+	if !slices.Equal(sp.JobLabels, []string{"self-hosted", "Linux", "little"}) {
 		t.Fatalf("JobLabels not preserved: %v", sp.JobLabels)
 	}
 

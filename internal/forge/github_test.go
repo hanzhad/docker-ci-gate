@@ -328,7 +328,7 @@ func TestListRunJobsFilteringPaginatedETagAndEviction(t *testing.T) {
 				w.Header().Set("ETag", `"jobs-p2"`)
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"jobs": []map[string]any{
-						{"id": 104, "run_id": 77, "name": "q2", "status": "queued", "labels": []string{"self-hosted", "Linux", "local-docker"}},
+						{"id": 104, "run_id": 77, "name": "q2", "status": "queued", "labels": []string{"self-hosted", "Linux", "big"}},
 					},
 				})
 				return
@@ -858,7 +858,7 @@ func TestCreateJITConfigListRunnersAndDeleteRunner(t *testing.T) {
 	adapter := NewGitHubAdapter(newStubTokens(map[string]string{"acme": "tok-acme"}), WithBaseURL(srv.URL))
 	ctx := context.Background()
 
-	wantLabels := []string{"self-hosted", "Linux", "local-docker", "CustomCase"}
+	wantLabels := []string{"self-hosted", "Linux", "big", "CustomCase"}
 	jit, err := adapter.CreateJITConfig(ctx, "acme/app", "host-app-aaaa1111", wantLabels)
 	if err != nil {
 		t.Fatalf("CreateJITConfig failed: %v", err)

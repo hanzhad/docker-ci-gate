@@ -223,8 +223,8 @@ func TestCLIDockerClientBuildRunArgsAndListPodsFiltering(t *testing.T) {
 		recorded = append(recorded, append([]string{name}, args...))
 		if len(args) > 0 && args[0] == "ps" {
 			lines := strings.Join([]string{
-				`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-gate.runner-id=pod-running,ci-gate.slot-class=big,ci-gate.job-class=little,ci-gate.repo=org/app,ci-gate.job-id=42"}`,
-				`{"Names":"/pod-exited","State":"exited","Status":"Exited (0) 5 seconds ago","CreatedAt":"2026-12-12 09:50:00 +0000 UTC","Labels":"ci-gate.runner-id=pod-exited,ci-gate.slot-class=big,ci-gate.job-class=big,ci-gate.repo=org/app,ci-gate.job-id=41"}`,
+				`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-runners.runner-id=pod-running,ci-runners.slot-class=big,ci-runners.job-class=little,ci-runners.repo=org/app,ci-runners.job-id=42"}`,
+				`{"Names":"/pod-exited","State":"exited","Status":"Exited (0) 5 seconds ago","CreatedAt":"2026-12-12 09:50:00 +0000 UTC","Labels":"ci-runners.runner-id=pod-exited,ci-runners.slot-class=big,ci-runners.job-class=big,ci-runners.repo=org/app,ci-runners.job-id=41"}`,
 			}, "\n")
 			return []byte(lines), nil
 		}
@@ -283,11 +283,11 @@ func TestCLIDockerClientBuildRunArgsAndListPodsFiltering(t *testing.T) {
 		"net.ipv4.ip_forward=1",
 		"ci-runner-seed:/mnt/seed:ro",
 		"CI_CPUS=4",
-		"ci-gate.runner-id=box-org-app-00000001",
-		"ci-gate.slot-class=big",
-		"ci-gate.job-class=little",
-		"ci-gate.repo=org/app",
-		"ci-gate.job-id=42",
+		"ci-runners.runner-id=box-org-app-00000001",
+		"ci-runners.slot-class=big",
+		"ci-runners.job-class=little",
+		"ci-runners.repo=org/app",
+		"ci-runners.job-id=42",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("RunPod args missing %q: %v", want, runCmd)
@@ -324,13 +324,13 @@ func TestCLIDockerClientCleanupExitedPodsRemovesStoppedAndSkipsRunning(t *testin
 			psArgs = append(psArgs, append([]string{}, args...))
 			if slices.Contains(args, "--all") {
 				lines := strings.Join([]string{
-					`{"Names":"/pod-exited","State":"exited","Status":"Exited (0) 5 seconds ago","CreatedAt":"2026-12-12 09:50:00 +0000 UTC","Labels":"ci-gate.slot-class=little"}`,
-					`{"Names":"/pod-dead","State":"dead","Status":"Dead","CreatedAt":"2026-12-12 09:49:00 +0000 UTC","Labels":"ci-gate.slot-class=big"}`,
-					`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-gate.slot-class=little"}`,
+					`{"Names":"/pod-exited","State":"exited","Status":"Exited (0) 5 seconds ago","CreatedAt":"2026-12-12 09:50:00 +0000 UTC","Labels":"ci-runners.slot-class=little"}`,
+					`{"Names":"/pod-dead","State":"dead","Status":"Dead","CreatedAt":"2026-12-12 09:49:00 +0000 UTC","Labels":"ci-runners.slot-class=big"}`,
+					`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-runners.slot-class=little"}`,
 				}, "\n")
 				return []byte(lines), nil
 			}
-			return []byte(`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-gate.slot-class=little"}`), nil
+			return []byte(`{"Names":"/pod-running","State":"running","Status":"Up 2 minutes","CreatedAt":"2026-12-12 10:00:00 +0000 UTC","Labels":"ci-runners.slot-class=little"}`), nil
 		}
 		if args[0] == "rm" {
 			target := args[len(args)-1]
@@ -480,7 +480,7 @@ func TestSpawnRollbackOnCreateJITConfigAndRunPodFailure(t *testing.T) {
 	fg.runs["org/app"] = []forge.WorkflowRun{{ID: 10, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
 	fg.jobs[10] = []forge.WorkflowJob{{
 		ID: 55, RunID: 10, Repo: "org/app", Name: "test", Status: "queued",
-		Labels: []string{"self-hosted", "Linux", "local-docker"}, CreatedAt: t0,
+		Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0,
 	}}
 	dk := &fakeDocker{}
 	planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "abcd1234" }))
@@ -525,7 +525,7 @@ func TestSpawnRollbackOnCreateJITConfigAndRunPodFailure(t *testing.T) {
 	if len(dk.runCalls) != 2 || len(fg.jitCalls) != 3 {
 		t.Fatalf("unexpected call counts: run=%d jit=%d", len(dk.runCalls), len(fg.jitCalls))
 	}
-	if !slices.Equal(fg.jitCalls[2].labels, []string{"self-hosted", "Linux", "local-docker"}) {
+	if !slices.Equal(fg.jitCalls[2].labels, []string{"self-hosted", "Linux", "big"}) {
 		t.Fatalf("verbatim labels not forwarded: %v", fg.jitCalls[2].labels)
 	}
 	if dk.runCalls[1].AutoRemove != false || dk.runCalls[1].StopTimeout != 30 {
@@ -766,7 +766,7 @@ func TestMidPollPausePreventsSpawn(t *testing.T) {
 	fg.runs["org/app"] = []forge.WorkflowRun{{ID: 10, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
 	fg.jobs[10] = []forge.WorkflowJob{{
 		ID: 55, RunID: 10, Repo: "org/app", Name: "test", Status: "queued",
-		Labels: []string{"self-hosted", "Linux", "local-docker"}, CreatedAt: t0,
+		Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0,
 	}}
 	dk := &fakeDocker{}
 	planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "abcd1234" }))
@@ -1020,7 +1020,7 @@ func TestCLIDockerClientBuildRunArgsRuntimeProfiles(t *testing.T) {
 			AutoRemove:      true,
 			StopTimeout:     45,
 			SeedVolume:      "custom-seed",
-			ScratchDir:      "/var/lib/ci-gate/scratch/pod1",
+			ScratchDir:      "/var/lib/ci-runners/scratch/pod1",
 			Network:         "ci-net-1",
 			IPv4:            "10.249.1.2",
 			EgressProxy:     "http://10.249.1.1:3128",
@@ -1093,7 +1093,7 @@ func TestCLIDockerClientBuildRunArgsRuntimeProfiles(t *testing.T) {
 				{"--env", "CI_EGRESS_PROXY=http://10.249.1.1:3128"},
 				{"--env", "CI_REGISTRY_MIRROR=http://10.249.1.1:5000"},
 				{"--volume", "custom-seed:/mnt/seed:ro"},
-				{"--volume", "/var/lib/ci-gate/scratch/pod1:/mnt/pod-scratch:rw"},
+				{"--volume", "/var/lib/ci-runners/scratch/pod1:/mnt/pod-scratch:rw"},
 			}
 			for _, kv := range requiredPairs {
 				if !hasArgPair(runArgs, kv[0], kv[1]) {
@@ -1377,7 +1377,7 @@ func TestCheckDirectEgressReady(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error when cidirect0 network is missing")
 		}
-		for _, want := range []string{"cidirect0", "docker compose", "sudo ci-gate setup --install-firewall"} {
+		for _, want := range []string{"cidirect0", "docker compose", "sudo ci-runners setup --install-firewall"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("error = %q, want actionable mention of %q", err.Error(), want)
 			}
@@ -1419,7 +1419,7 @@ func TestDaemonRunOnceDirectEgressGating(t *testing.T) {
 			}),
 			WithDirectEgressChecker(func(context.Context) error {
 				checkerCalls++
-				return errors.New("cidirect0 firewall rules missing; run ci-gate setup --install-firewall")
+				return errors.New("cidirect0 firewall rules missing; run ci-runners setup --install-firewall")
 			}),
 		)
 		if err != nil {
@@ -1439,7 +1439,7 @@ func TestDaemonRunOnceDirectEgressGating(t *testing.T) {
 			t.Fatalf("expected Issued[501] to be cleared when direct check fails")
 		}
 		joinedLogs := strings.Join(logs, "\n")
-		if !strings.Contains(joinedLogs, "cidirect0") || !strings.Contains(joinedLogs, "ci-gate setup --install-firewall") {
+		if !strings.Contains(joinedLogs, "cidirect0") || !strings.Contains(joinedLogs, "ci-runners setup --install-firewall") {
 			t.Fatalf("expected actionable direct-egress error in logs, got %v", logs)
 		}
 	})
