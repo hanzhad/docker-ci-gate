@@ -10,11 +10,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
-	"github.com/hanzhad/docker-ci-gate/internal/config"
-	"github.com/hanzhad/docker-ci-gate/internal/forge"
-	"github.com/hanzhad/docker-ci-gate/internal/network"
-	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
 )
 
 // Option configures optional Daemon dependencies.
@@ -130,14 +130,14 @@ func WithDirectEgressChecker(fn func(context.Context) error) Option {
 // Daemon coordinates forge polling, pure scheduling, container lifecycle,
 // pause persistence, and StatusSnapshot publication.
 type Daemon struct {
-	cfg         config.Config
-	forge       forge.Client
-	docker      DockerClient
-	tokens      auth.TokenProvider
-	planner     *scheduler.Planner
-	sysinfo     *SysInfoReader
-	now         func() time.Time
-	logf        func(string, ...any)
+	cfg                  config.Config
+	forge                forge.Client
+	docker               DockerClient
+	tokens               auth.TokenProvider
+	planner              *scheduler.Planner
+	sysinfo              *SysInfoReader
+	now                  func() time.Time
+	logf                 func(string, ...any)
 	version              string
 	commit               string
 	runnerImage          string
@@ -171,13 +171,13 @@ func NewDaemon(
 	}
 
 	d := &Daemon{
-		cfg:         cfg,
-		forge:       forgeClient,
-		docker:      docker,
-		tokens:      tokens,
-		planner:     scheduler.NewPlanner(),
-		now:         time.Now,
-		logf:        func(string, ...any) {},
+		cfg:                 cfg,
+		forge:               forgeClient,
+		docker:              docker,
+		tokens:              tokens,
+		planner:             scheduler.NewPlanner(),
+		now:                 time.Now,
+		logf:                func(string, ...any) {},
 		version:             "dev",
 		commit:              "unknown",
 		runnerImage:         DefaultRunnerImage,

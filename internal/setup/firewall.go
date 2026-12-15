@@ -9,7 +9,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/hanzhad/docker-ci-gate/internal/network"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
 )
 
 const (

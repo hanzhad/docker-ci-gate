@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
-	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 )
 
 const (
@@ -618,7 +618,7 @@ func (a *GitHubAdapter) doRequest(ctx context.Context, ownerKey, method, reqURL 
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "docker-ci-gate")
+	req.Header.Set("User-Agent", "self-hosted-ci-runners")
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

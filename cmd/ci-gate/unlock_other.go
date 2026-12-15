@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
 )
 
 func runUnlockWaitWorker(context.Context, *auth.UnlockClient, auth.UnlockOptions) error {

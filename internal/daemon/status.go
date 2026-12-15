@@ -5,10 +5,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
-	"github.com/hanzhad/docker-ci-gate/internal/config"
-	"github.com/hanzhad/docker-ci-gate/internal/forge"
-	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
 )
 
 // StatusSchemaVersion is the JSON schema version for v2 status responses.

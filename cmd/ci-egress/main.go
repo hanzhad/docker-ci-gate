@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/egress"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/egress"
 )
 
 var version = "v2.0.0-dev"

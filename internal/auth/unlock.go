@@ -22,7 +22,7 @@ const (
 	// DefaultGitHubAPIURL is the default GitHub REST API base URL.
 	DefaultGitHubAPIURL = "https://api.github.com"
 	// DefaultPATDir is the default tmpfs directory for owner PAT files.
-	DefaultPATDir = "/run/gate/pat.d"
+	DefaultPATDir = "/run/ci-runners/pat.d"
 
 	defaultRetryInterval = 1 * time.Second
 	maxStdinTokenBytes   = 16 * 1024
@@ -266,7 +266,7 @@ func (c *UnlockClient) validateTokenWithGitHub(ctx context.Context, tokenBytes [
 	req.Header.Set("Authorization", "Bearer "+string(tokenBytes))
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "docker-ci-gate")
+	req.Header.Set("User-Agent", "self-hosted-ci-runners")
 
 	client := c.httpClient()
 	resp, err := client.Do(req)

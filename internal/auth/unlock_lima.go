@@ -10,15 +10,15 @@ import (
 func BuildLimaUnlockArgs(instance, binary, normOwner string, wait bool, timeout time.Duration, githubBaseURL string) []string {
 	inst := strings.TrimSpace(instance)
 	if inst == "" {
-		inst = strings.TrimSpace(os.Getenv("CI_GATE_LIMA_INSTANCE"))
+		inst = strings.TrimSpace(os.Getenv("CI_RUNNERS_LIMA_INSTANCE"))
 	}
 	if inst == "" {
-		inst = "ci-gate"
+		inst = "ci-runners"
 	}
 
 	bin := strings.TrimSpace(binary)
 	if bin == "" {
-		bin = "ci-gate"
+		bin = "ci-runners"
 	}
 
 	args := []string{"shell", inst, "--", bin, "unlock", "--stdin"}

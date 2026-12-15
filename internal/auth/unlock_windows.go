@@ -32,7 +32,7 @@ func (c *UnlockClient) unlockPlatform(ctx context.Context, tokenBytes []byte, no
 
 func buildWSLUnlockArgs(wslBinary, normOwner string, wait bool, timeout time.Duration, githubBaseURL string) []string {
 	if wslBinary == "" {
-		wslBinary = "ci-gate"
+		wslBinary = "ci-runners"
 	}
 	args := []string{"--exec", wslBinary, "unlock", "--stdin"}
 	if normOwner != "" {
