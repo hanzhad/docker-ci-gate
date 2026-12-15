@@ -72,8 +72,18 @@ func TestCIWorkflowRequiredJobsAndSHAPins(t *testing.T) {
 	}
 }
 
-func TestCIWorkflowPreservesLegacyTestsAndScan(t *testing.T) {
+func TestCIWorkflowTestsAndScan(t *testing.T) {
 	wf := loadCIWorkflow(t)
+
+	rawWorkflow, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatalf("read .github/workflows/ci.yml: %v", err)
+	}
+	for _, legacy := range []string{"ci-" + "gate", "CI_" + "GATE", "docker-ci-" + "gate"} {
+		if strings.Contains(string(rawWorkflow), legacy) {
+			t.Errorf(".github/workflows/ci.yml unexpectedly contains legacy reference %q", legacy)
+		}
+	}
 
 	testJob, ok := wf.Jobs["test"]
 	if !ok {
@@ -88,13 +98,22 @@ func TestCIWorkflowPreservesLegacyTestsAndScan(t *testing.T) {
 	joinedTest := strings.Join(testRuns, "\n")
 	requiredTestCmds := []string{
 		"python3 -m unittest discover -s tests -v",
-		"tests/test-ci-runner-images-blockers.sh",
-		"tests/test-ci-runner-cli-status.sh",
-		"tests/test-ci-runner-gate-scheduler.sh",
+		"bash tests/test-install-sh.sh",
+		"bash tests/test-unlock-sh.sh",
 	}
 	for _, cmd := range requiredTestCmds {
 		if !strings.Contains(joinedTest, cmd) {
 			t.Errorf("test job does not contain %q", cmd)
+		}
+	}
+	forbiddenTestRefs := []string{
+		"test-ci-runner-images-blockers.sh",
+		"test-ci-runner-cli-status.sh",
+		"test-ci-runner-gate-scheduler.sh",
+	}
+	for _, ref := range forbiddenTestRefs {
+		if strings.Contains(joinedTest, ref) {
+			t.Errorf("test job must not reference legacy script %q", ref)
 		}
 	}
 
@@ -113,6 +132,14 @@ func TestCIWorkflowPreservesLegacyTestsAndScan(t *testing.T) {
 		if !strings.Contains(joinedScan, cmd) {
 			t.Errorf("scan job does not contain %q", cmd)
 		}
+	}
+}
+
+func TestLegacyBlockersScriptsRemoved(t *testing.T) {
+	rel := filepath.Join("tests", "test-ci-runner-images-blockers.sh")
+	_, err := os.Stat(filepath.Join("..", "..", rel))
+	if !os.IsNotExist(err) {
+		t.Errorf("expected legacy script %s to be removed, stat err = %v", rel, err)
 	}
 }
 
