@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Prompt for a GitHub PAT silently and pipe it to ci-gate unlock via stdin.
+# Prompt for a GitHub PAT silently and pipe it to ci-runners unlock via stdin.
 set -eu
 
-container="ci-gate"
+container="ci-runners"
 owner=""
 lima=""
 direct=0
@@ -18,15 +18,15 @@ usage() {
   cat <<'EOF'
 Usage: unlock.sh [OPTIONS]
 
-Prompt for a GitHub PAT silently and send it to ci-gate unlock over stdin.
-ci-gate keeps the PAT in RAM (tmpfs), never on disk.
+Prompt for a GitHub PAT silently and send it to ci-runners unlock over stdin.
+ci-runners keeps the PAT in RAM (tmpfs), never on disk.
 
 Options:
-  --owner <owner>       Pass --owner <owner> to ci-gate unlock.
-  --container <name>    Set the target container name (default: ci-gate).
+  --owner <owner>       Pass --owner <owner> to ci-runners unlock.
+  --container <name>    Set the target container name (default: ci-runners).
   --lima <name>         Run docker exec inside the named Lima VM.
-  --direct              Run ci-gate unlock directly without docker exec.
-  --wait                Pass --wait to ci-gate unlock.
+  --direct              Run ci-runners unlock directly without docker exec.
+  --wait                Pass --wait to ci-runners unlock.
   -h, --help            Show this help message and exit.
 EOF
 }
@@ -78,7 +78,7 @@ if [ "$direct" -eq 1 ] && [ -n "$lima" ]; then
   die "Do not combine --direct with --lima."
 fi
 
-printf 'Notice: ci-gate stores your GitHub PAT only in RAM (tmpfs), never written to disk, and wiped on container restart or host reboot.\n' >&2
+printf 'Notice: ci-runners stores your GitHub PAT only in RAM (tmpfs), never written to disk, and wiped on container restart or host reboot.\n' >&2
 printf 'Enter GitHub PAT: ' >&2
 IFS= read -r -s token || true
 if [ -t 0 ]; then
@@ -93,7 +93,7 @@ if [ -z "$token" ]; then
   die "GitHub PAT is empty."
 fi
 
-unlock_args=(ci-gate unlock --stdin)
+unlock_args=(ci-runners unlock --stdin)
 if [ -n "$owner" ]; then
   unlock_args+=(--owner "$owner")
 fi

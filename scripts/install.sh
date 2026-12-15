@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-shot cross-platform installer for ci-gate (macOS Lima, native Linux, WSL2).
+# One-shot cross-platform installer for ci-runners (macOS Lima, native Linux, WSL2).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -8,7 +8,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 DRY_RUN=0
 PROFILE=""
 PROFILE_EXPLICIT=0
-LIMA_NAME="ci-gate"
+LIMA_NAME="ci-runners"
 BIN_PATH=""
 GUEST_BIN_PATH=""
 GUEST_TMP_DIR=""
@@ -35,14 +35,14 @@ usage() {
   cat <<'EOF'
 Usage: scripts/install.sh [options]
 
-Install ci-gate on macOS (Lima), native Linux (sysbox), or WSL2 (kata-dragonball).
+Install ci-runners on macOS (Lima), native Linux (sysbox), or WSL2 (kata-dragonball).
 
 Options:
   --dry-run                  Print planned actions and exit with zero side effects.
   --profile <profile>        Override runtime profile: kata-dragonball, kata-vz, or sysbox.
-  --lima-name <name>         Set the macOS Lima VM name (default: ci-gate).
-  --bin-path <path>          Install a prebuilt ci-gate binary instead of building.
-  --guest-bin-path <path>    Stage a prebuilt Linux arm64 ci-gate binary into the macOS Lima VM.
+  --lima-name <name>         Set the macOS Lima VM name (default: ci-runners).
+  --bin-path <path>          Install a prebuilt ci-runners binary instead of building.
+  --guest-bin-path <path>    Stage a prebuilt Linux arm64 ci-runners binary into the macOS Lima VM.
   --skip-vm                  Skip Homebrew Lima installation and VM startup on macOS.
   --skip-compose             Skip docker compose startup on Linux and WSL2.
   -h, --help                 Show this help text and exit.
@@ -145,7 +145,7 @@ validate_args() {
 }
 
 is_wsl2() {
-  local proc_ver="${CI_GATE_PROC_VERSION:-/proc/version}"
+  local proc_ver="${CI_RUNNERS_PROC_VERSION:-/proc/version}"
   if printf '%s\n' "$KERNEL_REL" | grep -qiE 'microsoft|wsl'; then
     return 0
   fi
@@ -216,8 +216,8 @@ detect_platform() {
 
 lima_template_for_profile() {
   case "$PROFILE" in
-    kata-vz) printf '%s/lima/ci-gate-kata-vz.yaml\n' "$REPO_ROOT" ;;
-    sysbox)  printf '%s/lima/ci-gate-sysbox.yaml\n' "$REPO_ROOT" ;;
+    kata-vz) printf '%s/lima/ci-runners-kata-vz.yaml\n' "$REPO_ROOT" ;;
+    sysbox)  printf '%s/lima/ci-runners-sysbox.yaml\n' "$REPO_ROOT" ;;
     *)       die "no Lima template for profile '$PROFILE'" ;;
   esac
 }
@@ -228,9 +228,9 @@ print_dry_run_plan() {
   if [ -n "$BIN_PATH" ]; then
     log "would install prebuilt binary from $BIN_PATH to $DATA_BIN_PATH"
   elif command -v go >/dev/null 2>&1; then
-    log "would build ci-gate with local go to $DATA_BIN_PATH"
+    log "would build ci-runners with local go to $DATA_BIN_PATH"
   elif command -v docker >/dev/null 2>&1; then
-    log "would build ci-gate with docker golang:1.25 to $DATA_BIN_PATH"
+    log "would build ci-runners with docker golang:1.25 to $DATA_BIN_PATH"
   else
     log "would fail: neither --bin-path, go, nor docker is available"
   fi
@@ -247,11 +247,11 @@ print_dry_run_plan() {
       fi
       log "would run: limactl start --tty=false --name=$LIMA_NAME $tpl"
       if [ -n "$GUEST_BIN_PATH" ]; then
-        log "would stage Linux arm64 binary from $GUEST_BIN_PATH into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-gate"
+        log "would stage Linux arm64 binary from $GUEST_BIN_PATH into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-runners"
       elif command -v go >/dev/null 2>&1; then
-        log "would cross-build Linux arm64 ci-gate with local go and stage into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-gate"
+        log "would cross-build Linux arm64 ci-runners with local go and stage into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-runners"
       elif command -v docker >/dev/null 2>&1; then
-        log "would cross-build Linux arm64 ci-gate with docker golang:1.25 and stage into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-gate"
+        log "would cross-build Linux arm64 ci-runners with docker golang:1.25 and stage into Lima VM '$LIMA_NAME' at /usr/local/bin/ci-runners"
       else
         log "would skip Linux arm64 guest binary staging (neither --guest-bin-path, go, nor docker is available)"
       fi
@@ -283,10 +283,10 @@ install_binary() {
     cp "$BIN_PATH" "$DATA_BIN_PATH"
     chmod 0755 "$DATA_BIN_PATH"
   elif command -v go >/dev/null 2>&1; then
-    log "building ci-gate with local Go toolchain"
+    log "building ci-runners with local Go toolchain"
     (
       cd "$REPO_ROOT"
-      CGO_ENABLED=0 go build -o "$DATA_BIN_PATH" ./cmd/ci-gate
+      CGO_ENABLED=0 go build -o "$DATA_BIN_PATH" ./cmd/ci-runners
     )
     chmod 0755 "$DATA_BIN_PATH"
   elif command -v docker >/dev/null 2>&1; then
@@ -297,7 +297,7 @@ install_binary() {
       arm64|aarch64) goarch="arm64" ;;
       *)             die "unsupported architecture for docker build: $ARCH_NAME" ;;
     esac
-    log "building ci-gate with docker golang:1.25 ($goos/$goarch)"
+    log "building ci-runners with docker golang:1.25 ($goos/$goarch)"
     docker run --rm \
       --user "$(id -u):$(id -g)" \
       -v "$REPO_ROOT:/src:ro" \
@@ -310,7 +310,7 @@ install_binary() {
       -e GOCACHE=/tmp/go-build \
       -e GOMODCACHE=/tmp/go-mod \
       golang:1.25 \
-      go build -o /out/ci-gate ./cmd/ci-gate
+      go build -o /out/ci-runners ./cmd/ci-runners
     chmod 0755 "$DATA_BIN_PATH"
   else
     die "cannot install binary: provide --bin-path, or install go or docker"
@@ -343,23 +343,23 @@ setup_darwin_vm() {
 
 stage_darwin_guest_binary() {
   local src_bin=""
-  local remote_tmp="/tmp/ci-gate.install.$$"
+  local remote_tmp="/tmp/ci-runners.install.$$"
 
   if [ -n "$GUEST_BIN_PATH" ]; then
     src_bin="$GUEST_BIN_PATH"
     log "staging prebuilt Linux arm64 binary from $src_bin into Lima VM '$LIMA_NAME'"
   elif command -v go >/dev/null 2>&1; then
     GUEST_TMP_DIR=$(mktemp -d)
-    src_bin="$GUEST_TMP_DIR/ci-gate"
-    log "cross-building Linux arm64 ci-gate with local Go toolchain for Lima VM '$LIMA_NAME'"
+    src_bin="$GUEST_TMP_DIR/ci-runners"
+    log "cross-building Linux arm64 ci-runners with local Go toolchain for Lima VM '$LIMA_NAME'"
     (
       cd "$REPO_ROOT"
-      GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$src_bin" ./cmd/ci-gate
+      GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$src_bin" ./cmd/ci-runners
     )
   elif command -v docker >/dev/null 2>&1; then
     GUEST_TMP_DIR=$(mktemp -d)
-    src_bin="$GUEST_TMP_DIR/ci-gate"
-    log "cross-building Linux arm64 ci-gate with docker golang:1.25 for Lima VM '$LIMA_NAME'"
+    src_bin="$GUEST_TMP_DIR/ci-runners"
+    log "cross-building Linux arm64 ci-runners with docker golang:1.25 for Lima VM '$LIMA_NAME'"
     docker run --rm \
       --user "$(id -u):$(id -g)" \
       -v "$REPO_ROOT:/src:ro" \
@@ -372,16 +372,16 @@ stage_darwin_guest_binary() {
       -e GOCACHE=/tmp/go-build \
       -e GOMODCACHE=/tmp/go-mod \
       golang:1.25 \
-      go build -o /out/ci-gate ./cmd/ci-gate
+      go build -o /out/ci-runners ./cmd/ci-runners
   else
     log "warning: skipping Linux arm64 guest binary staging (provide --guest-bin-path, or install go or docker)"
     return 0
   fi
 
   limactl copy "$src_bin" "${LIMA_NAME}:${remote_tmp}"
-  limactl shell "$LIMA_NAME" -- sudo install -m 0755 "$remote_tmp" /usr/local/bin/ci-gate
+  limactl shell "$LIMA_NAME" -- sudo install -m 0755 "$remote_tmp" /usr/local/bin/ci-runners
   limactl shell "$LIMA_NAME" -- rm -f "$remote_tmp" >/dev/null 2>&1 || true
-  log "staged /usr/local/bin/ci-gate inside Lima VM '$LIMA_NAME'"
+  log "staged /usr/local/bin/ci-runners inside Lima VM '$LIMA_NAME'"
 }
 
 read_existing_config_profile() {
@@ -427,9 +427,9 @@ write_starter_config() {
 
   mkdir -p "$CONFIG_DIR"
   local host_tag
-  host_tag=$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'ci-gate')
+  host_tag=$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'ci-runners')
   host_tag=$(printf '%s' "$host_tag" | tr -cd 'A-Za-z0-9._-')
-  [ -n "$host_tag" ] || host_tag="ci-gate"
+  [ -n "$host_tag" ] || host_tag="ci-runners"
 
   cat > "$CONFIG_FILE" <<EOF
 host_tag: $host_tag
@@ -451,9 +451,9 @@ EOF
 }
 
 run_setup_check() {
-  log "running ci-gate setup --profile $PROFILE"
+  log "running ci-runners setup --profile $PROFILE"
   if [ "$PLATFORM" = "darwin" ]; then
-    CI_GATE_LIMA_INSTANCE="$LIMA_NAME" "$SYMLINK_PATH" setup --profile "$PROFILE" --config "$CONFIG_FILE"
+    CI_RUNNERS_LIMA_INSTANCE="$LIMA_NAME" "$SYMLINK_PATH" setup --profile "$PROFILE" --config "$CONFIG_FILE"
   else
     "$SYMLINK_PATH" setup --profile "$PROFILE" --config "$CONFIG_FILE"
   fi
@@ -473,8 +473,8 @@ start_compose_stack() {
   (
     cd "$REPO_ROOT"
     DOCKER_GID="$docker_gid" \
-    CI_GATE_CONFIG_DIR="$CONFIG_DIR" \
-    CI_GATE_STATE_DIR="$STATE_DIR" \
+    CI_RUNNERS_CONFIG_DIR="$CONFIG_DIR" \
+    CI_RUNNERS_STATE_DIR="$STATE_DIR" \
     docker compose -f "$REPO_ROOT/docker-compose.yml" up -d --build
   )
 }
@@ -488,13 +488,13 @@ main() {
   CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
   STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 
-  DATA_BIN_DIR="$DATA_HOME/ci-gate/bin"
-  DATA_BIN_PATH="$DATA_BIN_DIR/ci-gate"
+  DATA_BIN_DIR="$DATA_HOME/ci-runners/bin"
+  DATA_BIN_PATH="$DATA_BIN_DIR/ci-runners"
   SYMLINK_DIR="$HOME/.local/bin"
-  SYMLINK_PATH="$SYMLINK_DIR/ci-gate"
-  CONFIG_DIR="$CONFIG_HOME/ci-gate"
+  SYMLINK_PATH="$SYMLINK_DIR/ci-runners"
+  CONFIG_DIR="$CONFIG_HOME/ci-runners"
   CONFIG_FILE="$CONFIG_DIR/config.yaml"
-  STATE_DIR="$STATE_HOME/ci-gate"
+  STATE_DIR="$STATE_HOME/ci-runners"
 
   reconcile_config_profile
 
@@ -518,7 +518,7 @@ main() {
   fi
 
   log "installation complete (profile: $PROFILE)"
-  log "next steps: unlock a PAT via 'ci-gate unlock --owner <owner> --stdin' and run 'ci-gate doctor'"
+  log "next steps: unlock a PAT via 'ci-runners unlock --owner <owner> --stdin' and run 'ci-runners doctor'"
 }
 
 main "$@"

@@ -1,10 +1,10 @@
-# Register the logon task that makes the gate survive a reboot on a Windows
+# Register the logon task that makes ci-runners survive a reboot on a Windows
 # host (WSL2 variant). Run in your own PowerShell; no elevation
 # needed. Run again to update; -Remove to take it out.
 #
 #   ci-runner keepalive   hidden    holds the WSL VM open (WSL stops it when
 #                                   no Windows process is attached, whatever
-#                                   runs inside - docker and the gate included)
+#                                   runs inside - docker and ci-runners included)
 #
 # The PIN window is managed separately by hanzhad/pin-vault
 # (windows/install-logon-task.ps1).
