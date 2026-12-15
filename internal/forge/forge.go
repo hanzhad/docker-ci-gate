@@ -72,7 +72,7 @@ type RateLimitState struct {
 	Throttled bool       `json:"throttled"`
 }
 
-// Client defines the forge operations required by the ci-gate scheduler and daemon.
+// Client defines the forge operations required by the ci-runners scheduler and daemon.
 type Client interface {
 	CheckPrivate(ctx context.Context, repo string) error
 	ListQueuedRuns(ctx context.Context, repo string) ([]WorkflowRun, error)

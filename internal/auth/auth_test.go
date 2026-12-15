@@ -335,13 +335,19 @@ func TestAPITokenRejectsBadContent(t *testing.T) {
 func TestUnlockValidateAndStoreOwnerDiscoveryAndExpiry(t *testing.T) {
 	const testToken = "synthetic-pat-unlock-0001"
 
+	if DefaultPATDir != "/run/ci-runners/pat.d" {
+		t.Fatalf("DefaultPATDir = %q, want /run/ci-runners/pat.d", DefaultPATDir)
+	}
+
 	var seenAuth string
+	var seenUA string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/user" || r.Method != http.MethodGet {
 			http.NotFound(w, r)
 			return
 		}
 		seenAuth = r.Header.Get("Authorization")
+		seenUA = r.Header.Get("User-Agent")
 		w.Header().Set("GitHub-Authentication-Token-Expiration", "2027-06-01 00:00:00 UTC")
 		_, _ = io.WriteString(w, `{"login":"Octo-User"}`)
 	}))
@@ -359,6 +365,9 @@ func TestUnlockValidateAndStoreOwnerDiscoveryAndExpiry(t *testing.T) {
 	}
 	if seenAuth != "Bearer "+testToken {
 		t.Fatalf("Authorization header = %q, want Bearer <token>", seenAuth)
+	}
+	if seenUA != "self-hosted-ci-runners" {
+		t.Fatalf("User-Agent header = %q, want self-hosted-ci-runners", seenUA)
 	}
 
 	store := NewPATStore(patDir, WithTmpfsChecker(okTmpfs))
@@ -455,43 +464,50 @@ func configureDummyPlatformUnlock(t *testing.T, client *UnlockClient) {
 
 func TestBuildLimaUnlockArgs(t *testing.T) {
 	cases := []struct {
-		name     string
-		envInst  string
-		instance string
-		binary   string
-		owner    string
-		wait     bool
-		timeout  time.Duration
-		ghURL    string
-		want     []string
+		name      string
+		envInst   string
+		legacyEnv string
+		instance  string
+		binary    string
+		owner     string
+		wait      bool
+		timeout   time.Duration
+		ghURL     string
+		want      []string
 	}{
 		{
 			name: "defaults-without-env",
-			want: []string{"shell", "ci-gate", "--", "ci-gate", "unlock", "--stdin"},
+			want: []string{"shell", "ci-runners", "--", "ci-runners", "unlock", "--stdin"},
+		},
+		{
+			name:      "legacy-env-ignored",
+			legacyEnv: "legacy-vm",
+			want:      []string{"shell", "ci-runners", "--", "ci-runners", "unlock", "--stdin"},
 		},
 		{
 			name:    "env-instance-and-flags",
-			envInst: "ci-gate-sysbox",
+			envInst: "ci-runners-sysbox",
 			owner:   "octo-user",
 			wait:    true,
 			timeout: 300 * time.Second,
-			want:    []string{"shell", "ci-gate-sysbox", "--", "ci-gate", "unlock", "--stdin", "--owner", "octo-user", "--wait", "--timeout", "5m0s"},
+			want:    []string{"shell", "ci-runners-sysbox", "--", "ci-runners", "unlock", "--stdin", "--owner", "octo-user", "--wait", "--timeout", "5m0s"},
 		},
 		{
 			name:     "explicit-instance-binary-and-url",
-			envInst:  "ci-gate-sysbox",
+			envInst:  "ci-runners-sysbox",
 			instance: "custom-vm",
-			binary:   "/usr/local/bin/ci-gate",
+			binary:   "/usr/local/bin/ci-runners",
 			owner:    "octo",
 			timeout:  45 * time.Second,
 			ghURL:    " http://127.0.0.1:18080 ",
-			want:     []string{"shell", "custom-vm", "--", "/usr/local/bin/ci-gate", "unlock", "--stdin", "--owner", "octo", "--timeout", "45s", "--github-url", "http://127.0.0.1:18080"},
+			want:     []string{"shell", "custom-vm", "--", "/usr/local/bin/ci-runners", "unlock", "--stdin", "--owner", "octo", "--timeout", "45s", "--github-url", "http://127.0.0.1:18080"},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("CI_GATE_LIMA_INSTANCE", tc.envInst)
+			t.Setenv("CI_"+"GATE_LIMA_INSTANCE", tc.legacyEnv)
+			t.Setenv("CI_RUNNERS_LIMA_INSTANCE", tc.envInst)
 			got := BuildLimaUnlockArgs(tc.instance, tc.binary, tc.owner, tc.wait, tc.timeout, tc.ghURL)
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("BuildLimaUnlockArgs = %v, want %v", got, tc.want)

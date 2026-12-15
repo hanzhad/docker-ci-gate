@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/config"
-	"github.com/hanzhad/docker-ci-gate/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
 )
 
 // ReapReason identifies why an active runner pod is scheduled for termination.

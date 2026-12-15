@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 )
 
 const (
@@ -65,7 +65,7 @@ type PATStore struct {
 	tmpfsChecker TmpfsChecker
 }
 
-// NewPATStore creates a PATStore rooted at patDir (typically /run/gate/pat.d).
+// NewPATStore creates a PATStore rooted at patDir (typically /run/ci-runners/pat.d).
 func NewPATStore(patDir string, opts ...PATStoreOption) *PATStore {
 	cleanPatDir := filepath.Clean(patDir)
 	s := &PATStore{

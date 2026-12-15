@@ -78,7 +78,7 @@ type Paths struct {
 	PauseFile        string `yaml:"pause_file"`
 }
 
-// Config holds the full ci-gate configuration.
+// Config holds the full ci-runners configuration.
 type Config struct {
 	HostTag                 string                `yaml:"host_tag"`
 	RuntimeProfile          RuntimeProfile        `yaml:"runtime_profile"`
@@ -127,18 +127,18 @@ func ResolvePaths() Paths {
 		xdgData = filepath.Join(home, ".local", "share")
 	}
 
-	stateDir := filepath.Join(xdgState, "ci-gate")
+	stateDir := filepath.Join(xdgState, "ci-runners")
 
 	return Paths{
-		ConfigFile:       filepath.Join(xdgConfig, "ci-gate", "config.yaml"),
+		ConfigFile:       filepath.Join(xdgConfig, "ci-runners", "config.yaml"),
 		StateDir:         stateDir,
 		APITokenFile:     filepath.Join(stateDir, "api.token"),
-		DataBinDir:       filepath.Join(xdgData, "ci-gate", "bin", "ci-gate"),
+		DataBinDir:       filepath.Join(xdgData, "ci-runners", "bin", "ci-runners"),
 		MachineLimitsDir: filepath.Join(xdgConfig, "machine-limits"),
-		RunDir:           "/run/gate",
-		PATDir:           "/run/gate/pat.d",
-		ControlSocket:    "/run/gate/api.sock",
-		PauseFile:        "/run/gate/paused",
+		RunDir:           "/run/ci-runners",
+		PATDir:           "/run/ci-runners/pat.d",
+		ControlSocket:    "/run/ci-runners/api.sock",
+		PauseFile:        "/run/ci-runners/paused",
 	}
 }
 
@@ -185,7 +185,7 @@ func DefaultConfig() Config {
 		MegaDrainWarnSeconds:    1800,
 		MaxBusySeconds:          2700,
 		ControlAddr:             "127.0.0.1:47291",
-		ControlSocket:           "/run/gate/api.sock",
+		ControlSocket:           "/run/ci-runners/api.sock",
 		Paths:                   ResolvePaths(),
 	}
 }

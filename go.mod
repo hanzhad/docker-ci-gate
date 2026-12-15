@@ -1,4 +1,4 @@
-module github.com/hanzhad/docker-ci-gate
+module github.com/hanzhad/self-hosted-ci-runners
 
 go 1.25
 

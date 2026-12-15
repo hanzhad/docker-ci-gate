@@ -15,15 +15,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
-	"github.com/hanzhad/docker-ci-gate/internal/daemon"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
 )
 
 const (
 	// DefaultTCPAddr is the default loopback TCP listen address for the Control API.
 	DefaultTCPAddr = "127.0.0.1:47291"
 	// DefaultSocketPath is the default Unix domain socket path for the Control API.
-	DefaultSocketPath = "/run/gate/api.sock"
+	DefaultSocketPath = "/run/ci-runners/api.sock"
 	// DefaultSocketMode is the default permission mode for the Unix socket.
 	DefaultSocketMode os.FileMode = 0o660
 	// DefaultSocketGroup is the default Unix socket group when running as root.
@@ -42,15 +42,15 @@ type Options struct {
 	TCPAddr             string
 	AllowNonLoopbackTCP bool
 	APIToken            auth.APIToken
-	SocketPath        string
-	SocketMode        os.FileMode
-	SocketGroup       string
-	SocketGroupGID    *int
-	ReadHeaderTimeout time.Duration
-	ReadTimeout       time.Duration
-	WriteTimeout      time.Duration
-	IdleTimeout       time.Duration
-	Logf              func(string, ...any)
+	SocketPath          string
+	SocketMode          os.FileMode
+	SocketGroup         string
+	SocketGroupGID      *int
+	ReadHeaderTimeout   time.Duration
+	ReadTimeout         time.Duration
+	WriteTimeout        time.Duration
+	IdleTimeout         time.Duration
+	Logf                func(string, ...any)
 }
 
 // Server serves the Control API over an authenticated loopback TCP listener

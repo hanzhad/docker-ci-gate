@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/gitmirror"
-	"github.com/hanzhad/docker-ci-gate/internal/network"
-	"github.com/hanzhad/docker-ci-gate/internal/registry"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/gitmirror"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/registry"
 )
 
 const (

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 )
 
 type fakeFileInfo struct {

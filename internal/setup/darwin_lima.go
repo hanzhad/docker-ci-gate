@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"gopkg.in/yaml.v3"
 )
 

@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/hanzhad/docker-ci-gate/internal/podinit"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/podinit"
 )
 
 var version = "v2.0.0-dev"

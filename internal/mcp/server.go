@@ -92,7 +92,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 					"tools": map[string]any{},
 				},
 				"serverInfo": map[string]string{
-					"name":    "ci-gate",
+					"name":    "ci-runners",
 					"version": ver,
 				},
 			},
@@ -106,12 +106,12 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 				"tools": []map[string]any{
 					{
 						"name":        "ci_status",
-						"description": "Return the current ci-gate v2 status snapshot from the Control API.",
+						"description": "Return the current ci-runners v2 status snapshot from the Control API.",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
 					{
 						"name":        "ci_doctor",
-						"description": "Check ci-gate Control API health and return any connection or health error.",
+						"description": "Check ci-runners Control API health and return any connection or health error.",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
 					{

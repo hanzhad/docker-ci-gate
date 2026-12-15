@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 )
 
 var semverRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"syscall"
 
-	"github.com/hanzhad/docker-ci-gate/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
 )
 
 func isPipeFD(fd int) bool {
