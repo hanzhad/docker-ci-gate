@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test specification for scripts/install.sh (cross-platform ci-gate installer).
+# Test specification for scripts/install.sh (cross-platform ci-runners installer).
 set -u
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -30,6 +30,7 @@ check() {
 rc_zero() { [ "$RC" -eq 0 ]; }
 rc_nonzero() { [ "$RC" -ne 0 ]; }
 out_has() { printf '%s\n' "$OUT" | grep -Eq -- "$1"; }
+out_lacks_re() { ! printf '%s\n' "$OUT" | grep -Eq -- "$1"; }
 called() { grep -Eq -- "$1" "$CALLS"; }
 not_called() { ! grep -Eq -- "$1" "$CALLS"; }
 called_before() {
@@ -40,6 +41,12 @@ called_before() {
   [ -n "$l1" ] && [ -n "$l2" ] && [ "$l1" -lt "$l2" ]
 }
 file_has() { [ -f "$1" ] && grep -Eq -- "$2" "$1"; }
+file_lacks() { [ -f "$1" ] && ! grep -Eq -- "$2" "$1"; }
+
+LEGACY_SLUG="ci-""gate"
+LEGACY_PREFIX="CI_""GATE"
+LEGACY_REPO="docker-${LEGACY_SLUG}"
+LEGACY_RE="${LEGACY_SLUG}|${LEGACY_PREFIX}|${LEGACY_REPO}"
 is_exec_file() { [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ]; }
 is_symlink_to() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
 
@@ -60,18 +67,27 @@ fresh() {
   HOME_DIR="$T/home"
   MOCKBIN="$T/mockbin"
   CALLS="$T/calls.log"
-  PREBUILT="$T/prebuilt-ci-gate"
+  PREBUILT="$T/prebuilt-ci-runners"
   PROC_VER="$T/proc-version"
   mkdir -p "$HOME_DIR" "$MOCKBIN"
   : > "$CALLS"
   printf 'Linux version 6.8.0-generic (gcc)\n' > "$PROC_VER"
   cat > "$PREBUILT" <<'STUB'
 #!/usr/bin/env bash
-printf 'ci-gate %s\n' "$*" >> "$CALLS"
+printf 'ci-runners_env CI_RUNNERS_LIMA_INSTANCE=%s\n' "${CI_RUNNERS_LIMA_INSTANCE:-}" >> "$CALLS"
+printf 'ci-runners %s\n' "$*" >> "$CALLS"
 STUB
   chmod +x "$PREBUILT"
   OUT=""
   RC=0
+}
+
+mock_hostname_fail() {
+  cat > "$MOCKBIN/hostname" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+  chmod +x "$MOCKBIN/hostname"
 }
 
 mock_uname() {
@@ -157,7 +173,8 @@ if [ "${1:-}" = "build" ]; then
     mkdir -p "$(dirname "$out_arg")"
     cat > "$out_arg" <<'STUB'
 #!/usr/bin/env bash
-printf 'ci-gate %s\n' "$*" >> "$CALLS"
+printf 'ci-runners_env CI_RUNNERS_LIMA_INSTANCE=%s\n' "${CI_RUNNERS_LIMA_INSTANCE:-}" >> "$CALLS"
+printf 'ci-runners %s\n' "$*" >> "$CALLS"
 STUB
     chmod +x "$out_arg"
   fi
@@ -170,6 +187,9 @@ EOF
 mock_docker() {
   cat > "$MOCKBIN/docker" <<'EOF'
 #!/usr/bin/env bash
+if [ "${1:-}" = "compose" ]; then
+  printf 'docker_env CI_RUNNERS_CONFIG_DIR=%s CI_RUNNERS_STATE_DIR=%s\n' "${CI_RUNNERS_CONFIG_DIR:-}" "${CI_RUNNERS_STATE_DIR:-}" >> "$CALLS"
+fi
 printf 'docker %s\n' "$*" >> "$CALLS"
 if [ "${1:-}" = "run" ]; then
   declare -a mount_hosts=()
@@ -232,7 +252,8 @@ if [ "${1:-}" = "run" ]; then
     mkdir -p "$(dirname "$host_out")"
     cat > "$host_out" <<'STUB'
 #!/usr/bin/env bash
-printf 'ci-gate %s\n' "$*" >> "$CALLS"
+printf 'ci-runners_env CI_RUNNERS_LIMA_INSTANCE=%s\n' "${CI_RUNNERS_LIMA_INSTANCE:-}" >> "$CALLS"
+printf 'ci-runners %s\n' "$*" >> "$CALLS"
 STUB
     chmod +x "$host_out"
   fi
@@ -248,7 +269,26 @@ run_installer() {
       HOME="$HOME_DIR" \
       PATH="$MOCKBIN:$SYSBIN" \
       CALLS="$CALLS" \
-      CI_GATE_PROC_VERSION="$PROC_VER" \
+      CI_RUNNERS_PROC_VERSION="$PROC_VER" \
+      bash "$INSTALLER" "$@" 2>&1
+  )
+  RC=$?
+}
+
+run_installer_with_legacy_env() {
+  local legacy_proc=$1
+  shift
+  OUT=$(
+    env -i \
+      HOME="$HOME_DIR" \
+      PATH="$MOCKBIN:$SYSBIN" \
+      CALLS="$CALLS" \
+      CI_RUNNERS_PROC_VERSION="$PROC_VER" \
+      "${LEGACY_PREFIX}_PROC_VERSION=$legacy_proc" \
+      "${LEGACY_PREFIX}_BIN=$T/legacy-bin" \
+      "${LEGACY_PREFIX}_STATE_DIR=$T/legacy-state" \
+      "${LEGACY_PREFIX}_CONFIG_DIR=$T/legacy-config" \
+      "${LEGACY_PREFIX}_LIMA_INSTANCE=legacy-vm" \
       bash "$INSTALLER" "$@" 2>&1
   )
   RC=$?
@@ -260,6 +300,7 @@ run_installer() {
 check "installer file exists" test -f "$INSTALLER"
 check "installer is executable" test -x "$INSTALLER"
 check "installer passes bash -n" bash -n "$INSTALLER"
+check "installer contains zero legacy references" file_lacks "$INSTALLER" "$LEGACY_RE"
 
 # ==============================================================================
 # 2. --help documents all required flags
@@ -271,6 +312,8 @@ check "--help exits 0" rc_zero
 for flag in --dry-run --profile --lima-name --bin-path --skip-vm --skip-compose --help; do
   check "--help documents $flag" out_has "$flag"
 done
+check "--help mentions ci-runners" out_has 'ci-runners'
+check "--help contains zero legacy references" out_lacks_re "$LEGACY_RE"
 
 # ==============================================================================
 # 3. Argument validation errors
@@ -307,18 +350,21 @@ mock_go
 mock_docker
 run_installer --dry-run --bin-path "$PREBUILT"
 check "--dry-run exits 0" rc_zero
-check "--dry-run does not install binary" test ! -e "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
-check "--dry-run does not create symlink" test ! -e "$HOME_DIR/.local/bin/ci-gate"
-check "--dry-run does not write config" test ! -e "$HOME_DIR/.config/ci-gate/config.yaml"
+check "--dry-run does not install binary" test ! -e "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
+check "--dry-run does not create symlink" test ! -e "$HOME_DIR/.local/bin/ci-runners"
+check "--dry-run does not write config" test ! -e "$HOME_DIR/.config/ci-runners/config.yaml"
 check "--dry-run does not call brew" not_called '^brew '
 check "--dry-run does not start Lima" not_called '^limactl start'
-check "--dry-run does not run ci-gate setup" not_called '^ci-gate setup'
+check "--dry-run does not run ci-runners setup" not_called '^ci-runners setup'
 check "--dry-run does not run docker compose" not_called '^docker compose'
+check "--dry-run plans ci-runners-kata-vz.yaml" out_has 'ci-runners-kata-vz\.yaml'
+check "--dry-run plans /usr/local/bin/ci-runners" out_has '/usr/local/bin/ci-runners'
+check "--dry-run contains zero legacy references" out_lacks_re "$LEGACY_RE"
 
 # ==============================================================================
 # 5. macOS Apple Silicon detection, Lima install/start, --lima-name, --skip-vm
 # ==============================================================================
-# 5a. M3/M4 without limactl -> brew install lima, kata-vz, ci-gate-kata-vz.yaml
+# 5a. M3/M4 without limactl -> brew install lima, kata-vz, ci-runners-kata-vz.yaml
 fresh
 mock_uname Darwin 24.0.0 arm64
 mock_sysctl "Apple M3 Pro" 1
@@ -326,10 +372,11 @@ mock_brew
 run_installer --bin-path "$PREBUILT"
 check "Darwin M3 install exits 0" rc_zero
 check "Darwin M3 installs lima via brew when missing" called '^brew install lima'
-check "Darwin M3 starts Lima with default name and kata-vz template" called '^limactl start .*--name[= ]ci-gate.*ci-gate-kata-vz\.yaml'
-check "kata-vz template enforces mounts: []" file_has "$HERE/lima/ci-gate-kata-vz.yaml" '^mounts: \[\]$'
-check "Darwin M3 writes kata-vz runtime_profile in config" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^runtime_profile:[[:space:]]*kata-vz$'
-check "Darwin M3 runs ci-gate setup --profile kata-vz" called '^ci-gate setup .*--profile[= ]kata-vz'
+check "Darwin M3 starts Lima with default name and kata-vz template" called '^limactl start .*--name[= ]ci-runners.*ci-runners-kata-vz\.yaml'
+check "kata-vz template enforces mounts: []" file_has "$HERE/lima/ci-runners-kata-vz.yaml" '^mounts: \[\]$'
+check "Darwin M3 writes kata-vz runtime_profile in config" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-vz$'
+check "Darwin M3 sets CI_RUNNERS_LIMA_INSTANCE=ci-runners" called '^ci-runners_env CI_RUNNERS_LIMA_INSTANCE=ci-runners$'
+check "Darwin M3 runs ci-runners setup --profile kata-vz" called '^ci-runners setup .*--profile[= ]kata-vz'
 
 # 5b. M4 with limactl present and custom --lima-name -> skips brew
 fresh
@@ -340,19 +387,20 @@ mock_limactl
 run_installer --bin-path "$PREBUILT" --lima-name custom-vm
 check "Darwin M4 custom --lima-name exits 0" rc_zero
 check "Darwin M4 skips brew when limactl present" not_called '^brew '
-check "Darwin M4 uses custom --lima-name" called '^limactl start .*--name[= ]custom-vm.*ci-gate-kata-vz\.yaml'
+check "Darwin M4 uses custom --lima-name" called '^limactl start .*--name[= ]custom-vm.*ci-runners-kata-vz\.yaml'
+check "Darwin M4 sets CI_RUNNERS_LIMA_INSTANCE=custom-vm" called '^ci-runners_env CI_RUNNERS_LIMA_INSTANCE=custom-vm$'
 
-# 5c. M1/M2 -> selects sysbox and lima/ci-gate-sysbox.yaml
+# 5c. M1/M2 -> selects sysbox and lima/ci-runners-sysbox.yaml
 fresh
 mock_uname Darwin 23.6.0 arm64
 mock_sysctl "Apple M2 Max" 1
 mock_limactl
 run_installer --bin-path "$PREBUILT"
 check "Darwin M2 install exits 0" rc_zero
-check "Darwin M2 starts Lima with sysbox template" called '^limactl start .*--name[= ]ci-gate.*ci-gate-sysbox\.yaml'
-check "sysbox template enforces mounts: []" file_has "$HERE/lima/ci-gate-sysbox.yaml" '^mounts: \[\]$'
-check "Darwin M2 writes sysbox runtime_profile in config" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
-check "Darwin M2 runs ci-gate setup --profile sysbox" called '^ci-gate setup .*--profile[= ]sysbox'
+check "Darwin M2 starts Lima with sysbox template" called '^limactl start .*--name[= ]ci-runners.*ci-runners-sysbox\.yaml'
+check "sysbox template enforces mounts: []" file_has "$HERE/lima/ci-runners-sysbox.yaml" '^mounts: \[\]$'
+check "Darwin M2 writes sysbox runtime_profile in config" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
+check "Darwin M2 runs ci-runners setup --profile sysbox" called '^ci-runners setup .*--profile[= ]sysbox'
 
 # 5d. --skip-vm skips brew and Lima while still installing binary and running setup
 fresh
@@ -363,9 +411,9 @@ run_installer --bin-path "$PREBUILT" --skip-vm
 check "Darwin --skip-vm exits 0" rc_zero
 check "Darwin --skip-vm skips brew" not_called '^brew '
 check "Darwin --skip-vm skips limactl" not_called '^limactl '
-check "Darwin --skip-vm installs binary" is_exec_file "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
-check "Darwin --skip-vm creates symlink" is_symlink_to "$HOME_DIR/.local/bin/ci-gate" "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
-check "Darwin --skip-vm runs ci-gate setup --profile kata-vz" called '^ci-gate setup .*--profile[= ]kata-vz'
+check "Darwin --skip-vm installs binary" is_exec_file "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
+check "Darwin --skip-vm creates symlink" is_symlink_to "$HOME_DIR/.local/bin/ci-runners" "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
+check "Darwin --skip-vm runs ci-runners setup --profile kata-vz" called '^ci-runners setup .*--profile[= ]kata-vz'
 
 # ==============================================================================
 # 6. Native Linux (sysbox) vs WSL2 (kata-dragonball) + --profile override
@@ -376,8 +424,8 @@ mock_uname Linux 6.8.0-generic x86_64
 mock_docker
 run_installer --bin-path "$PREBUILT" --skip-compose
 check "Native Linux exits 0" rc_zero
-check "Native Linux selects sysbox in config" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
-check "Native Linux runs ci-gate setup --profile sysbox" called '^ci-gate setup .*--profile[= ]sysbox'
+check "Native Linux selects sysbox in config" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
+check "Native Linux runs ci-runners setup --profile sysbox" called '^ci-runners setup .*--profile[= ]sysbox'
 
 # 6b. WSL2 defaults to kata-dragonball
 fresh
@@ -386,8 +434,8 @@ printf 'Linux version 6.6.87.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
 mock_docker
 run_installer --bin-path "$PREBUILT" --skip-compose
 check "WSL2 exits 0" rc_zero
-check "WSL2 selects kata-dragonball in config" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
-check "WSL2 runs ci-gate setup --profile kata-dragonball" called '^ci-gate setup .*--profile[= ]kata-dragonball'
+check "WSL2 selects kata-dragonball in config" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
+check "WSL2 runs ci-runners setup --profile kata-dragonball" called '^ci-runners setup .*--profile[= ]kata-dragonball'
 
 # 6c. Explicit --profile override on Native Linux
 fresh
@@ -395,8 +443,22 @@ mock_uname Linux 6.8.0-generic x86_64
 mock_docker
 run_installer --bin-path "$PREBUILT" --profile kata-dragonball --skip-compose
 check "Explicit --profile override exits 0" rc_zero
-check "Explicit --profile writes overridden runtime_profile" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
-check "Explicit --profile passes override to ci-gate setup" called '^ci-gate setup .*--profile[= ]kata-dragonball'
+check "Explicit --profile writes overridden runtime_profile" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
+check "Explicit --profile passes override to ci-runners setup" called '^ci-runners setup .*--profile[= ]kata-dragonball'
+
+# 6d. Legacy env vars are ignored on Native Linux
+fresh
+mock_uname Linux 6.8.0-generic x86_64
+mock_docker
+WSL_PROC_VER="$T/wsl-proc-version"
+printf 'Linux version 6.6.87.2-microsoft-standard-WSL2 (gcc)\n' > "$WSL_PROC_VER"
+run_installer_with_legacy_env "$WSL_PROC_VER" --bin-path "$PREBUILT"
+check "legacy env vars run exits 0" rc_zero
+check "legacy PROC_VERSION env var is ignored (remains sysbox)" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
+check "legacy BIN env var is ignored (installs ci-runners path)" is_exec_file "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
+check "legacy CONFIG_DIR env var is not created" test ! -e "$T/legacy-config"
+check "legacy STATE_DIR env var is not created" test ! -e "$T/legacy-state"
+check "docker compose receives CI_RUNNERS_CONFIG_DIR and CI_RUNNERS_STATE_DIR" called "^docker_env CI_RUNNERS_CONFIG_DIR=$HOME_DIR/.config/ci-runners CI_RUNNERS_STATE_DIR=$HOME_DIR/.local/state/ci-runners$"
 
 # ==============================================================================
 # 7. Binary installation: --bin-path, local go build, docker golang:1.25 fallback
@@ -408,8 +470,8 @@ mock_go
 mock_docker
 run_installer --bin-path "$PREBUILT" --skip-compose
 check "--bin-path exits 0" rc_zero
-check "--bin-path installs executable binary" is_exec_file "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
-check "--bin-path symlinks ~/.local/bin/ci-gate" is_symlink_to "$HOME_DIR/.local/bin/ci-gate" "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
+check "--bin-path installs executable binary" is_exec_file "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
+check "--bin-path symlinks ~/.local/bin/ci-runners" is_symlink_to "$HOME_DIR/.local/bin/ci-runners" "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
 check "--bin-path does not call go build" not_called '^go build'
 check "--bin-path does not call docker run" not_called '^docker run'
 
@@ -420,9 +482,9 @@ mock_go
 mock_docker
 run_installer --skip-compose
 check "go build fallback exits 0" rc_zero
-check "go build fallback invokes go build" called '^go build '
-check "go build fallback installs executable binary" is_exec_file "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
-check "go build fallback symlinks ~/.local/bin/ci-gate" is_symlink_to "$HOME_DIR/.local/bin/ci-gate" "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
+check "go build fallback builds ./cmd/ci-runners" called '^go build .*\./cmd/ci-runners$'
+check "go build fallback installs executable binary" is_exec_file "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
+check "go build fallback symlinks ~/.local/bin/ci-runners" is_symlink_to "$HOME_DIR/.local/bin/ci-runners" "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
 check "go build fallback does not invoke docker run" not_called '^docker run'
 
 # 7c. Docker golang:1.25 fallback when neither --bin-path nor go is present
@@ -431,34 +493,42 @@ mock_uname Linux 6.8.0-generic x86_64
 mock_docker
 run_installer --skip-compose
 check "docker build fallback exits 0" rc_zero
-check "docker build fallback invokes docker run with golang:1.25" called '^docker run .*golang:1\.25'
+check "docker build fallback invokes docker run with golang:1.25 and ./cmd/ci-runners" called '^docker run .*golang:1\.25.*go build -o /out/ci-runners \./cmd/ci-runners$'
 check "docker build fallback runs as host user" called "^docker run .*--user[= ]$(id -u):$(id -g)"
-check "docker build fallback installs executable binary" is_exec_file "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
-check "docker build fallback symlinks ~/.local/bin/ci-gate" is_symlink_to "$HOME_DIR/.local/bin/ci-gate" "$HOME_DIR/.local/share/ci-gate/bin/ci-gate"
+check "docker build fallback installs executable binary" is_exec_file "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
+check "docker build fallback symlinks ~/.local/bin/ci-runners" is_symlink_to "$HOME_DIR/.local/bin/ci-runners" "$HOME_DIR/.local/share/ci-runners/bin/ci-runners"
 
 # ==============================================================================
-# 8. Starter config preservation and runtime_profile reconciliation
+# 8. Starter config preservation, fallback host_tag, and runtime_profile reconciliation
 # ==============================================================================
 fresh
 mock_uname Linux 6.8.0-generic x86_64
 mock_docker
-mkdir -p "$HOME_DIR/.config/ci-gate"
-printf 'host_tag: keep-existing\nruntime_profile: kata-dragonball\n' > "$HOME_DIR/.config/ci-gate/config.yaml"
+mkdir -p "$HOME_DIR/.config/ci-runners"
+printf 'host_tag: keep-existing\nruntime_profile: kata-dragonball\n' > "$HOME_DIR/.config/ci-runners/config.yaml"
 run_installer --bin-path "$PREBUILT" --skip-compose
 check "existing config run exits 0" rc_zero
-check "existing config is not overwritten" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^host_tag: keep-existing$'
-check "existing config reconciles runtime_profile for setup" called '^ci-gate setup .*--profile[= ]kata-dragonball'
+check "existing config is not overwritten" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^host_tag: keep-existing$'
+check "existing config reconciles runtime_profile for setup" called '^ci-runners setup .*--profile[= ]kata-dragonball'
 
 fresh
 mock_uname Linux 6.8.0-generic x86_64
 mock_docker
-mkdir -p "$HOME_DIR/.config/ci-gate"
-printf 'host_tag: keep-existing\nruntime_profile: kata-dragonball\n' > "$HOME_DIR/.config/ci-gate/config.yaml"
+mkdir -p "$HOME_DIR/.config/ci-runners"
+printf 'host_tag: keep-existing\nruntime_profile: kata-dragonball\n' > "$HOME_DIR/.config/ci-runners/config.yaml"
 run_installer --bin-path "$PREBUILT" --profile sysbox --skip-compose
 check "mismatched --profile against existing config exits non-zero" rc_nonzero
 check "mismatched --profile reports mismatch error" out_has 'mismatch'
-check "mismatched --profile preserves existing config" file_has "$HOME_DIR/.config/ci-gate/config.yaml" '^host_tag: keep-existing$'
-check "mismatched --profile does not run ci-gate setup" not_called '^ci-gate setup'
+check "mismatched --profile preserves existing config" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^host_tag: keep-existing$'
+check "mismatched --profile does not run ci-runners setup" not_called '^ci-runners setup'
+
+fresh
+mock_uname Linux 6.8.0-generic x86_64
+mock_hostname_fail
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "fallback host_tag run exits 0" rc_zero
+check "fallback host_tag defaults to ci-runners when hostname fails" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^host_tag: ci-runners$'
 
 # ==============================================================================
 # 9. docker compose step vs --skip-compose
@@ -469,7 +539,8 @@ mock_docker
 run_installer --bin-path "$PREBUILT"
 check "default Linux run exits 0" rc_zero
 check "default Linux run invokes docker compose up" called '^docker compose .*up'
-check "default Linux run invokes ci-gate setup" called '^ci-gate setup .*--profile[= ]sysbox'
+check "default Linux run passes CI_RUNNERS_CONFIG_DIR and CI_RUNNERS_STATE_DIR" called "^docker_env CI_RUNNERS_CONFIG_DIR=$HOME_DIR/.config/ci-runners CI_RUNNERS_STATE_DIR=$HOME_DIR/.local/state/ci-runners$"
+check "default Linux run invokes ci-runners setup" called '^ci-runners setup .*--profile[= ]sysbox'
 
 fresh
 mock_uname Linux 6.8.0-generic x86_64
@@ -477,7 +548,7 @@ mock_docker
 run_installer --bin-path "$PREBUILT" --skip-compose
 check "--skip-compose exits 0" rc_zero
 check "--skip-compose skips docker compose" not_called '^docker compose'
-check "--skip-compose still invokes ci-gate setup" called '^ci-gate setup .*--profile[= ]sysbox'
+check "--skip-compose still invokes ci-runners setup" called '^ci-runners setup .*--profile[= ]sysbox'
 
 # ==============================================================================
 # 10. macOS Lima guest binary staging (--guest-bin-path, cross-build, --skip-vm)
@@ -505,7 +576,8 @@ if [ "${1:-}" = "build" ]; then
     mkdir -p "$(dirname "$out_arg")"
     cat > "$out_arg" <<'STUB'
 #!/usr/bin/env bash
-printf 'ci-gate %s\n' "$*" >> "$CALLS"
+printf 'ci-runners_env CI_RUNNERS_LIMA_INSTANCE=%s\n' "${CI_RUNNERS_LIMA_INSTANCE:-}" >> "$CALLS"
+printf 'ci-runners %s\n' "$*" >> "$CALLS"
 STUB
     chmod +x "$out_arg"
   fi
@@ -528,23 +600,23 @@ check "missing --guest-bin-path value exits non-zero" rc_nonzero
 run_installer --guest-bin-path "$T/does-not-exist"
 check "non-existent --guest-bin-path exits non-zero" rc_nonzero
 
-# 10b. --guest-bin-path stages provided Linux arm64 binary into Lima VM before ci-gate setup without go build
+# 10b. --guest-bin-path stages provided Linux arm64 binary into Lima VM before ci-runners setup without go build
 fresh
 mock_uname Darwin 24.0.0 arm64
 mock_sysctl "Apple M3 Pro" 1
 mock_limactl
 mock_go_with_env
-GUEST_BIN="$T/prebuilt-ci-gate-linux-arm64"
+GUEST_BIN="$T/prebuilt-ci-runners-linux-arm64"
 cp "$PREBUILT" "$GUEST_BIN"
 run_installer --bin-path "$PREBUILT" --guest-bin-path "$GUEST_BIN"
 check "Darwin --guest-bin-path exits 0" rc_zero
 check "Darwin --guest-bin-path does not invoke go build" not_called '^go build '
-check "Darwin --guest-bin-path copies binary into Lima VM" called "^limactl copy .*${GUEST_BIN}.*ci-gate:"
-check "Darwin --guest-bin-path installs binary to /usr/local/bin/ci-gate inside Lima VM" called '^limactl shell .*ci-gate.*sudo install -m 0755 .* /usr/local/bin/ci-gate'
-check "Darwin --guest-bin-path copies guest binary before ci-gate setup" called_before '^limactl copy ' '^ci-gate setup '
-check "Darwin --guest-bin-path installs guest binary before ci-gate setup" called_before '^limactl shell .*sudo install -m 0755 .* /usr/local/bin/ci-gate' '^ci-gate setup '
+check "Darwin --guest-bin-path copies binary into Lima VM" called "^limactl copy .*${GUEST_BIN}.*ci-runners:"
+check "Darwin --guest-bin-path installs binary to /usr/local/bin/ci-runners inside Lima VM" called '^limactl shell .*ci-runners.*sudo install -m 0755 .* /usr/local/bin/ci-runners'
+check "Darwin --guest-bin-path copies guest binary before ci-runners setup" called_before '^limactl copy ' '^ci-runners setup '
+check "Darwin --guest-bin-path installs guest binary before ci-runners setup" called_before '^limactl shell .*sudo install -m 0755 .* /usr/local/bin/ci-runners' '^ci-runners setup '
 
-# 10c. Without --guest-bin-path on macOS, cross-builds linux/arm64 and stages into Lima VM before ci-gate setup
+# 10c. Without --guest-bin-path on macOS, cross-builds linux/arm64 and stages into Lima VM before ci-runners setup
 fresh
 mock_uname Darwin 24.0.0 arm64
 mock_sysctl "Apple M3 Pro" 1
@@ -553,11 +625,11 @@ mock_go_with_env
 run_installer --bin-path "$PREBUILT"
 check "Darwin guest cross-build exits 0" rc_zero
 check "Darwin guest cross-build sets GOOS=linux GOARCH=arm64 CGO_ENABLED=0" called '^go_env GOOS=linux GOARCH=arm64 CGO_ENABLED=0$'
-check "Darwin guest cross-build invokes go build" called '^go build '
-check "Darwin guest cross-build copies binary into Lima VM" called '^limactl copy .*ci-gate:'
-check "Darwin guest cross-build installs binary to /usr/local/bin/ci-gate inside Lima VM" called '^limactl shell .*ci-gate.*sudo install -m 0755 .* /usr/local/bin/ci-gate'
-check "Darwin guest cross-build copies guest binary before ci-gate setup" called_before '^limactl copy ' '^ci-gate setup '
-check "Darwin guest cross-build installs guest binary before ci-gate setup" called_before '^limactl shell .*sudo install -m 0755 .* /usr/local/bin/ci-gate' '^ci-gate setup '
+check "Darwin guest cross-build invokes go build ./cmd/ci-runners" called '^go build .*\./cmd/ci-runners$'
+check "Darwin guest cross-build copies binary into Lima VM" called '^limactl copy .*ci-runners:'
+check "Darwin guest cross-build installs binary to /usr/local/bin/ci-runners inside Lima VM" called '^limactl shell .*ci-runners.*sudo install -m 0755 .* /usr/local/bin/ci-runners'
+check "Darwin guest cross-build copies guest binary before ci-runners setup" called_before '^limactl copy ' '^ci-runners setup '
+check "Darwin guest cross-build installs guest binary before ci-runners setup" called_before '^limactl shell .*sudo install -m 0755 .* /usr/local/bin/ci-runners' '^ci-runners setup '
 
 # 10d. --skip-vm on macOS skips guest binary staging into Lima VM
 fresh
@@ -565,7 +637,7 @@ mock_uname Darwin 24.0.0 arm64
 mock_sysctl "Apple M3 Pro" 1
 mock_limactl
 mock_go_with_env
-GUEST_BIN="$T/prebuilt-ci-gate-linux-arm64"
+GUEST_BIN="$T/prebuilt-ci-runners-linux-arm64"
 cp "$PREBUILT" "$GUEST_BIN"
 run_installer --bin-path "$PREBUILT" --guest-bin-path "$GUEST_BIN" --skip-vm
 check "Darwin --skip-vm with --guest-bin-path exits 0" rc_zero
@@ -607,7 +679,7 @@ mock_docker_without_compose
 run_installer --bin-path "$PREBUILT" --skip-compose
 check "missing docker compose plugin with --skip-compose exits 0" rc_zero
 check "missing docker compose plugin with --skip-compose skips docker compose" not_called '^docker compose'
-check "missing docker compose plugin with --skip-compose still runs ci-gate setup" called '^ci-gate setup .*--profile[= ]sysbox'
+check "missing docker compose plugin with --skip-compose still runs ci-runners setup" called '^ci-runners setup .*--profile[= ]sysbox'
 
 printf '\npassed: %d, failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

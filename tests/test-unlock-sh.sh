@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test specification for scripts/unlock.sh (RAM-only ci-gate unlock helper).
+# Test specification for scripts/unlock.sh (RAM-only ci-runners unlock helper).
 set -u
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,6 +36,8 @@ rc_nonzero() { [ "$RC" -ne 0 ]; }
 out_has() { printf '%s\n' "$OUT" | grep -Eq -- "$1"; }
 out_has_i() { printf '%s\n' "$OUT" | grep -Eiq -- "$1"; }
 out_lacks() { ! printf '%s\n' "$OUT" | grep -Fq -- "$1"; }
+out_lacks_re() { ! printf '%s\n' "$OUT" | grep -Eq -- "$1"; }
+file_lacks() { [ -f "$1" ] && ! grep -Eq -- "$2" "$1"; }
 called() { grep -Eq -- "$1" "$CALLS"; }
 not_called() { ! grep -Eq -- "$1" "$CALLS"; }
 calls_lack() { ! grep -Fq -- "$1" "$CALLS"; }
@@ -76,13 +78,18 @@ fresh() {
   rm -f "$STDIN_CAPTURE"
   write_mock docker MOCK_DOCKER_RC
   write_mock limactl MOCK_LIMACTL_RC
-  write_mock ci-gate MOCK_CIGATE_RC
+  write_mock ci-runners MOCK_CIRUNNERS_RC
   MOCK_DOCKER_RC=0
   MOCK_LIMACTL_RC=0
-  MOCK_CIGATE_RC=0
+  MOCK_CIRUNNERS_RC=0
   OUT=""
   RC=0
 }
+
+LEGACY_SLUG="ci-""gate"
+LEGACY_PREFIX="CI_""GATE"
+LEGACY_REPO="docker-${LEGACY_SLUG}"
+LEGACY_RE="${LEGACY_SLUG}|${LEGACY_PREFIX}|${LEGACY_REPO}"
 
 run_unlock() {
   local input=$1
@@ -95,7 +102,28 @@ run_unlock() {
       STDIN_CAPTURE="$STDIN_CAPTURE" \
       MOCK_DOCKER_RC="$MOCK_DOCKER_RC" \
       MOCK_LIMACTL_RC="$MOCK_LIMACTL_RC" \
-      MOCK_CIGATE_RC="$MOCK_CIGATE_RC" \
+      MOCK_CIRUNNERS_RC="$MOCK_CIRUNNERS_RC" \
+      bash "$UNLOCKER" "$@" 2>&1
+  )
+  RC=$?
+}
+
+run_unlock_with_legacy_env() {
+  local input=$1
+  shift
+  OUT=$(
+    printf '%s' "$input" | env -i \
+      HOME="$HOME_DIR" \
+      PATH="$MOCKBIN:$SYSBIN" \
+      CALLS="$CALLS" \
+      STDIN_CAPTURE="$STDIN_CAPTURE" \
+      MOCK_DOCKER_RC="$MOCK_DOCKER_RC" \
+      MOCK_LIMACTL_RC="$MOCK_LIMACTL_RC" \
+      MOCK_CIRUNNERS_RC="$MOCK_CIRUNNERS_RC" \
+      "${LEGACY_PREFIX}_CONTAINER=legacy-container" \
+      "${LEGACY_PREFIX}_LIMA_INSTANCE=legacy-vm" \
+      "${LEGACY_PREFIX}_CONFIG_DIR=$T/legacy-config" \
+      "${LEGACY_PREFIX}_STATE_DIR=$T/legacy-state" \
       bash "$UNLOCKER" "$@" 2>&1
   )
   RC=$?
@@ -111,6 +139,8 @@ assert_check "unlocker reads token silently via read -r -s or stty -echo" \
   grep -Eq -- '(read[[:space:]]+[^#]*(-r[[:space:]]+-s|-s[[:space:]]+-r|-rs|-sr)|stty[[:space:]]+-echo)' "$UNLOCKER"
 assert_check "unlocker unsets token variable after piping" \
   grep -Eq -- '(^|[[:space:];])unset[[:space:]]+' "$UNLOCKER"
+assert_check "unlocker contains zero legacy references" \
+  file_lacks "$UNLOCKER" "$LEGACY_RE"
 
 # ==============================================================================
 # 2. Help output (-h and --help)
@@ -122,6 +152,9 @@ assert_check "--help invokes no backend command" no_backend_called
 for flag in --owner --container --lima --direct --wait --help; do
   assert_check "--help documents $flag" out_has "$flag"
 done
+assert_check "--help mentions ci-runners unlock" out_has 'ci-runners unlock'
+assert_check "--help mentions default container ci-runners" out_has 'default: ci-runners'
+assert_check "--help contains zero legacy references" out_lacks_re "$LEGACY_RE"
 
 fresh
 run_unlock "" -h
@@ -167,13 +200,15 @@ assert_check "conflicting --direct and --lima invokes no backend" no_backend_cal
 fresh
 run_unlock "${TOKEN}"$'\n'
 assert_check "default mode exits 0" rc_zero
-assert_check "default mode calls docker exec -i ci-gate ci-gate unlock --stdin" \
-  called '^docker exec -i ci-gate ci-gate unlock --stdin$'
+assert_check "default mode calls docker exec -i ci-runners ci-runners unlock --stdin" \
+  called '^docker exec -i ci-runners ci-runners unlock --stdin$'
 assert_check "default mode does not call limactl" not_called '^limactl '
-assert_check "default mode does not call direct ci-gate" not_called '^ci-gate '
+assert_check "default mode does not call direct ci-runners" not_called '^ci-runners '
 assert_check "default mode pipes exact token on stdin" stdin_eq "$TOKEN"
 assert_check "default mode never echoes token" out_lacks "$TOKEN"
 assert_check "default mode never passes token in argv" calls_lack "$TOKEN"
+assert_check "output mentions ci-runners" out_has 'ci-runners'
+assert_check "output contains zero legacy references" out_lacks_re "$LEGACY_RE"
 assert_check "output states PAT stays in RAM" out_has_i 'RAM'
 assert_check "output mentions tmpfs" out_has_i 'tmpfs'
 assert_check "output states PAT is never written to disk" \
@@ -183,10 +218,10 @@ assert_check "output states PAT is wiped on restart or reboot" \
 
 # Forward --container, --owner, --wait and preserve leading-hyphen token.
 fresh
-run_unlock "${HYPHEN_TOKEN}"$'\n' --container custom-gate --owner acme --wait
+run_unlock "${HYPHEN_TOKEN}"$'\n' --container custom-runners --owner acme --wait
 assert_check "default mode with options exits 0" rc_zero
 assert_check "default mode forwards --container" \
-  called '^docker exec -i custom-gate ci-gate unlock '
+  called '^docker exec -i custom-runners ci-runners unlock '
 assert_check "default mode passes --stdin" called ' --stdin([[:space:]]|$)'
 assert_check "default mode forwards --owner" called ' --owner[= ]acme([[:space:]]|$)'
 assert_check "default mode forwards --wait" called ' --wait([[:space:]]|$)'
@@ -194,25 +229,32 @@ assert_check "default mode preserves leading-hyphen token" stdin_eq "$HYPHEN_TOK
 assert_check "leading-hyphen token is never echoed" out_lacks "$HYPHEN_TOKEN"
 assert_check "leading-hyphen token is never in argv" calls_lack "$HYPHEN_TOKEN"
 
+# Legacy env vars are ignored in default mode.
+fresh
+run_unlock_with_legacy_env "${TOKEN}"$'\n'
+assert_check "legacy env vars run exits 0" rc_zero
+assert_check "legacy env vars are ignored (uses ci-runners container)" \
+  called '^docker exec -i ci-runners ci-runners unlock --stdin$'
+
 # ==============================================================================
 # 5. Lima mode (--lima <name>)
 # ==============================================================================
 fresh
-run_unlock "${TOKEN}"$'\n' --lima dev-vm
+run_unlock "${TOKEN}"$'\n' --lima ci-runners
 assert_check "--lima mode exits 0" rc_zero
 assert_check "--lima mode calls limactl shell with default container" \
-  called '^limactl shell dev-vm (-- )?docker exec -i ci-gate ci-gate unlock --stdin$'
+  called '^limactl shell ci-runners (-- )?docker exec -i ci-runners ci-runners unlock --stdin$'
 assert_check "--lima mode does not call host docker" not_called '^docker '
-assert_check "--lima mode does not call direct ci-gate" not_called '^ci-gate '
+assert_check "--lima mode does not call direct ci-runners" not_called '^ci-runners '
 assert_check "--lima mode pipes exact token on stdin" stdin_eq "$TOKEN"
 assert_check "--lima mode never echoes token" out_lacks "$TOKEN"
 assert_check "--lima mode never passes token in argv" calls_lack "$TOKEN"
 
 fresh
-run_unlock "${TOKEN}"$'\n' --lima dev-vm --container gate-2 --owner octocat --wait
+run_unlock "${TOKEN}"$'\n' --lima ci-runners --container runners-2 --owner octocat --wait
 assert_check "--lima mode with options exits 0" rc_zero
 assert_check "--lima mode forwards --container" \
-  called '^limactl shell dev-vm (-- )?docker exec -i gate-2 ci-gate unlock '
+  called '^limactl shell ci-runners (-- )?docker exec -i runners-2 ci-runners unlock '
 assert_check "--lima mode passes --stdin" called ' --stdin([[:space:]]|$)'
 assert_check "--lima mode forwards --owner" called ' --owner[= ]octocat([[:space:]]|$)'
 assert_check "--lima mode forwards --wait" called ' --wait([[:space:]]|$)'
@@ -224,8 +266,8 @@ assert_check "--lima mode with options pipes exact token" stdin_eq "$TOKEN"
 fresh
 run_unlock "${TOKEN}"$'\n' --direct
 assert_check "--direct mode exits 0" rc_zero
-assert_check "--direct mode calls ci-gate unlock --stdin" \
-  called '^ci-gate unlock --stdin$'
+assert_check "--direct mode calls ci-runners unlock --stdin" \
+  called '^ci-runners unlock --stdin$'
 assert_check "--direct mode does not call docker" not_called '^docker '
 assert_check "--direct mode does not call limactl" not_called '^limactl '
 assert_check "--direct mode pipes exact token on stdin" stdin_eq "$TOKEN"
@@ -235,7 +277,7 @@ assert_check "--direct mode never passes token in argv" calls_lack "$TOKEN"
 fresh
 run_unlock "${TOKEN}"$'\n' --direct --owner octocat --wait
 assert_check "--direct mode with options exits 0" rc_zero
-assert_check "--direct mode calls ci-gate unlock" called '^ci-gate unlock '
+assert_check "--direct mode calls ci-runners unlock" called '^ci-runners unlock '
 assert_check "--direct mode passes --stdin" called ' --stdin([[:space:]]|$)'
 assert_check "--direct mode forwards --owner" called ' --owner[= ]octocat([[:space:]]|$)'
 assert_check "--direct mode forwards --wait" called ' --wait([[:space:]]|$)'
@@ -266,13 +308,13 @@ assert_check "docker failure exit code propagates" rc_eq 42
 
 fresh
 MOCK_LIMACTL_RC=23
-run_unlock "${TOKEN}"$'\n' --lima dev-vm
+run_unlock "${TOKEN}"$'\n' --lima ci-runners
 assert_check "limactl failure exit code propagates" rc_eq 23
 
 fresh
-MOCK_CIGATE_RC=17
+MOCK_CIRUNNERS_RC=17
 run_unlock "${TOKEN}"$'\n' --direct
-assert_check "direct ci-gate failure exit code propagates" rc_eq 17
+assert_check "direct ci-runners failure exit code propagates" rc_eq 17
 
 printf '\npassed: %d, failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

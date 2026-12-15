@@ -14,6 +14,7 @@ class SmokeTest(unittest.TestCase):
         spec.loader.exec_module(mod)
         for attr in ("categories", "scan_tree", "scan_history"):
             self.assertTrue(callable(getattr(mod, attr, None)), f"missing {attr}")
+        self.assertEqual(mod.OWN_REPO, "hanzhad/self-hosted-ci-runners")
 
 
 if __name__ == "__main__":
