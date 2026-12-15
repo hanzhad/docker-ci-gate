@@ -212,6 +212,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.handleHTTP(w, r)
 }
 
+func writeAllowlistForbidden(w http.ResponseWriter, host string) {
+	w.Header().Set("X-CI-Egress-Block", "allowlist")
+	http.Error(
+		w,
+		fmt.Sprintf("blocked by ci-egress allowlist (host=%s); add host to allowlist or switch repo to egress_mode: direct in config.yaml", host),
+		http.StatusForbidden,
+	)
+}
+
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	host, portStr, err := net.SplitHostPort(r.Host)
 	if err != nil || host == "" {
@@ -219,13 +228,13 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := p.CheckPort(portStr); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		writeAllowlistForbidden(w, host)
 		return
 	}
 
 	upstream, err := p.SafeDialContext(r.Context(), "tcp4", net.JoinHostPort(host, portStr))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		writeAllowlistForbidden(w, host)
 		return
 	}
 
@@ -283,7 +292,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, err := p.CheckPort(portStr); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		writeAllowlistForbidden(w, r.URL.Hostname())
 		return
 	}
 
@@ -293,7 +302,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		writeAllowlistForbidden(w, r.URL.Hostname())
 		return
 	}
 	defer resp.Body.Close()

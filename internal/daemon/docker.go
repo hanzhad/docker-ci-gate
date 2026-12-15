@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/docker-ci-gate/internal/config"
+	"github.com/hanzhad/docker-ci-gate/internal/network"
 	"github.com/hanzhad/docker-ci-gate/internal/scheduler"
 )
 
@@ -60,6 +61,7 @@ type RunPodSpec struct {
 	ScratchDir      string
 	Network         string
 	IPv4            string
+	EgressMode      config.EgressMode
 	EgressProxy     string
 	RegistryMirror  string
 	EphemeralSizeGB int
@@ -273,7 +275,15 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 	if spec.MemoryMiB > 0 {
 		args = append(args, "--memory", fmt.Sprintf("%dm", spec.MemoryMiB))
 	}
-	if netName := strings.TrimSpace(spec.Network); netName != "" {
+	egressMode := spec.EgressMode
+	if egressMode == "" {
+		egressMode = config.EgressModeAllowlist
+	}
+	netName := strings.TrimSpace(spec.Network)
+	if egressMode == config.EgressModeDirect && netName == "" {
+		netName = network.DirectBridgeName
+	}
+	if netName != "" {
 		args = append(args, "--network", netName)
 	}
 	if ip := strings.TrimSpace(spec.IPv4); ip != "" {
@@ -291,9 +301,12 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		"--env", fmt.Sprintf("CI_CPUS=%d", spec.CPUs),
 		"--env", fmt.Sprintf("CI_REPO=%s", spec.Repo),
 		"--env", fmt.Sprintf("EPHEMERAL_SIZE_GB=%d", ephemeralGB),
+		"--env", fmt.Sprintf("EGRESS_MODE=%s", egressMode),
 	)
-	if proxy := strings.TrimSpace(spec.EgressProxy); proxy != "" {
-		args = append(args, "--env", fmt.Sprintf("CI_EGRESS_PROXY=%s", proxy))
+	if egressMode != config.EgressModeDirect {
+		if proxy := strings.TrimSpace(spec.EgressProxy); proxy != "" {
+			args = append(args, "--env", fmt.Sprintf("CI_EGRESS_PROXY=%s", proxy))
+		}
 	}
 	if mirror := strings.TrimSpace(spec.RegistryMirror); mirror != "" {
 		args = append(args, "--env", fmt.Sprintf("CI_REGISTRY_MIRROR=%s", mirror))
@@ -306,6 +319,44 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 	}
 	args = append(args, image)
 	return args, nil
+}
+
+// CheckDirectEgressReady verifies that the cidirect0 Docker network and active
+// IPv4/IPv6 firewall rules exist before spawning a pod in direct egress mode.
+func CheckDirectEgressReady(ctx context.Context, runCmd CommandRunner) error {
+	if runCmd == nil {
+		runCmd = defaultCommandRunner
+	}
+	if out, err := runCmd(ctx, "docker", "network", "inspect", network.DirectBridgeName); err != nil {
+		return fmt.Errorf(
+			"direct egress requires Docker network %s; create it via docker compose and run ci-gate setup --install-firewall: %w (%s)",
+			network.DirectBridgeName,
+			err,
+			strings.TrimSpace(string(out)),
+		)
+	}
+
+	v4In, err := runCmd(ctx, "iptables", "-S", "CI-GATE-INPUT")
+	if err != nil {
+		return fmt.Errorf("inspect IPv4 CI-GATE-INPUT for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v4In)))
+	}
+	v4User, err := runCmd(ctx, "iptables", "-S", "DOCKER-USER")
+	if err != nil {
+		return fmt.Errorf("inspect IPv4 DOCKER-USER for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v4User)))
+	}
+	v6In, err := runCmd(ctx, "ip6tables", "-S", "CI-GATE-INPUT")
+	if err != nil {
+		return fmt.Errorf("inspect IPv6 CI-GATE-INPUT for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v6In)))
+	}
+	v6User, err := runCmd(ctx, "ip6tables", "-S", "DOCKER-USER")
+	if err != nil {
+		return fmt.Errorf("inspect IPv6 DOCKER-USER for %s failed; run ci-gate setup --install-firewall: %w (%s)", network.DirectBridgeName, err, strings.TrimSpace(string(v6User)))
+	}
+
+	if err := network.ValidateDirectFirewallRules(string(v4In), string(v4User), string(v6In), string(v6User)); err != nil {
+		return fmt.Errorf("direct egress blocked (%v); run ci-gate setup --install-firewall to install %s firewall rules", err, network.DirectBridgeName)
+	}
+	return nil
 }
 
 // RunPod starts a runner container with AutoRemove disabled.
