@@ -1,17 +1,18 @@
 # Contributing
 
-- Tests first: write a failing test, then make it pass.
-- One behaviour per pull request, so each change can be reviewed and reverted cleanly.
-- Run the full test suite and the public-safety scan before pushing:
+- Write a failing test first, then make it pass.
+- Scope each pull request to one behavior so reviewers can inspect and revert changes cleanly.
+- Run the full test suite and public-safety scan before pushing:
 
   ```bash
+  go test -race ./...
+  go vet ./...
+  bash tests/test-install-sh.sh
+  bash tests/test-unlock-sh.sh
   python3 -m unittest discover -s tests -v
-  bash tests/test-ci-runner-images-blockers.sh
-  bash tests/test-ci-runner-cli-status.sh
-  bash tests/test-ci-runner-gate-scheduler.sh
   python3 scripts/scan.py --tree .
   python3 scripts/scan.py --history
   ```
 
-- If you keep a local deny list of private terms, pass `--deny-file` or set `SCAN_DENY_FILE`.
+- Pass `--deny-file` or set `SCAN_DENY_FILE` when keeping a local deny list of private terms.
 - Use a GitHub no-reply email address for commits.
