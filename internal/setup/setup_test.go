@@ -875,7 +875,7 @@ func isIPv6FirewallCmd(name string) bool {
 	}
 }
 
-func directFirewallRunner(base CommandRunner, serviceActive, includeIPv4Direct, includeIPv6Direct, failFirewallCmds bool) CommandRunner {
+func directFirewallRunner(base CommandRunner, serviceActive, includeIPv4Direct, includeIPv6Direct, failFirewallCmds, directNetworkExists bool) CommandRunner {
 	const (
 		ipv4InputAllowlist = "-N CI-RUNNERS-INPUT\n-A CI-RUNNERS-INPUT -i cipod-+ -j DROP\n-A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i ciegress0 -j DROP\n-A CI-RUNNERS-INPUT -j RETURN\n"
 		ipv4InputDirect    = "-N CI-RUNNERS-INPUT\n-A CI-RUNNERS-INPUT -i cipod-+ -j DROP\n-A CI-RUNNERS-INPUT -i ciegress0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i ciegress0 -j DROP\n-A CI-RUNNERS-INPUT -i cidirect0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A CI-RUNNERS-INPUT -i cidirect0 -j DROP\n-A CI-RUNNERS-INPUT -j RETURN\n"
@@ -890,6 +890,12 @@ func directFirewallRunner(base CommandRunner, serviceActive, includeIPv4Direct, 
 
 	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
+		if name == "docker" && len(args) == 3 && args[0] == "network" && args[1] == "inspect" && args[2] == "cidirect0" {
+			if directNetworkExists {
+				return []byte("[]\n"), nil
+			}
+			return []byte("Error: No such network: cidirect0"), errors.New("exit status 1")
+		}
 		if name == "systemctl" && strings.Contains(joined, "ci-runners-firewall") {
 			if serviceActive {
 				return []byte("active\n"), nil
@@ -1008,7 +1014,7 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 					RuntimeProfile: p.profile,
 					Config:         &cfgCopy,
 					FS:             p.newFS(),
-					RunCmd:         directFirewallRunner(p.baseRun, false, false, false, true),
+					RunCmd:         directFirewallRunner(p.baseRun, false, false, false, true, true),
 					IsWSL:          func() bool { return false },
 				})
 				if r.OK {
@@ -1029,7 +1035,7 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 					RuntimeProfile: p.profile,
 					Config:         &cfgCopy,
 					FS:             p.newFS(),
-					RunCmd:         directFirewallRunner(p.baseRun, true, false, false, false),
+					RunCmd:         directFirewallRunner(p.baseRun, true, false, false, false, true),
 					IsWSL:          func() bool { return false },
 				})
 				if r.OK {
@@ -1050,7 +1056,7 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 					RuntimeProfile: p.profile,
 					Config:         &cfgCopy,
 					FS:             p.newFS(),
-					RunCmd:         directFirewallRunner(p.baseRun, true, true, false, false),
+					RunCmd:         directFirewallRunner(p.baseRun, true, true, false, false, true),
 					IsWSL:          func() bool { return false },
 				})
 				if r.OK {
@@ -1065,17 +1071,38 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 				}
 			})
 
+			t.Run("missing_cidirect0_network", func(t *testing.T) {
+				r := Run(context.Background(), Options{
+					GOOS:           "linux",
+					RuntimeProfile: p.profile,
+					Config:         &cfgCopy,
+					FS:             p.newFS(),
+					RunCmd:         directFirewallRunner(p.baseRun, true, true, true, false, false),
+					IsWSL:          func() bool { return false },
+				})
+				if r.OK {
+					t.Fatalf("expected OK=false when cidirect0 Docker network is missing, got %+v", r)
+				}
+				c, ok := findDirectEgressCheck(r)
+				if !ok || c.Status != StatusFail || !strings.Contains(c.Detail, "cidirect0") {
+					t.Fatalf("expected failing direct_egress_firewall check mentioning cidirect0, got %+v", r.Checks)
+				}
+				if !strings.Contains(c.Remediation, "sudo ci-runners setup --install-firewall") {
+					t.Fatalf("expected remediation with 'sudo ci-runners setup --install-firewall', got %q", c.Remediation)
+				}
+			})
+
 			t.Run("all_direct_firewall_rules_present", func(t *testing.T) {
 				r := Run(context.Background(), Options{
 					GOOS:           "linux",
 					RuntimeProfile: p.profile,
 					Config:         &cfgCopy,
 					FS:             p.newFS(),
-					RunCmd:         directFirewallRunner(p.baseRun, true, true, true, false),
+					RunCmd:         directFirewallRunner(p.baseRun, true, true, true, false, true),
 					IsWSL:          func() bool { return false },
 				})
 				if !r.OK {
-					t.Fatalf("expected OK=true when ci-runners-firewall.service is active and IPv4/IPv6 cidirect0 rules exist, got %+v", r)
+					t.Fatalf("expected OK=true when ci-runners-firewall.service is active, IPv4/IPv6 cidirect0 rules exist, and cidirect0 network exists, got %+v", r)
 				}
 				c, ok := findDirectEgressCheck(r)
 				if !ok || c.Status != StatusPass {

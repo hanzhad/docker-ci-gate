@@ -1378,10 +1378,13 @@ func TestCheckDirectEgressReady(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error when cidirect0 network is missing")
 		}
-		for _, want := range []string{"cidirect0", "docker compose", "sudo ci-runners setup --install-firewall"} {
+		for _, want := range []string{"cidirect0", "sudo ci-runners setup --install-firewall"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("error = %q, want actionable mention of %q", err.Error(), want)
 			}
+		}
+		if strings.Contains(err.Error(), "docker compose") {
+			t.Fatalf("error = %q, must not suggest docker compose for cidirect0", err.Error())
 		}
 		wantCalls := [][]string{
 			{"docker", "network", "inspect", "cidirect0"},

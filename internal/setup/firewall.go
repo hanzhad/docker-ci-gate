@@ -57,7 +57,7 @@ func defaultWriteFileWithMode(path string, data []byte, perm os.FileMode) error 
 	return os.Chmod(path, perm)
 }
 
-// InstallFirewall writes the firewall script and systemd unit, then enables the service.
+// InstallFirewall writes the firewall script and systemd unit, enables the service, and ensures the cidirect0 Docker network exists.
 func InstallFirewall(ctx context.Context, opts FirewallInstallOptions) error {
 	unitName := strings.TrimSpace(opts.UnitName)
 	if unitName == "" {
@@ -123,6 +123,28 @@ func InstallFirewall(ctx context.Context, opts FirewallInstallOptions) error {
 	}
 	if out, err := runCmd(ctx, "systemctl", "restart", unitName); err != nil {
 		return formatCmdError("systemctl restart "+unitName, out, err)
+	}
+	if err := ensureDirectBridgeNetwork(ctx, runCmd); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureDirectBridgeNetwork(ctx context.Context, runCmd CommandRunner) error {
+	if _, err := runCmd(ctx, "docker", "network", "inspect", network.DirectBridgeName); err == nil {
+		return nil
+	}
+	out, err := runCmd(
+		ctx,
+		"docker",
+		"network",
+		"create",
+		"--driver", "bridge",
+		"--opt", "com.docker.network.bridge.name="+network.DirectBridgeName,
+		network.DirectBridgeName,
+	)
+	if err != nil {
+		return formatCmdError("docker network create "+network.DirectBridgeName, out, err)
 	}
 	return nil
 }

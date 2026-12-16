@@ -91,9 +91,41 @@ func TestInstallFirewallSuccess(t *testing.T) {
 		{"systemctl", "daemon-reload"},
 		{"systemctl", "enable", DefaultFirewallUnitName},
 		{"systemctl", "restart", DefaultFirewallUnitName},
+		{"docker", "network", "inspect", network.DirectBridgeName},
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
-		t.Fatalf("systemctl calls = %v, want %v", calls, wantCalls)
+		t.Fatalf("commands = %v, want %v", calls, wantCalls)
+	}
+}
+
+func TestInstallFirewallCreatesMissingDirectNetwork(t *testing.T) {
+	tmp := t.TempDir()
+	var calls [][]string
+	err := InstallFirewall(context.Background(), FirewallInstallOptions{
+		ScriptPath: filepath.Join(tmp, "ci-runners-firewall.sh"),
+		UnitPath:   filepath.Join(tmp, "ci-runners-firewall.service"),
+		GOOS:       "linux",
+		GetEUID:    func() int { return 0 },
+		RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, append([]string{name}, args...))
+			if name == "docker" && reflect.DeepEqual(args, []string{"network", "inspect", network.DirectBridgeName}) {
+				return []byte("Error: No such network: cidirect0"), errors.New("exit status 1")
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("InstallFirewall returned error: %v", err)
+	}
+	wantCalls := [][]string{
+		{"systemctl", "daemon-reload"},
+		{"systemctl", "enable", DefaultFirewallUnitName},
+		{"systemctl", "restart", DefaultFirewallUnitName},
+		{"docker", "network", "inspect", network.DirectBridgeName},
+		{"docker", "network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.name=" + network.DirectBridgeName, network.DirectBridgeName},
+	}
+	if !reflect.DeepEqual(calls, wantCalls) {
+		t.Fatalf("commands = %v, want %v", calls, wantCalls)
 	}
 }
 
@@ -188,6 +220,40 @@ func TestInstallFirewallErrors(t *testing.T) {
 		}
 		if !reflect.DeepEqual(calls, wantCalls) {
 			t.Fatalf("systemctl calls = %v, want %v", calls, wantCalls)
+		}
+	})
+
+	t.Run("docker_network_create_failure", func(t *testing.T) {
+		tmp := t.TempDir()
+		var calls [][]string
+		err := InstallFirewall(context.Background(), FirewallInstallOptions{
+			ScriptPath: filepath.Join(tmp, "ci-runners-firewall.sh"),
+			UnitPath:   filepath.Join(tmp, "ci-runners-firewall.service"),
+			GOOS:       "linux",
+			GetEUID:    func() int { return 0 },
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				calls = append(calls, append([]string{name}, args...))
+				if name == "docker" && len(args) >= 2 && args[0] == "network" && args[1] == "inspect" {
+					return []byte("Error: No such network: cidirect0"), errors.New("exit status 1")
+				}
+				if name == "docker" && len(args) >= 2 && args[0] == "network" && args[1] == "create" {
+					return []byte("Cannot connect to the Docker daemon"), errors.New("exit status 1")
+				}
+				return nil, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "docker network create "+network.DirectBridgeName) || !strings.Contains(err.Error(), "Docker daemon") {
+			t.Fatalf("expected wrapped docker network create error, got %v", err)
+		}
+		wantCalls := [][]string{
+			{"systemctl", "daemon-reload"},
+			{"systemctl", "enable", DefaultFirewallUnitName},
+			{"systemctl", "restart", DefaultFirewallUnitName},
+			{"docker", "network", "inspect", network.DirectBridgeName},
+			{"docker", "network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.name=" + network.DirectBridgeName, network.DirectBridgeName},
+		}
+		if !reflect.DeepEqual(calls, wantCalls) {
+			t.Fatalf("commands = %v, want %v", calls, wantCalls)
 		}
 	})
 }
