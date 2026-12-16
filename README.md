@@ -41,6 +41,8 @@ flowchart LR
 
 On macOS (`darwin`), `ci-runners unlock --stdin` forwards stdin into the Lima VM via `limactl shell`. On Linux or VPS hosts using [`pin-vault`](https://github.com/hanzhad/pin-vault), pass `--unwrap` with `PIN_VAULT_WRAP` set.
 
+Existing workflows with `runs-on: self-hosted` route to `big` slots by default. You do not need to edit workflow files. Read [Optimizing CI Jobs](docs/optimizing-jobs.md) to configure slot classes, host tags, and multi-host priority.
+
 ## Release Installation
 
 GitHub Releases publishes static `ci-runners` binaries for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/arm64`.
@@ -124,6 +126,7 @@ Automatic guardrails pause new pod launches when host capacity tightens:
 
 - [Architecture (v2)](docs/architecture.md) — `tini` + `ci-pod-init`, runtime profiles, firewalls, `ci-egress`, `registry`, `.git` mirror seeding, and Control API.
 - [Operations Runbook (v2)](docs/operations.md) — WSL2, Linux Sysbox, macOS Lima setup, `PIN_VAULT_WRAP` / `--unwrap`, `ci-runners setup --install-firewall`, and `delivery-gate`.
+- [Optimizing CI Jobs](docs/optimizing-jobs.md) — slot classes (`little`, `big`, `mega`), `steal_after_seconds`, `mega` drain mode, `host_tag` targeting, `claim_delay_seconds`, `label_aliases`, and `vars.CI_RUNNER`.
 - [Security Policy](SECURITY.md) & [Contributing](CONTRIBUTING.md)
 
 Run these commands to test, build, and scan the repository:

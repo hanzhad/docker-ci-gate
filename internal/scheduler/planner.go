@@ -276,18 +276,21 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		p.State.activeJobs[jobID] = true
 	}
 
-	// Build node label set and classify queued jobs across repositories.
+	// Build lowercase node label set and classify queued jobs across repositories.
 	// When little slots are 0 but big slots are enabled, big steals little
 	// immediately, so little and its aliases remain schedulable locally.
 	nodeLabelSet := make(map[string]bool)
 	for _, lbl := range in.Config.NodeLabels() {
-		nodeLabelSet[lbl] = true
+		nodeLabelSet[strings.ToLower(lbl)] = true
 	}
 	if in.Config.Slots.Little.Count == 0 && in.Config.Slots.Big.Count > 0 {
-		nodeLabelSet[string(config.SlotLittle)] = true
+		nodeLabelSet[strings.ToLower(string(config.SlotLittle))] = true
 		for alias, target := range in.Config.LabelAliases {
 			if target == config.SlotLittle {
-				nodeLabelSet[alias] = true
+				trimmed := strings.ToLower(strings.TrimSpace(alias))
+				if trimmed != "" && !config.IsReservedLabel(trimmed) {
+					nodeLabelSet[trimmed] = true
+				}
 			}
 		}
 	}
@@ -501,6 +504,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 	}
 
 	activeCount := len(in.ActivePods)
+	claimDelay := time.Duration(in.Config.ClaimDelaySeconds) * time.Second
 	stealAfter := time.Duration(in.Config.Slots.Big.StealAfterSeconds) * time.Second
 	warnDur := time.Duration(in.Config.MegaDrainWarnSeconds) * time.Second
 
@@ -555,6 +559,10 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		if in.Paused {
 			setWaiting("paused")
 			break
+		}
+		if claimDelay > 0 && in.Now.Sub(item.Anchor) < claimDelay {
+			setWaiting("claim_delay")
+			continue
 		}
 
 		switch item.Class {
@@ -660,13 +668,18 @@ func matchLocalLabels(cfg config.Config, nodeLabelSet map[string]bool, labels []
 	if len(labels) == 0 {
 		return "", false
 	}
+	hasSelfHosted := false
 	var resolvedClass config.SlotClass
 	classCount := 0
 	for _, lbl := range labels {
-		if !nodeLabelSet[lbl] {
+		lower := strings.ToLower(lbl)
+		if !nodeLabelSet[lower] {
 			return "", false
 		}
-		if cls, ok := cfg.ResolveLabel(lbl); ok {
+		if lower == "self-hosted" {
+			hasSelfHosted = true
+		}
+		if cls, ok := resolveLabelInsensitive(cfg, lbl); ok {
 			spec, specOK := cfg.SlotSpecFor(cls)
 			enabled := specOK && spec.Count > 0
 			if cls == config.SlotLittle && cfg.Slots.Big.Count > 0 {
@@ -682,10 +695,49 @@ func matchLocalLabels(cfg config.Config, nodeLabelSet map[string]bool, labels []
 			}
 		}
 	}
-	if classCount != 1 {
+	if classCount == 1 {
+		return resolvedClass, true
+	}
+	if classCount == 0 && hasSelfHosted && cfg.Slots.Big.Count > 0 {
+		return config.SlotBig, true
+	}
+	return "", false
+}
+
+func resolveLabelInsensitive(cfg config.Config, label string) (config.SlotClass, bool) {
+	lower := strings.ToLower(label)
+	switch lower {
+	case string(config.SlotLittle):
+		return config.SlotLittle, true
+	case string(config.SlotBig):
+		return config.SlotBig, true
+	case string(config.SlotMega):
+		return config.SlotMega, true
+	}
+	if config.IsReservedLabel(lower) {
 		return "", false
 	}
-	return resolvedClass, true
+	if cls, ok := cfg.ResolveLabel(label); ok {
+		return cls, true
+	}
+	if len(cfg.LabelAliases) == 0 {
+		return "", false
+	}
+	aliases := make([]string, 0, len(cfg.LabelAliases))
+	for alias := range cfg.LabelAliases {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+	for _, alias := range aliases {
+		if strings.ToLower(strings.TrimSpace(alias)) == lower {
+			target := cfg.LabelAliases[alias]
+			if _, ok := cfg.SlotSpecFor(target); ok {
+				return target, true
+			}
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func podMemoryMiB(cfg config.Config, pod PodState) int {

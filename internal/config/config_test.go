@@ -45,9 +45,9 @@ func TestDefaultConfigValues(t *testing.T) {
 	if cfg.PollIntervalSeconds != 20 || cfg.IdlePollIntervalSeconds != 30 {
 		t.Fatalf("poll intervals = (%d, %d), want (20, 30)", cfg.PollIntervalSeconds, cfg.IdlePollIntervalSeconds)
 	}
-	if cfg.BootGraceSeconds != 90 || cfg.ColdQuietTicks != 3 || cfg.MegaDrainWarnSeconds != 1800 || cfg.MaxBusySeconds != 2700 {
-		t.Fatalf("unexpected timing defaults: boot=%d cold=%d drain=%d busy=%d",
-			cfg.BootGraceSeconds, cfg.ColdQuietTicks, cfg.MegaDrainWarnSeconds, cfg.MaxBusySeconds)
+	if cfg.BootGraceSeconds != 90 || cfg.ClaimDelaySeconds != 0 || cfg.ColdQuietTicks != 3 || cfg.MegaDrainWarnSeconds != 1800 || cfg.MaxBusySeconds != 2700 {
+		t.Fatalf("unexpected timing defaults: boot=%d claim_delay=%d cold=%d drain=%d busy=%d",
+			cfg.BootGraceSeconds, cfg.ClaimDelaySeconds, cfg.ColdQuietTicks, cfg.MegaDrainWarnSeconds, cfg.MaxBusySeconds)
 	}
 	if cfg.ControlAddr != "127.0.0.1:47291" || cfg.ControlSocket != "/run/ci-runners/api.sock" {
 		t.Fatalf("control endpoints = (%q, %q)", cfg.ControlAddr, cfg.ControlSocket)
@@ -281,9 +281,15 @@ func TestOwnerAndRepoHelpers(t *testing.T) {
 
 func TestNodeLabelsAndResolveLabel(t *testing.T) {
 	cfg := DefaultConfig()
+	arch := hostArchLabel(runtime.GOARCH)
+	base := []string{"self-hosted", "Linux"}
+	if arch != "" {
+		base = append(base, arch)
+	}
+
 	// With mega.count == 0, mega must be omitted.
 	labels := cfg.NodeLabels()
-	wantNoMega := []string{"self-hosted", "Linux", "little", "big"}
+	wantNoMega := append(slices.Clone(base), "little", "big")
 	if !slices.Equal(labels, wantNoMega) {
 		t.Fatalf("NodeLabels() without mega = %v, want %v", labels, wantNoMega)
 	}
@@ -299,7 +305,7 @@ func TestNodeLabelsAndResolveLabel(t *testing.T) {
 	// Enabling mega adds mega.
 	cfg.Slots.Mega.Count = 1
 	labelsWithMega := cfg.NodeLabels()
-	wantWithMega := []string{"self-hosted", "Linux", "little", "big", "mega"}
+	wantWithMega := append(slices.Clone(base), "little", "big", "mega")
 	if !slices.Equal(labelsWithMega, wantWithMega) {
 		t.Fatalf("NodeLabels() with mega = %v, want %v", labelsWithMega, wantWithMega)
 	}
@@ -327,13 +333,174 @@ func TestNodeLabelsAndResolveLabel(t *testing.T) {
 		}
 	}
 
-	// Explicit user-configured label_aliases remain supported.
+	// Trimmed host_tag and active label_aliases appear in deterministic order.
+	cfg.HostTag = " vps "
 	cfg.LabelAliases = map[string]SlotClass{"custom-light": SlotLittle}
 	if got, ok := cfg.ResolveLabel("custom-light"); !ok || got != SlotLittle {
 		t.Fatalf("ResolveLabel(custom-light) = (%q, %v), want (little, true)", got, ok)
 	}
-	if !slices.Contains(cfg.NodeLabels(), "custom-light") {
-		t.Fatalf("NodeLabels() missing custom-light: %v", cfg.NodeLabels())
+	if got, ok := cfg.ResolveLabel("Custom-Light"); ok || got != "" {
+		t.Fatalf("ResolveLabel(Custom-Light) = (%q, %v), want exact-case miss", got, ok)
+	}
+	wantFull := append(slices.Clone(base), "little", "big", "mega", "vps", "custom-light")
+	if got := cfg.NodeLabels(); !slices.Equal(got, wantFull) {
+		t.Fatalf("NodeLabels() with host_tag and alias = %v, want %v", got, wantFull)
+	}
+}
+
+func TestNodeLabelsForArch(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.HostTag = " vps "
+	cfg.LabelAliases = map[string]SlotClass{
+		"zeta":  SlotBig,
+		"alpha": SlotLittle,
+		"omega": SlotMega, // disabled when Mega.Count == 0
+	}
+
+	cases := []struct {
+		goarch string
+		want   []string
+	}{
+		{
+			goarch: "amd64",
+			want:   []string{"self-hosted", "Linux", "X64", "little", "big", "vps", "alpha", "zeta"},
+		},
+		{
+			goarch: "arm64",
+			want:   []string{"self-hosted", "Linux", "ARM64", "little", "big", "vps", "alpha", "zeta"},
+		},
+		{
+			goarch: "386",
+			want:   []string{"self-hosted", "Linux", "little", "big", "vps", "alpha", "zeta"},
+		},
+	}
+	for _, tc := range cases {
+		got := cfg.nodeLabelsForArch(tc.goarch)
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("nodeLabelsForArch(%q) = %v, want %v", tc.goarch, got, tc.want)
+		}
+	}
+
+	// Unvalidated Config must still skip reserved, empty, disabled, and case-duplicate labels.
+	unvalidated := DefaultConfig()
+	unvalidated.HostTag = "mega" // reserved even when mega slot is disabled
+	unvalidated.LabelAliases = map[string]SlotClass{
+		"   ":           SlotBig,
+		"X64":           SlotBig,
+		"ubuntu-latest": SlotBig,
+		"Fast":          SlotBig,
+		"fast":          SlotLittle,
+	}
+	gotUnvalidated := unvalidated.nodeLabelsForArch("amd64")
+	wantUnvalidated := []string{"self-hosted", "Linux", "X64", "little", "big", "Fast"}
+	if !slices.Equal(gotUnvalidated, wantUnvalidated) {
+		t.Fatalf("unvalidated nodeLabelsForArch(amd64) = %v, want %v", gotUnvalidated, wantUnvalidated)
+	}
+
+	// Preserves original casing of HostTag and skips case-colliding alias.
+	cased := DefaultConfig()
+	cased.HostTag = "VPS"
+	cased.LabelAliases = map[string]SlotClass{"vps": SlotBig, "extra": SlotBig}
+	gotCased := cased.nodeLabelsForArch("arm64")
+	wantCased := []string{"self-hosted", "Linux", "ARM64", "little", "big", "VPS", "extra"}
+	if !slices.Equal(gotCased, wantCased) {
+		t.Fatalf("cased nodeLabelsForArch(arm64) = %v, want %v", gotCased, wantCased)
+	}
+}
+
+func TestClaimDelaySecondsParseAndValidate(t *testing.T) {
+	if _, err := Parse([]byte("claim_delay_seconds: 0\n")); err != nil {
+		t.Fatalf("Parse(claim_delay_seconds: 0) error = %v", err)
+	}
+
+	parsed, err := Parse([]byte("claim_delay_seconds: 120\n"))
+	if err != nil {
+		t.Fatalf("Parse(claim_delay_seconds: 120) error = %v", err)
+	}
+	if parsed.ClaimDelaySeconds != 120 {
+		t.Fatalf("ClaimDelaySeconds = %d, want 120", parsed.ClaimDelaySeconds)
+	}
+
+	if _, err := Parse([]byte("claim_delay_seconds: -1\n")); err == nil || !strings.Contains(err.Error(), "claim_delay_seconds must be >= 0 (got -1)") {
+		t.Fatalf("Parse(claim_delay_seconds: -1) error = %v, want claim_delay_seconds >= 0 error", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.ClaimDelaySeconds = -5
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "claim_delay_seconds must be >= 0 (got -5)") {
+		t.Fatalf("Validate(ClaimDelaySeconds=-5) error = %v, want claim_delay_seconds >= 0 error", err)
+	}
+}
+
+func TestValidateHostTagAndLabelAliases(t *testing.T) {
+	for _, validTag := range []string{"", "   ", "vps", "pc-01"} {
+		cfg := DefaultConfig()
+		cfg.HostTag = validTag
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(HostTag=%q) error = %v, want nil", validTag, err)
+		}
+	}
+
+	reserved := []string{
+		"self-hosted", "SELF-HOSTED", " linux ", "X64", "arm64",
+		"little", "BIG", "mega", "ubuntu-latest", "macos-latest", "windows-latest",
+	}
+	for _, badTag := range reserved {
+		if !IsReservedLabel(badTag) {
+			t.Fatalf("IsReservedLabel(%q) = false, want true", badTag)
+		}
+		cfg := DefaultConfig()
+		cfg.HostTag = badTag
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate(HostTag=%q) = nil, want reserved label error", badTag)
+		}
+	}
+	for _, nonReserved := range []string{"", "   ", "vps", "pc-01", "custom-light"} {
+		if IsReservedLabel(nonReserved) {
+			t.Fatalf("IsReservedLabel(%q) = true, want false", nonReserved)
+		}
+	}
+
+	aliasCases := []struct {
+		name    string
+		hostTag string
+		aliases map[string]SlotClass
+	}{
+		{
+			name:    "whitespace alias key",
+			aliases: map[string]SlotClass{"   ": SlotBig},
+		},
+		{
+			name:    "reserved alias X64",
+			aliases: map[string]SlotClass{"X64": SlotBig},
+		},
+		{
+			name:    "reserved alias ubuntu-latest",
+			aliases: map[string]SlotClass{"ubuntu-latest": SlotLittle},
+		},
+		{
+			name:    "reserved alias mega",
+			aliases: map[string]SlotClass{"Mega": SlotBig},
+		},
+		{
+			name:    "alias collides with host_tag case-insensitively",
+			hostTag: "VPS",
+			aliases: map[string]SlotClass{" vps ": SlotBig},
+		},
+		{
+			name:    "case-insensitive duplicate aliases",
+			aliases: map[string]SlotClass{"Fast": SlotBig, "fast": SlotLittle},
+		},
+	}
+	for _, tc := range aliasCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.HostTag = tc.hostTag
+			cfg.LabelAliases = tc.aliases
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate() = nil for %s, want error", tc.name)
+			}
+		})
 	}
 }
 

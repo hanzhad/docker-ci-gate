@@ -92,6 +92,7 @@ type Config struct {
 	PollIntervalSeconds     int                   `yaml:"poll_interval_seconds"`
 	IdlePollIntervalSeconds int                   `yaml:"idle_poll_interval_seconds"`
 	BootGraceSeconds        int                   `yaml:"boot_grace_seconds"`
+	ClaimDelaySeconds       int                   `yaml:"claim_delay_seconds"`
 	ColdQuietTicks          int                   `yaml:"cold_quiet_ticks"`
 	MegaDrainWarnSeconds    int                   `yaml:"mega_drain_warn_seconds"`
 	MaxBusySeconds          int                   `yaml:"max_busy_seconds"`
@@ -177,6 +178,7 @@ func DefaultConfig() Config {
 		PollIntervalSeconds:     20,
 		IdlePollIntervalSeconds: 30,
 		BootGraceSeconds:        90,
+		ClaimDelaySeconds:       0,
 		ColdQuietTicks:          3,
 		MegaDrainWarnSeconds:    1800,
 		MaxBusySeconds:          2700,
@@ -355,34 +357,85 @@ func (c Config) isSlotEnabled(class SlotClass) bool {
 	return ok && spec.Count > 0
 }
 
-// NodeLabels returns the self-hosted Linux runner labels advertised by this host,
-// including enabled slot classes and alias keys targeting enabled classes.
+// IsReservedLabel reports whether label matches a built-in runner label.
+func IsReservedLabel(label string) bool {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "self-hosted", "linux", "x64", "arm64",
+		"little", "big", "mega",
+		"ubuntu-latest", "macos-latest", "windows-latest":
+		return true
+	default:
+		return false
+	}
+}
+
+func hostArchLabel(goarch string) string {
+	switch goarch {
+	case "amd64":
+		return "X64"
+	case "arm64":
+		return "ARM64"
+	default:
+		return ""
+	}
+}
+
+// NodeLabels returns the self-hosted Linux runner labels for this host.
+// It includes architecture, enabled slot classes, host tag, and active aliases.
 func (c Config) NodeLabels() []string {
+	return c.nodeLabelsForArch(runtime.GOARCH)
+}
+
+func (c Config) nodeLabelsForArch(goarch string) []string {
 	labels := []string{"self-hosted", "Linux"}
 	seen := map[string]bool{
 		"self-hosted": true,
-		"Linux":       true,
+		"linux":       true,
+	}
+
+	if arch := hostArchLabel(goarch); arch != "" {
+		key := strings.ToLower(arch)
+		if !seen[key] {
+			labels = append(labels, arch)
+			seen[key] = true
+		}
 	}
 
 	for _, class := range []SlotClass{SlotLittle, SlotBig, SlotMega} {
 		if c.isSlotEnabled(class) {
 			name := string(class)
-			labels = append(labels, name)
-			seen[name] = true
+			key := strings.ToLower(name)
+			if !seen[key] {
+				labels = append(labels, name)
+				seen[key] = true
+			}
 		}
 	}
 
-	var aliases []string
-	for alias, target := range c.LabelAliases {
-		if c.isSlotEnabled(target) && !seen[alias] {
-			aliases = append(aliases, alias)
+	if tag := strings.TrimSpace(c.HostTag); tag != "" && !IsReservedLabel(tag) {
+		key := strings.ToLower(tag)
+		if !seen[key] {
+			labels = append(labels, tag)
+			seen[key] = true
 		}
+	}
+
+	aliases := make([]string, 0, len(c.LabelAliases))
+	for alias, target := range c.LabelAliases {
+		trimmed := strings.TrimSpace(alias)
+		if trimmed == "" || IsReservedLabel(trimmed) || !c.isSlotEnabled(target) {
+			continue
+		}
+		aliases = append(aliases, trimmed)
 	}
 	sort.Strings(aliases)
 
 	for _, alias := range aliases {
-		labels = append(labels, alias)
-		seen[alias] = true
+		key := strings.ToLower(alias)
+		if !seen[key] {
+			labels = append(labels, alias)
+			seen[key] = true
+		}
 	}
 
 	return labels
@@ -473,6 +526,9 @@ func (c Config) Validate() error {
 	if c.BootGraceSeconds < 0 {
 		errs = append(errs, fmt.Errorf("boot_grace_seconds must be >= 0 (got %d)", c.BootGraceSeconds))
 	}
+	if c.ClaimDelaySeconds < 0 {
+		errs = append(errs, fmt.Errorf("claim_delay_seconds must be >= 0 (got %d)", c.ClaimDelaySeconds))
+	}
 	if c.MegaDrainWarnSeconds < 0 {
 		errs = append(errs, fmt.Errorf("mega_drain_warn_seconds must be >= 0 (got %d)", c.MegaDrainWarnSeconds))
 	}
@@ -489,16 +545,42 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("max_busy_seconds must be >= 0 (got %d)", c.MaxBusySeconds))
 	}
 
+	hostTagLower := strings.ToLower(strings.TrimSpace(c.HostTag))
+	if hostTagLower != "" && IsReservedLabel(hostTagLower) {
+		errs = append(errs, fmt.Errorf("host_tag %q conflicts with reserved label", c.HostTag))
+	}
+
 	for _, full := range c.Repos {
 		if !ValidOwnerRepo(full) {
 			errs = append(errs, fmt.Errorf("invalid repo %q: expected owner/repo", full))
 		}
 	}
 
-	for alias, target := range c.LabelAliases {
-		if strings.TrimSpace(alias) == "" {
+	aliases := make([]string, 0, len(c.LabelAliases))
+	for alias := range c.LabelAliases {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+
+	seenAliases := make(map[string]string, len(aliases))
+	for _, alias := range aliases {
+		target := c.LabelAliases[alias]
+		trimmed := strings.TrimSpace(alias)
+		if trimmed == "" {
 			errs = append(errs, errors.New("label_aliases contains an empty alias key"))
 			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if IsReservedLabel(lower) {
+			errs = append(errs, fmt.Errorf("label_aliases[%q] conflicts with reserved label", alias))
+		}
+		if hostTagLower != "" && lower == hostTagLower {
+			errs = append(errs, fmt.Errorf("label_aliases[%q] conflicts with host_tag %q", alias, c.HostTag))
+		}
+		if prev, exists := seenAliases[lower]; exists {
+			errs = append(errs, fmt.Errorf("label_aliases[%q] duplicates %q case-insensitively", alias, prev))
+		} else {
+			seenAliases[lower] = alias
 		}
 		if !isValidSlotClass(target) {
 			errs = append(errs, fmt.Errorf("label_aliases[%q] targets unknown slot class %q", alias, target))
