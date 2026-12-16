@@ -602,16 +602,22 @@ func TestDockerComposeWiring(t *testing.T) {
 		t.Fatalf("orchestrator must mount volume %q at CI_REGISTRY_CACHE_DIR %q, got %v", regVol, regCacheDir, orch.Volumes)
 	}
 
-	for _, wantNet := range []string{"ciegress0", "cidirect0"} {
-		netCfg, ok := doc.Networks[wantNet]
-		if !ok {
-			t.Fatalf("missing networks.%s in docker-compose.yml", wantNet)
-		}
-		if netCfg.Driver != "bridge" {
-			t.Fatalf("networks.%s driver = %q, want bridge", wantNet, netCfg.Driver)
-		}
-		if got := netCfg.DriverOpts["com.docker.network.bridge.name"]; got != wantNet {
-			t.Fatalf("networks.%s driver_opts[com.docker.network.bridge.name] = %q, want %q", wantNet, got, wantNet)
+	netCfg, ok := doc.Networks["ciegress0"]
+	if !ok {
+		t.Fatalf("missing networks.ciegress0 in docker-compose.yml")
+	}
+	if netCfg.Driver != "bridge" {
+		t.Fatalf("networks.ciegress0 driver = %q, want bridge", netCfg.Driver)
+	}
+	if got := netCfg.DriverOpts["com.docker.network.bridge.name"]; got != "ciegress0" {
+		t.Fatalf("networks.ciegress0 driver_opts[com.docker.network.bridge.name] = %q, want ciegress0", got)
+	}
+	if _, exists := doc.Networks["cidirect0"]; exists {
+		t.Fatalf("unreferenced networks.cidirect0 must not be declared in docker-compose.yml")
+	}
+	for svcName, svc := range doc.Services {
+		if slices.Contains(svc.Networks, "cidirect0") {
+			t.Fatalf("service %q must not attach to cidirect0 in docker-compose.yml", svcName)
 		}
 	}
 }
