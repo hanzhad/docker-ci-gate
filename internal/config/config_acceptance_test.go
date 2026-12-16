@@ -1,0 +1,226 @@
+package config_test
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+)
+
+func expectedRuntimeArchLabel() (string, bool) {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "X64", true
+	case "arm64":
+		return "ARM64", true
+	default:
+		return "", false
+	}
+}
+
+func TestConfigAcceptanceClaimDelaySeconds(t *testing.T) {
+	def := config.DefaultConfig()
+	if def.ClaimDelaySeconds != 0 {
+		t.Fatalf("DefaultConfig().ClaimDelaySeconds = %d, want 0", def.ClaimDelaySeconds)
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("DefaultConfig().Validate() error = %v", err)
+	}
+
+	t.Run("omitted and valid claim_delay_seconds via Parse and Load", func(t *testing.T) {
+		cases := []struct {
+			name string
+			yaml string
+			want int
+		}{
+			{name: "omitted defaults to zero", yaml: "host_tag: vps\n", want: 0},
+			{name: "explicit zero", yaml: "claim_delay_seconds: 0\n", want: 0},
+			{name: "positive delay", yaml: "claim_delay_seconds: 45\n", want: 45},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, err := config.Parse([]byte(tc.yaml))
+				if err != nil {
+					t.Fatalf("Parse() error = %v", err)
+				}
+				if parsed.ClaimDelaySeconds != tc.want {
+					t.Fatalf("Parse().ClaimDelaySeconds = %d, want %d", parsed.ClaimDelaySeconds, tc.want)
+				}
+
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+					t.Fatalf("WriteFile() error = %v", err)
+				}
+				loaded, err := config.Load(path)
+				if err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				if loaded.ClaimDelaySeconds != tc.want {
+					t.Fatalf("Load().ClaimDelaySeconds = %d, want %d", loaded.ClaimDelaySeconds, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("negative claim_delay_seconds rejected", func(t *testing.T) {
+		if _, err := config.Parse([]byte("claim_delay_seconds: -1\n")); err == nil || !strings.Contains(err.Error(), "claim_delay_seconds must be >= 0") {
+			t.Fatalf("Parse(-1) error = %v, want claim_delay_seconds >= 0 error", err)
+		}
+
+		path := filepath.Join(t.TempDir(), "bad.yaml")
+		if err := os.WriteFile(path, []byte("claim_delay_seconds: -3\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+		if _, err := config.Load(path); err == nil || !strings.Contains(err.Error(), "claim_delay_seconds must be >= 0") {
+			t.Fatalf("Load(-3) error = %v, want claim_delay_seconds >= 0 error", err)
+		}
+
+		cfg := config.DefaultConfig()
+		cfg.ClaimDelaySeconds = -10
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "claim_delay_seconds must be >= 0") {
+			t.Fatalf("Validate(-10) error = %v, want claim_delay_seconds >= 0 error", err)
+		}
+	})
+}
+
+func TestConfigAcceptanceNodeLabelsAndResolveLabel(t *testing.T) {
+	// Verify default NodeLabels includes OS, runtime architecture, and enabled slots.
+	defLabels := config.DefaultConfig().NodeLabels()
+	wantBase := []string{"self-hosted", "Linux"}
+	if arch, ok := expectedRuntimeArchLabel(); ok {
+		wantBase = append(wantBase, arch)
+	}
+	wantDef := append(slices.Clone(wantBase), "little", "big")
+	if !slices.Equal(defLabels, wantDef) {
+		t.Fatalf("DefaultConfig().NodeLabels() = %v, want %v", defLabels, wantDef)
+	}
+
+	// Verify Load publishes host_tag, enabled slots, and sorted active aliases.
+	yamlCfg := `
+host_tag: " PC-01 "
+slots:
+  little:
+    count: 1
+  big:
+    count: 2
+  mega:
+    count: 1
+label_aliases:
+  zeta-fast: big
+  alpha-small: little
+`
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	wantLoaded := append(slices.Clone(wantBase), "little", "big", "mega", "PC-01", "alpha-small", "zeta-fast")
+	if got := loaded.NodeLabels(); !slices.Equal(got, wantLoaded) {
+		t.Fatalf("loaded.NodeLabels() = %v, want %v", got, wantLoaded)
+	}
+
+	// Verify disabled slot aliases are omitted while unvalidated structs stay safe.
+	unvalidated := config.DefaultConfig()
+	unvalidated.HostTag = "mega"
+	unvalidated.LabelAliases = map[string]config.SlotClass{
+		"   ":           config.SlotBig,
+		"X64":           config.SlotBig,
+		"ubuntu-latest": config.SlotLittle,
+		"mega-alias":    config.SlotMega,
+		"fast":          config.SlotBig,
+	}
+	wantSafe := append(slices.Clone(wantBase), "little", "big", "fast")
+	if got := unvalidated.NodeLabels(); !slices.Equal(got, wantSafe) {
+		t.Fatalf("unvalidated.NodeLabels() = %v, want %v", got, wantSafe)
+	}
+
+	// Verify exact-case ResolveLabel behavior on public API.
+	resolveCases := []struct {
+		label  string
+		want   config.SlotClass
+		wantOK bool
+	}{
+		{label: "little", want: config.SlotLittle, wantOK: true},
+		{label: "big", want: config.SlotBig, wantOK: true},
+		{label: "mega", want: config.SlotMega, wantOK: true},
+		{label: "alpha-small", want: config.SlotLittle, wantOK: true},
+		{label: "zeta-fast", want: config.SlotBig, wantOK: true},
+		{label: "Big", want: "", wantOK: false},
+		{label: "Alpha-Small", want: "", wantOK: false},
+		{label: "PC-01", want: "", wantOK: false},
+		{label: "unknown", want: "", wantOK: false},
+	}
+	for _, tc := range resolveCases {
+		got, ok := loaded.ResolveLabel(tc.label)
+		if got != tc.want || ok != tc.wantOK {
+			t.Fatalf("ResolveLabel(%q) = (%q, %v), want (%q, %v)", tc.label, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestConfigAcceptanceHostTagAndAliasValidation(t *testing.T) {
+	for _, tag := range []string{"", "  ", "vps", "pc", "mac-studio"} {
+		cfg := config.DefaultConfig()
+		cfg.HostTag = tag
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(HostTag=%q) error = %v", tag, err)
+		}
+	}
+
+	reservedTags := []string{
+		"self-hosted", "SELF-HOSTED", "Linux", " linux ", "x64", "X64",
+		"arm64", "ARM64", "little", "BIG", "mega",
+		"ubuntu-latest", "macos-latest", "windows-latest",
+	}
+	for _, badTag := range reservedTags {
+		t.Run("reserved_host_tag_"+strings.TrimSpace(badTag), func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.HostTag = badTag
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate(HostTag=%q) = nil, want error", badTag)
+			}
+			if _, err := config.Parse([]byte("host_tag: " + badTag + "\n")); err == nil {
+				t.Fatalf("Parse(host_tag: %q) = nil, want error", badTag)
+			}
+		})
+	}
+
+	invalidAliases := []struct {
+		name    string
+		hostTag string
+		aliases map[string]config.SlotClass
+	}{
+		{name: "empty key", aliases: map[string]config.SlotClass{"": config.SlotBig}},
+		{name: "whitespace key", aliases: map[string]config.SlotClass{" \t ": config.SlotBig}},
+		{name: "reserved label linux", aliases: map[string]config.SlotClass{"linux": config.SlotBig}},
+		{name: "reserved label arm64", aliases: map[string]config.SlotClass{"arm64": config.SlotBig}},
+		{name: "reserved label macos-latest", aliases: map[string]config.SlotClass{"macos-latest": config.SlotLittle}},
+		{name: "reserved label big", aliases: map[string]config.SlotClass{"Big": config.SlotBig}},
+		{name: "collides with host_tag case-insensitively", hostTag: "VPS", aliases: map[string]config.SlotClass{" vps ": config.SlotBig}},
+		{name: "case-insensitive duplicate aliases", aliases: map[string]config.SlotClass{"Fast": config.SlotBig, "fast": config.SlotLittle}},
+		{name: "unknown slot target", aliases: map[string]config.SlotClass{"custom": config.SlotClass("xl")}},
+	}
+	for _, tc := range invalidAliases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.HostTag = tc.hostTag
+			cfg.LabelAliases = tc.aliases
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate() = nil for %s, want error", tc.name)
+			}
+		})
+	}
+
+	// Verify Parse rejects duplicate case-insensitive YAML alias keys.
+	dupYAML := "label_aliases:\n  Fast: big\n  fast: little\n"
+	if _, err := config.Parse([]byte(dupYAML)); err == nil {
+		t.Fatal("Parse(duplicate case-insensitive alias) = nil, want error")
+	}
+}
