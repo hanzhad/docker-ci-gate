@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -40,54 +41,72 @@ func floatPtr(v float64) *float64 { return &v }
 
 func TestLabelMatchingAndVerbatimPreservation(t *testing.T) {
 	cfg := testConfig()
+	cfg.Slots.Big.Count = 4
 	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 
+	job1Labels := []string{"self-hosted", "Linux", "big"}
 	p := NewPlanner(WithIDGenerator(seqIDGen()))
 	plan := p.PlanTick(TickInput{
 		Now:           t0,
 		Config:        cfg,
-		MemoryAvailMB: intPtr(32768),
+		MemoryAvailMB: intPtr(65536),
 		LoadAvg1m:     floatPtr(1.0),
 		RepoSnapshots: map[string]RepoSnapshot{
 			"org/alpha": {
 				PollOK: true,
 				QueuedJobs: []forge.WorkflowJob{
 					// Valid big job: preserves original labels verbatim.
-					{ID: 1, RunID: 10, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0},
-					// Wrong case ("linux") -> non-local.
-					{ID: 2, RunID: 11, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "linux", "big"}, CreatedAt: t0},
+					{ID: 1, RunID: 10, Repo: "org/alpha", Status: "queued", Labels: job1Labels, CreatedAt: t0},
+					// Case-insensitive ("linux", "BIG") -> local big, preserves verbatim labels.
+					{ID: 2, RunID: 11, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "linux", "BIG"}, CreatedAt: t0},
 					// Two slot class labels ("big" + "little") -> rejected.
 					{ID: 3, RunID: 12, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big", "little"}, CreatedAt: t0},
-					// Zero slot class labels -> rejected.
+					// Zero slot class labels with self-hosted -> defaults to big, preserves verbatim labels.
 					{ID: 4, RunID: 13, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux"}, CreatedAt: t0},
 					// Disabled mega class -> rejected when Slots.Mega.Count == 0.
 					{ID: 5, RunID: 14, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0},
 					// Unknown extra label -> rejected.
 					{ID: 6, RunID: 15, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted", "Linux", "big", "gpu"}, CreatedAt: t0},
+					// Bare OS/host_tag without self-hosted or slot class -> rejected.
+					{ID: 7, RunID: 16, Repo: "org/alpha", Status: "queued", Labels: []string{"Linux"}, CreatedAt: t0},
+					{ID: 8, RunID: 17, Repo: "org/alpha", Status: "queued", Labels: []string{"box1"}, CreatedAt: t0},
+					// Standard GitHub-hosted labels -> rejected.
+					{ID: 9, RunID: 18, Repo: "org/alpha", Status: "queued", Labels: []string{"ubuntu-latest"}, CreatedAt: t0},
+					{ID: 10, RunID: 19, Repo: "org/alpha", Status: "queued", Labels: []string{"macos-latest"}, CreatedAt: t0},
 					// Completed sibling job -> ignored (neither spawned nor counted in NonLocalQueued).
-					{ID: 7, RunID: 10, Repo: "org/alpha", Status: "completed", Labels: []string{"ubuntu-latest"}, CreatedAt: t0},
+					{ID: 11, RunID: 10, Repo: "org/alpha", Status: "completed", Labels: []string{"ubuntu-latest"}, CreatedAt: t0},
 				},
 			},
 		},
 	})
 
-	if len(plan.Spawns) != 1 {
-		t.Fatalf("expected 1 spawn, got %d: %+v", len(plan.Spawns), plan.Spawns)
+	if len(plan.Spawns) != 3 {
+		t.Fatalf("expected 3 spawns, got %d: %+v", len(plan.Spawns), plan.Spawns)
 	}
-	sp := plan.Spawns[0]
-	if sp.JobID != 1 {
-		t.Fatalf("expected job 1 to spawn, got %d", sp.JobID)
+	wantByID := map[int64][]string{
+		1: {"self-hosted", "Linux", "big"},
+		2: {"self-hosted", "linux", "BIG"},
+		4: {"self-hosted", "Linux"},
 	}
-	if sp.SlotClass != config.SlotBig || sp.JobClass != config.SlotBig {
-		t.Fatalf("expected big/big, got %s/%s", sp.SlotClass, sp.JobClass)
-	}
-	wantLabels := []string{"self-hosted", "Linux", "big"}
-	if !slices.Equal(sp.JobLabels, wantLabels) {
-		t.Fatalf("JobLabels = %v, want %v", sp.JobLabels, wantLabels)
+	for _, sp := range plan.Spawns {
+		wantLabels, ok := wantByID[sp.JobID]
+		if !ok {
+			t.Fatalf("unexpected spawned job %d: %+v", sp.JobID, sp)
+		}
+		if sp.SlotClass != config.SlotBig || sp.JobClass != config.SlotBig {
+			t.Fatalf("job %d: expected big/big, got %s/%s", sp.JobID, sp.SlotClass, sp.JobClass)
+		}
+		if !slices.Equal(sp.JobLabels, wantLabels) {
+			t.Fatalf("job %d: JobLabels = %v, want %v", sp.JobID, sp.JobLabels, wantLabels)
+		}
 	}
 	// Mutating original job labels must not affect SpawnAction.JobLabels.
-	if plan.NonLocalQueued != 5 {
-		t.Fatalf("NonLocalQueued = %d, want 5 (runs 11..15; completed job in run 10 excluded)", plan.NonLocalQueued)
+	job1Labels[0] = "mutated"
+	if plan.Spawns[0].JobLabels[0] != "self-hosted" {
+		t.Fatalf("mutating input labels affected SpawnAction.JobLabels: %v", plan.Spawns[0].JobLabels)
+	}
+	if plan.NonLocalQueued != 7 {
+		t.Fatalf("NonLocalQueued = %d, want 7 (runs 12,14..19; completed job in run 10 excluded)", plan.NonLocalQueued)
 	}
 }
 
@@ -669,4 +688,432 @@ func TestColdQuietUsesEffectiveJobClassForStolenLittlePod(t *testing.T) {
 	if p.State.QuietTicks[pod.Name] != 0 {
 		t.Fatalf("expected QuietTicks[%q] == 0, got %d", pod.Name, p.State.QuietTicks[pod.Name])
 	}
+}
+
+func TestRoutingDefaultSelfHostedHostTagAndCaseInsensitive(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+
+	hostArch := ""
+	wrongArch := ""
+	switch runtime.GOARCH {
+	case "amd64":
+		hostArch = "X64"
+		wrongArch = "arm64"
+	case "arm64":
+		hostArch = "ARM64"
+		wrongArch = "x64"
+	}
+
+	t.Run("PlanTick routes self-hosted, host_tag, slot classes, combinations, aliases, and OS/arch", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.HostTag = "VPS"
+		cfg.Slots.Little.Count = 2
+		cfg.Slots.Big.Count = 10
+		cfg.Slots.Mega.Count = 1
+		cfg.LabelAliases = map[string]config.SlotClass{
+			"Fast-Small": config.SlotLittle,
+		}
+
+		jobs := []forge.WorkflowJob{
+			{ID: 1, RunID: 1, Status: "queued", Labels: []string{"self-hosted"}, CreatedAt: t0},
+			{ID: 2, RunID: 2, Status: "queued", Labels: []string{"SELF-HOSTED"}, CreatedAt: t0},
+			{ID: 3, RunID: 3, Status: "queued", Labels: []string{"self-hosted", "vps"}, CreatedAt: t0},
+			{ID: 4, RunID: 4, Status: "queued", Labels: []string{"self-hosted", "VPS"}, CreatedAt: t0},
+			{ID: 5, RunID: 5, Status: "queued", Labels: []string{"little"}, CreatedAt: t0},
+			{ID: 6, RunID: 6, Status: "queued", Labels: []string{"big"}, CreatedAt: t0},
+			{ID: 7, RunID: 7, Status: "queued", Labels: []string{"self-hosted", "vps", "mega"}, CreatedAt: t0},
+			{ID: 8, RunID: 8, Status: "queued", Labels: []string{"self-hosted", "vps", "fast-small"}, CreatedAt: t0},
+			// Non-local jobs below.
+			{ID: 9, RunID: 9, Status: "queued", Labels: []string{"self-hosted", "pc"}, CreatedAt: t0},
+			{ID: 10, RunID: 10, Status: "queued", Labels: []string{"ubuntu-latest"}, CreatedAt: t0},
+			{ID: 11, RunID: 11, Status: "queued", Labels: []string{"macos-latest"}, CreatedAt: t0},
+			{ID: 12, RunID: 12, Status: "queued", Labels: []string{"self-hosted", "unknown-label"}, CreatedAt: t0},
+			{ID: 13, RunID: 13, Status: "queued", Labels: []string{"vps"}, CreatedAt: t0},
+			{ID: 14, RunID: 14, Status: "queued", Labels: []string{}, CreatedAt: t0},
+		}
+		if hostArch != "" {
+			jobs = append(jobs,
+				forge.WorkflowJob{ID: 15, RunID: 15, Status: "queued", Labels: []string{"self-hosted", "Linux", hostArch}, CreatedAt: t0},
+				forge.WorkflowJob{ID: 16, RunID: 16, Status: "queued", Labels: []string{"self-hosted", "linux", strings.ToLower(hostArch)}, CreatedAt: t0},
+				forge.WorkflowJob{ID: 17, RunID: 17, Status: "queued", Labels: []string{"self-hosted", "linux", wrongArch}, CreatedAt: t0},
+			)
+		}
+
+		// Check little and alias first when mega is also queued by running two passes:
+		// First without mega (job 7) so big/little jobs all spawn in one tick.
+		var nonMegaJobs []forge.WorkflowJob
+		for _, j := range jobs {
+			if j.ID != 7 {
+				nonMegaJobs = append(nonMegaJobs, j)
+			}
+		}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			MemoryAvailMB: nil,
+			LoadAvg1m:     nil,
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: nonMegaJobs},
+			},
+		})
+
+		wantJobClass := map[int64]config.SlotClass{
+			1: config.SlotBig,
+			2: config.SlotBig,
+			3: config.SlotBig,
+			4: config.SlotBig,
+			5: config.SlotLittle,
+			6: config.SlotBig,
+			8: config.SlotLittle,
+		}
+		if hostArch != "" {
+			wantJobClass[15] = config.SlotBig
+			wantJobClass[16] = config.SlotBig
+		}
+
+		if len(plan.Spawns) != len(wantJobClass) {
+			t.Fatalf("got %d spawns, want %d: %+v", len(plan.Spawns), len(wantJobClass), plan.Spawns)
+		}
+		for _, sp := range plan.Spawns {
+			wantCls, ok := wantJobClass[sp.JobID]
+			if !ok {
+				t.Fatalf("unexpected spawned job %d", sp.JobID)
+			}
+			if sp.JobClass != wantCls {
+				t.Fatalf("job %d: JobClass = %s, want %s", sp.JobID, sp.JobClass, wantCls)
+			}
+		}
+
+		wantNonLocal := 6
+		if wrongArch != "" {
+			wantNonLocal = 7
+		}
+		if plan.NonLocalQueued != wantNonLocal {
+			t.Fatalf("NonLocalQueued = %d, want %d", plan.NonLocalQueued, wantNonLocal)
+		}
+
+		// Verify [self-hosted, vps, mega] routes to mega on an empty host.
+		pMega := NewPlanner(WithIDGenerator(seqIDGen()))
+		planMega := pMega.PlanTick(TickInput{
+			Now:    t0,
+			Config: cfg,
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{jobs[6]}},
+			},
+		})
+		if len(planMega.Spawns) != 1 || planMega.Spawns[0].SlotClass != config.SlotMega || planMega.Spawns[0].JobClass != config.SlotMega {
+			t.Fatalf("expected mega spawn for [self-hosted, vps, mega], got %+v", planMega.Spawns)
+		}
+	})
+
+	t.Run("zero little slots preserves little alias case-insensitively", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.HostTag = "pc"
+		cfg.Slots.Little.Count = 0
+		cfg.Slots.Big.Count = 1
+		cfg.LabelAliases = map[string]config.SlotClass{
+			"Tiny-Runner": config.SlotLittle,
+		}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:    t0,
+			Config: cfg,
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {
+					PollOK: true,
+					QueuedJobs: []forge.WorkflowJob{
+						{ID: 1, RunID: 1, Status: "queued", Labels: []string{"self-hosted", "PC", "tiny-runner"}, CreatedAt: t0},
+					},
+				},
+			},
+		})
+		if len(plan.Spawns) != 1 || plan.Spawns[0].SlotClass != config.SlotBig || plan.Spawns[0].JobClass != config.SlotLittle {
+			t.Fatalf("expected big-steals-little for alias with Little.Count==0, got %+v", plan.Spawns)
+		}
+	})
+
+	t.Run("matchLocalLabels covers x64/arm64 and unvalidated reserved-label protection", func(t *testing.T) {
+		cfgX64 := testConfig()
+		cfgX64.HostTag = "vps"
+		cfgX64.Slots.Mega.Count = 1
+		// Simulate unvalidated config trying to override reserved labels.
+		cfgX64.LabelAliases = map[string]config.SlotClass{
+			"linux":         config.SlotMega,
+			"Big":           config.SlotLittle,
+			"ubuntu-latest": config.SlotLittle,
+			"Fast":          config.SlotBig,
+			"fast":          config.SlotLittle,
+		}
+		x64Set := map[string]bool{
+			"self-hosted": true,
+			"linux":       true,
+			"x64":         true,
+			"little":      true,
+			"big":         true,
+			"mega":        true,
+			"vps":         true,
+			"fast":        true,
+		}
+		arm64Set := map[string]bool{
+			"self-hosted": true,
+			"linux":       true,
+			"arm64":       true,
+			"little":      true,
+			"big":         true,
+			"mega":        true,
+			"pc":          true,
+		}
+
+		cases := []struct {
+			name     string
+			nodeSet  map[string]bool
+			labels   []string
+			wantCls  config.SlotClass
+			wantOK   bool
+		}{
+			{"x64 mixed case", x64Set, []string{"self-hosted", "Linux", "X64"}, config.SlotBig, true},
+			{"x64 lowercase", x64Set, []string{"self-hosted", "linux", "x64"}, config.SlotBig, true},
+			{"x64 rejects arm64", x64Set, []string{"self-hosted", "linux", "arm64"}, "", false},
+			{"arm64 lowercase", arm64Set, []string{"self-hosted", "linux", "arm64"}, config.SlotBig, true},
+			{"arm64 mixed case", arm64Set, []string{"self-hosted", "Linux", "ARM64"}, config.SlotBig, true},
+			{"arm64 rejects x64", arm64Set, []string{"self-hosted", "linux", "X64"}, "", false},
+			{"pc little combination", arm64Set, []string{"self-hosted", "pc", "little"}, config.SlotLittle, true},
+			{"reserved linux alias ignored", x64Set, []string{"self-hosted", "linux"}, config.SlotBig, true},
+			{"reserved Big alias ignored", x64Set, []string{"self-hosted", "Big"}, config.SlotBig, true},
+			{"reserved ubuntu-latest rejected", x64Set, []string{"self-hosted", "ubuntu-latest"}, "", false},
+			{"exact alias fast wins over Fast", x64Set, []string{"fast"}, config.SlotLittle, true},
+			{"case-insensitive FAST deterministic", x64Set, []string{"FAST"}, config.SlotBig, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotCls, gotOK := matchLocalLabels(cfgX64, tc.nodeSet, tc.labels)
+				if gotCls != tc.wantCls || gotOK != tc.wantOK {
+					t.Fatalf("matchLocalLabels(%v) = (%q, %v), want (%q, %v)", tc.labels, gotCls, gotOK, tc.wantCls, tc.wantOK)
+				}
+			})
+		}
+	})
+}
+
+func TestClaimDelaySecondsEnforcement(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+
+	t.Run("delays based on CreatedAt and FirstSeenQueuedAt", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.ClaimDelaySeconds = 60
+
+		// Job 1 has CreatedAt 30s before t0 (anchor = t0-30s).
+		// Job 2 has zero CreatedAt (anchor = FirstSeenQueuedAt = t0).
+		jobs := []forge.WorkflowJob{
+			{ID: 1, RunID: 1, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted"}, CreatedAt: t0.Add(-30 * time.Second)},
+			{ID: 2, RunID: 2, Repo: "org/alpha", Status: "queued", Labels: []string{"self-hosted"}},
+		}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+
+		// At t0: job 1 elapsed 30s < 60s, job 2 elapsed 0s < 60s.
+		plan1 := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
+		})
+		if len(plan1.Spawns) != 0 || plan1.Waiting != "claim_delay" {
+			t.Fatalf("t0: spawns=%d waiting=%q, want 0 and claim_delay", len(plan1.Spawns), plan1.Waiting)
+		}
+		if len(plan1.EligibleQueue) != 2 {
+			t.Fatalf("t0: EligibleQueue len = %d, want 2", len(plan1.EligibleQueue))
+		}
+		if _, ok := p.State.FirstSeenQueuedAt[2]; !ok {
+			t.Fatalf("expected FirstSeenQueuedAt[2] recorded while delayed")
+		}
+
+		// At t0+29s: job 1 elapsed 59s < 60s.
+		plan2 := p.PlanTick(TickInput{
+			Now:           t0.Add(29 * time.Second),
+			Config:        cfg,
+			RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
+		})
+		if len(plan2.Spawns) != 0 || plan2.Waiting != "claim_delay" {
+			t.Fatalf("t0+29s: spawns=%d waiting=%q, want 0 and claim_delay", len(plan2.Spawns), plan2.Waiting)
+		}
+
+		// At t0+30s: job 1 elapsed 60s -> spawns; job 2 elapsed 30s < 60s -> Waiting="claim_delay".
+		plan3 := p.PlanTick(TickInput{
+			Now:           t0.Add(30 * time.Second),
+			Config:        cfg,
+			RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
+		})
+		if len(plan3.Spawns) != 1 || plan3.Spawns[0].JobID != 1 {
+			t.Fatalf("t0+30s: expected job 1 spawn, got %+v", plan3.Spawns)
+		}
+		if plan3.Waiting != "claim_delay" {
+			t.Fatalf("t0+30s: Waiting = %q, want claim_delay for remaining job 2", plan3.Waiting)
+		}
+
+		// At t0+60s: job 2 elapsed 60s -> spawns.
+		plan4 := p.PlanTick(TickInput{
+			Now:           t0.Add(60 * time.Second),
+			Config:        cfg,
+			RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs[1:]}},
+		})
+		if len(plan4.Spawns) != 1 || plan4.Spawns[0].JobID != 2 {
+			t.Fatalf("t0+60s: expected job 2 spawn, got %+v", plan4.Spawns)
+		}
+	})
+
+	t.Run("mega job within claim delay does not trigger drain barrier", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Slots.Mega.Count = 1
+		cfg.ClaimDelaySeconds = 60
+
+		activeBigPod := PodState{
+			Name:       "big-busy",
+			RunnerName: "big-busy",
+			Repo:       "org/alpha",
+			JobID:      10,
+			SlotClass:  config.SlotBig,
+			JobClass:   config.SlotBig,
+			CreatedAt:  t0.Add(-120 * time.Second),
+		}
+		queuedMega := forge.WorkflowJob{
+			ID:        20,
+			RunID:     2,
+			Repo:      "org/alpha",
+			Status:    "queued",
+			Labels:    []string{"self-hosted", "mega"},
+			CreatedAt: t0,
+		}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan1 := p.PlanTick(TickInput{
+			Now:           t0.Add(20 * time.Second),
+			Config:        cfg,
+			MemoryAvailMB: intPtr(32768),
+			ActivePods:    []PodState{activeBigPod},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {
+					PollOK:     true,
+					Runners:    []forge.Runner{{ID: 10, Name: "big-busy", Busy: true}},
+					QueuedJobs: []forge.WorkflowJob{queuedMega},
+				},
+			},
+		})
+		if plan1.Draining != nil || len(p.State.DrainSince) != 0 {
+			t.Fatalf("expected no drain barrier during claim_delay, got Draining=%+v DrainSince=%+v", plan1.Draining, p.State.DrainSince)
+		}
+		if plan1.Waiting != "claim_delay" {
+			t.Fatalf("Waiting = %q, want claim_delay", plan1.Waiting)
+		}
+
+		// Once claim delay elapses, drain barrier engages normally.
+		plan2 := p.PlanTick(TickInput{
+			Now:           t0.Add(60 * time.Second),
+			Config:        cfg,
+			MemoryAvailMB: intPtr(32768),
+			ActivePods:    []PodState{activeBigPod},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {
+					PollOK:     true,
+					Runners:    []forge.Runner{{ID: 10, Name: "big-busy", Busy: true}},
+					QueuedJobs: []forge.WorkflowJob{queuedMega},
+				},
+			},
+		})
+		if plan2.Draining == nil || plan2.Waiting != "draining" {
+			t.Fatalf("expected drain barrier after claim_delay, got Draining=%+v Waiting=%q", plan2.Draining, plan2.Waiting)
+		}
+	})
+
+	t.Run("delayed job keeps cold_quiet protection", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.ClaimDelaySeconds = 60
+		cfg.BootGraceSeconds = 90
+		cfg.ColdQuietTicks = 1
+
+		idleBigPod := PodState{
+			Name:       "big-idle",
+			RunnerName: "big-idle",
+			Repo:       "org/alpha",
+			JobID:      11,
+			SlotClass:  config.SlotBig,
+			JobClass:   config.SlotBig,
+			CreatedAt:  t0.Add(-120 * time.Second),
+		}
+		delayedBig := forge.WorkflowJob{
+			ID:        21,
+			RunID:     3,
+			Repo:      "org/alpha",
+			Status:    "queued",
+			Labels:    []string{"self-hosted"},
+			CreatedAt: t0,
+		}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:        t0.Add(20 * time.Second),
+			Config:     cfg,
+			ActivePods: []PodState{idleBigPod},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{delayedBig}},
+			},
+		})
+		if len(plan.Spawns) != 0 || plan.Waiting != "claim_delay" {
+			t.Fatalf("spawns=%d waiting=%q, want 0 and claim_delay", len(plan.Spawns), plan.Waiting)
+		}
+		if len(plan.Reaps) != 0 || p.State.QuietTicks[idleBigPod.Name] != 0 {
+			t.Fatalf("expected delayed job to prevent cold_quiet reap, got reaps=%+v quiet=%d", plan.Reaps, p.State.QuietTicks[idleBigPod.Name])
+		}
+	})
+
+	t.Run("composes with steal_after_seconds", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Slots.Little.Count = 1
+		cfg.Slots.Big.Count = 1
+		cfg.Slots.Big.StealAfterSeconds = 30
+		cfg.ClaimDelaySeconds = 45
+
+		littlePod := PodState{
+			Name:       "little-1",
+			RunnerName: "little-1",
+			Repo:       "org/alpha",
+			JobID:      1,
+			SlotClass:  config.SlotLittle,
+			JobClass:   config.SlotLittle,
+			CreatedAt:  t0,
+		}
+		queuedLittle := forge.WorkflowJob{
+			ID:        2,
+			RunID:     2,
+			Repo:      "org/alpha",
+			Status:    "queued",
+			Labels:    []string{"self-hosted", "little"},
+			CreatedAt: t0,
+		}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		// At t0+35s: steal_after (30s) elapsed, but claim_delay (45s) has not.
+		planWait := p.PlanTick(TickInput{
+			Now:           t0.Add(35 * time.Second),
+			Config:        cfg,
+			ActivePods:    []PodState{littlePod},
+			RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{queuedLittle}}},
+		})
+		if len(planWait.Spawns) != 0 || planWait.Waiting != "claim_delay" {
+			t.Fatalf("t0+35s: spawns=%d waiting=%q, want 0 and claim_delay", len(planWait.Spawns), planWait.Waiting)
+		}
+
+		// At t0+45s: both claim_delay and steal_after elapsed -> big steals little.
+		planSteal := p.PlanTick(TickInput{
+			Now:           t0.Add(45 * time.Second),
+			Config:        cfg,
+			ActivePods:    []PodState{littlePod},
+			RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{queuedLittle}}},
+		})
+		if len(planSteal.Spawns) != 1 || planSteal.Spawns[0].SlotClass != config.SlotBig || planSteal.Spawns[0].JobClass != config.SlotLittle {
+			t.Fatalf("t0+45s: expected big-steals-little spawn, got %+v", planSteal.Spawns)
+		}
+	})
 }

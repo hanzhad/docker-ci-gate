@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1533,4 +1534,115 @@ func TestDaemonRunOnceDirectEgressGating(t *testing.T) {
 			t.Fatalf("RunPodSpec.EgressMode = %q, want allowlist", dk.runCalls[0].EgressMode)
 		}
 	})
+}
+
+func TestDaemonHostTagArchRoutingAndClaimDelay(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	now := t0
+
+	cfg := daemonTestConfig(t)
+	cfg.HostTag = "vps"
+	cfg.ClaimDelaySeconds = 60
+	cfg.PollIntervalSeconds = 20
+	cfg.IdlePollIntervalSeconds = 30
+	cfg.Slots.Big.Count = 4
+
+	hostArch := ""
+	switch runtime.GOARCH {
+	case "amd64":
+		hostArch = "x64"
+	case "arm64":
+		hostArch = "arm64"
+	}
+
+	jobs := []forge.WorkflowJob{
+		{
+			ID: 601, RunID: 60, Repo: "org/app", Name: "default-big", Status: "queued",
+			Labels: []string{"self-hosted", "Linux"}, CreatedAt: t0,
+		},
+		{
+			ID: 602, RunID: 61, Repo: "org/app", Name: "host-tag-big", Status: "queued",
+			Labels: []string{"self-hosted", "VPS"}, CreatedAt: t0,
+		},
+		{
+			ID: 603, RunID: 62, Repo: "org/app", Name: "other-host", Status: "queued",
+			Labels: []string{"self-hosted", "pc"}, CreatedAt: t0,
+		},
+		{
+			ID: 604, RunID: 63, Repo: "org/app", Name: "hosted", Status: "queued",
+			Labels: []string{"ubuntu-latest"}, CreatedAt: t0,
+		},
+	}
+	wantLocalCount := 2
+	if hostArch != "" {
+		jobs = append(jobs, forge.WorkflowJob{
+			ID: 605, RunID: 64, Repo: "org/app", Name: "os-arch", Status: "queued",
+			Labels: []string{"self-hosted", "linux", hostArch}, CreatedAt: t0,
+		})
+		wantLocalCount = 3
+	}
+
+	fg := newFakeForge()
+	fg.runs["org/app"] = []forge.WorkflowRun{{ID: 60, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+	fg.jobs[60] = jobs
+	dk := &fakeDocker{}
+	planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "abcd1234" }))
+
+	d, err := NewDaemon(
+		cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+		WithClock(func() time.Time { return now }),
+		WithPlanner(planner),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	// Tick 1 at t0: claim_delay holds local jobs, keeps active poll cadence, and publishes queue status.
+	wait1, err := d.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(t0) error = %v", err)
+	}
+	if wait1 != 20*time.Second {
+		t.Fatalf("RunOnce(t0) wait = %v, want 20s active poll interval", wait1)
+	}
+	if len(dk.runCalls) != 0 || len(fg.jitCalls) != 0 {
+		t.Fatalf("expected 0 spawns during claim_delay, got run=%d jit=%d", len(dk.runCalls), len(fg.jitCalls))
+	}
+	snap1 := d.Snapshot()
+	if snap1.Waiting == nil || *snap1.Waiting != "claim_delay" {
+		t.Fatalf("snap1.Waiting = %v, want claim_delay", snap1.Waiting)
+	}
+	if len(snap1.Queue) != wantLocalCount {
+		t.Fatalf("len(snap1.Queue) = %d, want %d", len(snap1.Queue), wantLocalCount)
+	}
+	if snap1.NonLocalQueued != 2 {
+		t.Fatalf("snap1.NonLocalQueued = %d, want 2", snap1.NonLocalQueued)
+	}
+
+	// Tick 2 at t0+60s: local jobs spawn on big with verbatim labels forwarded to CreateJITConfig.
+	now = t0.Add(60 * time.Second)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce(t0+60s) error = %v", err)
+	}
+	if len(dk.runCalls) != wantLocalCount || len(fg.jitCalls) != wantLocalCount {
+		t.Fatalf("expected %d spawns after claim_delay, got run=%d jit=%d", wantLocalCount, len(dk.runCalls), len(fg.jitCalls))
+	}
+	for i, spec := range dk.runCalls {
+		if spec.SlotClass != config.SlotBig || spec.JobClass != config.SlotBig {
+			t.Fatalf("runCalls[%d] SlotClass/JobClass = %s/%s, want big/big", i, spec.SlotClass, spec.JobClass)
+		}
+	}
+	if !slices.Equal(fg.jitCalls[0].labels, []string{"self-hosted", "Linux"}) {
+		t.Fatalf("jitCalls[0].labels = %v, want [self-hosted Linux]", fg.jitCalls[0].labels)
+	}
+	if !slices.Equal(fg.jitCalls[1].labels, []string{"self-hosted", "VPS"}) {
+		t.Fatalf("jitCalls[1].labels = %v, want [self-hosted VPS]", fg.jitCalls[1].labels)
+	}
+	if hostArch != "" && !slices.Equal(fg.jitCalls[2].labels, []string{"self-hosted", "linux", hostArch}) {
+		t.Fatalf("jitCalls[2].labels = %v, want [self-hosted linux %s]", fg.jitCalls[2].labels, hostArch)
+	}
+	snap2 := d.Snapshot()
+	if snap2.Waiting != nil {
+		t.Fatalf("snap2.Waiting = %v, want nil", *snap2.Waiting)
+	}
 }
