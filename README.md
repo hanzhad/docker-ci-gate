@@ -35,11 +35,44 @@ flowchart LR
 1. Run `ci-runners setup` to check host prerequisites for your OS and runtime profile.
 2. Create `~/.config/ci-runners/config.yaml` with `host_tag`, `runtime_profile`, `repos`, and `slots`.
 3. Export `DOCKER_GID`, `CI_RUNNERS_CONFIG_DIR`, and `CI_RUNNERS_STATE_DIR`.
-4. Run `docker compose up -d --build` to start `orchestrator`, `egress`, and `registry`.
+4. Run `docker compose pull` and `docker compose up -d` to start `orchestrator`, `egress`, and `registry`.
 5. Pipe your fine-grained PAT into `ci-runners unlock --owner <owner> --stdin`.
 6. Run `ci-runners status` and `ci-runners doctor` to verify daemon readiness.
 
 On macOS (`darwin`), `ci-runners unlock --stdin` forwards stdin into the Lima VM via `limactl shell`. On Linux or VPS hosts using [`pin-vault`](https://github.com/hanzhad/pin-vault), pass `--unwrap` with `PIN_VAULT_WRAP` set.
+
+## Release Installation
+
+GitHub Releases publishes static `ci-runners` binaries for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/arm64`.
+GHCR hosts multi-arch images for `orchestrator`, `egress`, and `runner`.
+
+### Prebuilt Binary Installation
+
+> [!WARNING]
+> Verify each downloaded binary against `sha256sums.txt` before you run `scripts/install.sh`.
+
+1. Download the `ci-runners` binary for your OS and architecture from GitHub Releases.
+2. Download `sha256sums.txt` from the same release.
+3. Run `sha256sum -c --ignore-missing sha256sums.txt` to verify the binary checksum.
+4. Run `grep <binary> sha256sums.txt | sha256sum -c -` if your `sha256sum` lacks `--ignore-missing`.
+5. Run `chmod +x <binary>` to make the binary executable.
+6. Run `scripts/install.sh --bin-path <path>` to install the CLI binary.
+7. Pass `--guest-bin-path <linux-arm64-path>` on macOS to stage the Linux `arm64` guest binary.
+
+### Prebuilt GHCR Container Images
+
+`docker-compose.yml` defaults to `ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator`, `egress`, and `runner` at tag `latest`.
+Set `CI_RUNNERS_VERSION` to `1.0.0`, `v1.0.0`, or `1.0` to pin a release version.
+Set `CI_RUNNER_IMAGE` to override the runner image independently.
+
+> [!WARNING]
+> Build `images/ci-runner/Dockerfile` manually when you build from local source because `runner` is not a Compose service.
+
+1. Run `docker compose pull` to fetch `orchestrator`, `egress`, and `registry`.
+2. Run `docker compose up -d` to start the prebuilt Compose stack.
+3. Run `docker compose up -d --build` to build `orchestrator` and `egress` from local source.
+4. Build the runner image with `docker build -f images/ci-runner/Dockerfile -t ci-runner:local .`.
+5. Export `CI_RUNNER_IMAGE=ci-runner:local` before you start `orchestrator`.
 
 ## Dual Egress Modes (`allowlist` and `direct`)
 

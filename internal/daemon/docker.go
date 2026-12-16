@@ -28,7 +28,7 @@ const (
 	// DefaultStopTimeoutSeconds is the SIGTERM grace window before SIGKILL.
 	DefaultStopTimeoutSeconds = 30
 	// DefaultRunnerImage is the default Docker image for spawned runner containers.
-	DefaultRunnerImage = "ci-runner:latest"
+	DefaultRunnerImage = "ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest"
 	// DefaultKataRuntime is the containerd Kata 4.4+ Dragonball runtime name.
 	DefaultKataRuntime = "io.containerd.kata-rs.v2"
 	// DefaultKataVZRuntime is the macOS Apple Virtualization Kata runtime name.

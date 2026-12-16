@@ -311,3 +311,313 @@ func isOutsideRepoOutput(outPath string) bool {
 	}
 	return outPath == "/dev/null"
 }
+
+type releaseWorkflow struct {
+	On          map[string]yaml.Node  `yaml:"on"`
+	Permissions yaml.Node             `yaml:"permissions"`
+	Jobs        map[string]releaseJob `yaml:"jobs"`
+}
+
+type releaseJob struct {
+	Permissions yaml.Node         `yaml:"permissions"`
+	Env         map[string]string `yaml:"env"`
+	Strategy    releaseStrategy   `yaml:"strategy"`
+	Steps       []releaseStep     `yaml:"steps"`
+}
+
+type releaseStrategy struct {
+	FailFast *bool `yaml:"fail-fast"`
+	Matrix   struct {
+		Include []map[string]string `yaml:"include"`
+	} `yaml:"matrix"`
+}
+
+type releaseStep struct {
+	Name string            `yaml:"name"`
+	If   string            `yaml:"if"`
+	Uses string            `yaml:"uses"`
+	With map[string]string `yaml:"with"`
+	Run  string            `yaml:"run"`
+	Env  map[string]string `yaml:"env"`
+}
+
+func loadReleaseWorkflow(t *testing.T) (releaseWorkflow, string) {
+	t.Helper()
+	path := filepath.Join("..", "..", ".github", "workflows", "release.yml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var wf releaseWorkflow
+	if err := yaml.Unmarshal(data, &wf); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	if len(wf.Jobs) == 0 {
+		t.Fatalf("%s defines no jobs", path)
+	}
+	return wf, string(data)
+}
+
+func parsePermissionsMap(t *testing.T, scope string, node yaml.Node) map[string]string {
+	t.Helper()
+	if node.Kind == 0 {
+		t.Fatalf("%s permissions must be set", scope)
+	}
+	if node.Kind == yaml.ScalarNode {
+		t.Fatalf("%s permissions must be a least-privilege mapping, got scalar %q", scope, node.Value)
+	}
+	var perms map[string]string
+	if err := node.Decode(&perms); err != nil {
+		t.Fatalf("decode %s permissions: %v", scope, err)
+	}
+	return perms
+}
+
+func isStrictTagPushGuard(expr string) bool {
+	return strings.Contains(expr, "github.event_name == 'push'") &&
+		strings.Contains(expr, "startsWith(github.ref, 'refs/tags/v')")
+}
+
+func TestReleaseWorkflowTriggersPermissionsSHAPinsAndCleanNaming(t *testing.T) {
+	wf, raw := loadReleaseWorkflow(t)
+
+	for _, legacy := range []string{"ci-" + "gate", "CI_" + "GATE", "docker-ci-" + "gate", "ci-runner:v2"} {
+		if strings.Contains(raw, legacy) {
+			t.Errorf(".github/workflows/release.yml unexpectedly contains legacy reference %q", legacy)
+		}
+	}
+
+	pushNode, hasPush := wf.On["push"]
+	if !hasPush {
+		t.Fatal("release.yml must trigger on push.tags")
+	}
+	var pushCfg struct {
+		Tags []string `yaml:"tags"`
+	}
+	if err := pushNode.Decode(&pushCfg); err != nil {
+		t.Fatalf("decode on.push: %v", err)
+	}
+	if !hasToken(pushCfg.Tags, "v*.*.*") {
+		t.Errorf("on.push.tags = %v, want v*.*.*", pushCfg.Tags)
+	}
+	if _, hasDispatch := wf.On["workflow_dispatch"]; !hasDispatch {
+		t.Error("release.yml must include workflow_dispatch trigger")
+	}
+
+	topPerms := parsePermissionsMap(t, "workflow", wf.Permissions)
+	if topPerms["contents"] != "read" || len(topPerms) != 1 {
+		t.Errorf("workflow permissions = %v, want {contents: read}", topPerms)
+	}
+
+	binJob, ok := wf.Jobs["binaries"]
+	if !ok {
+		t.Fatal("missing required job \"binaries\" in release.yml")
+	}
+	binPerms := parsePermissionsMap(t, "job binaries", binJob.Permissions)
+	if binPerms["contents"] != "write" {
+		t.Errorf("binaries job permissions[contents] = %q, want write", binPerms["contents"])
+	}
+	if pkg := binPerms["packages"]; pkg == "write" {
+		t.Errorf("binaries job must not request packages: write")
+	}
+
+	imgJob, ok := wf.Jobs["images"]
+	if !ok {
+		t.Fatal("missing required job \"images\" in release.yml")
+	}
+	imgPerms := parsePermissionsMap(t, "job images", imgJob.Permissions)
+	if imgPerms["contents"] != "read" || imgPerms["packages"] != "write" {
+		t.Errorf("images job permissions = %v, want contents: read and packages: write", imgPerms)
+	}
+
+	usesCount := 0
+	for jobName, job := range wf.Jobs {
+		for idx, step := range job.Steps {
+			uses := strings.TrimSpace(step.Uses)
+			if uses == "" {
+				continue
+			}
+			usesCount++
+			if !shaPinPattern.MatchString(uses) {
+				t.Errorf("job %q step %d (%s) uses %q without a 40-hex commit SHA pin", jobName, idx, step.Name, uses)
+			}
+		}
+	}
+	if usesCount == 0 {
+		t.Fatal("expected at least one uses step in release.yml")
+	}
+}
+
+func TestReleaseWorkflowBinariesAndChecksums(t *testing.T) {
+	wf, _ := loadReleaseWorkflow(t)
+	binJob, ok := wf.Jobs["binaries"]
+	if !ok {
+		t.Fatal("missing binaries job")
+	}
+
+	var runScripts []string
+	var releaseStep *releaseStep
+	for i := range binJob.Steps {
+		step := &binJob.Steps[i]
+		if step.Run != "" {
+			runScripts = append(runScripts, step.Run)
+			for _, cmdLine := range splitShellCommands(step.Run) {
+				_, args := parseCommandEnvAndArgs(cmdLine, binJob.Env, step.Env)
+				if len(args) >= 2 && args[0] == "go" && args[1] == "build" {
+					outPath, hasOut := findOutputFlag(args[2:])
+					if !hasOut || !isOutsideRepoOutput(outPath) {
+						t.Errorf("release go build %q must pass -o outside repository tree", cmdLine)
+					}
+				}
+			}
+		}
+		if strings.HasPrefix(step.Uses, "softprops/action-gh-release@") {
+			releaseStep = step
+		}
+	}
+
+	joinedRun := strings.Join(runScripts, "\n")
+	requiredRunSnippets := []string{
+		"CGO_ENABLED=0",
+		"-trimpath",
+		"-ldflags",
+		"-s",
+		"-w",
+		"-X main.version=",
+		"-X main.commit=",
+		"GOOS=linux",
+		"GOARCH=amd64",
+		"GOARCH=arm64",
+		"GOOS=darwin",
+		"GOOS=windows",
+		"ci-runners-linux-amd64",
+		"ci-runners-linux-arm64",
+		"ci-runners-darwin-arm64",
+		"ci-runners-windows-arm64.exe",
+		"sha256sum",
+		"sha256sums.txt",
+		"alpine:3.24",
+	}
+	for _, snippet := range requiredRunSnippets {
+		if !strings.Contains(joinedRun, snippet) {
+			t.Errorf("binaries job run scripts missing %q", snippet)
+		}
+	}
+
+	if releaseStep == nil {
+		t.Fatal("binaries job must publish via softprops/action-gh-release")
+	}
+	if !isStrictTagPushGuard(releaseStep.If) {
+		t.Errorf("softprops/action-gh-release if = %q, must strictly guard on tag push", releaseStep.If)
+	}
+	if !strings.Contains(releaseStep.With["prerelease"], "contains(github.ref_name, '-')") {
+		t.Errorf("softprops/action-gh-release prerelease = %q, want contains(github.ref_name, '-')", releaseStep.With["prerelease"])
+	}
+	files := releaseStep.With["files"]
+	for _, wantFile := range []string{
+		"ci-runners-linux-amd64",
+		"ci-runners-linux-arm64",
+		"ci-runners-darwin-arm64",
+		"ci-runners-windows-arm64.exe",
+		"sha256sums.txt",
+	} {
+		if !strings.Contains(files, wantFile) {
+			t.Errorf("softprops/action-gh-release with.files missing %q (got %q)", wantFile, files)
+		}
+	}
+}
+
+func TestReleaseWorkflowGHCRImagesAndMetadata(t *testing.T) {
+	wf, _ := loadReleaseWorkflow(t)
+	imgJob, ok := wf.Jobs["images"]
+	if !ok {
+		t.Fatal("missing images job")
+	}
+
+	wantMatrix := map[string]string{
+		"orchestrator": "images/ci-runners/Dockerfile",
+		"egress":       "images/ci-egress/Dockerfile",
+		"runner":       "images/ci-runner/Dockerfile",
+	}
+	gotMatrix := map[string]string{}
+	for _, entry := range imgJob.Strategy.Matrix.Include {
+		gotMatrix[entry["name"]] = entry["dockerfile"]
+	}
+	for name, wantDF := range wantMatrix {
+		if gotMatrix[name] != wantDF {
+			t.Errorf("images matrix[%q] = %q, want %q", name, gotMatrix[name], wantDF)
+		}
+	}
+
+	var (
+		hasQEMU       bool
+		hasBuildx     bool
+		loginStep     *releaseStep
+		metaStep      *releaseStep
+		buildPushStep *releaseStep
+	)
+	for i := range imgJob.Steps {
+		step := &imgJob.Steps[i]
+		switch {
+		case strings.HasPrefix(step.Uses, "docker/setup-qemu-action@"):
+			hasQEMU = true
+		case strings.HasPrefix(step.Uses, "docker/setup-buildx-action@"):
+			hasBuildx = true
+		case strings.HasPrefix(step.Uses, "docker/login-action@"):
+			loginStep = step
+		case strings.HasPrefix(step.Uses, "docker/metadata-action@"):
+			metaStep = step
+		case strings.HasPrefix(step.Uses, "docker/build-push-action@"):
+			buildPushStep = step
+		}
+	}
+
+	if !hasQEMU || !hasBuildx {
+		t.Fatalf("images job must configure qemu (%v) and buildx (%v)", hasQEMU, hasBuildx)
+	}
+	if loginStep == nil {
+		t.Fatal("images job missing docker/login-action step")
+	}
+	if !isStrictTagPushGuard(loginStep.If) {
+		t.Errorf("docker/login-action if = %q, must strictly guard on tag push", loginStep.If)
+	}
+	if loginStep.With["registry"] != "ghcr.io" {
+		t.Errorf("docker/login-action registry = %q, want ghcr.io", loginStep.With["registry"])
+	}
+
+	if metaStep == nil {
+		t.Fatal("images job missing docker/metadata-action step")
+	}
+	if !strings.Contains(metaStep.With["images"], "ghcr.io/hanzhad/self-hosted-ci-runners/") {
+		t.Errorf("metadata-action images = %q, want ghcr.io/hanzhad/self-hosted-ci-runners/...", metaStep.With["images"])
+	}
+	if !strings.Contains(metaStep.With["flavor"], "latest=auto") {
+		t.Errorf("metadata-action flavor = %q, want latest=auto", metaStep.With["flavor"])
+	}
+	tags := metaStep.With["tags"]
+	for _, wantTag := range []string{
+		"type=semver,pattern={{version}}",
+		"type=semver,pattern=v{{version}}",
+		"type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}",
+		"type=semver,pattern=v{{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}",
+	} {
+		if !strings.Contains(tags, wantTag) {
+			t.Errorf("metadata-action tags missing %q (got %q)", wantTag, tags)
+		}
+	}
+	wantLabel := "org.opencontainers.image.source=https://github.com/hanzhad/self-hosted-ci-runners"
+	if !strings.Contains(metaStep.With["labels"], wantLabel) {
+		t.Errorf("metadata-action labels = %q, want %q", metaStep.With["labels"], wantLabel)
+	}
+
+	if buildPushStep == nil {
+		t.Fatal("images job missing docker/build-push-action step")
+	}
+	platforms := buildPushStep.With["platforms"]
+	if !strings.Contains(platforms, "linux/amd64") || !strings.Contains(platforms, "linux/arm64") {
+		t.Errorf("build-push-action platforms = %q, must include linux/amd64 and linux/arm64", platforms)
+	}
+	if !isStrictTagPushGuard(buildPushStep.With["push"]) {
+		t.Errorf("build-push-action push = %q, must strictly guard on tag push", buildPushStep.With["push"])
+	}
+}
