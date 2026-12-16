@@ -357,7 +357,8 @@ func (c Config) isSlotEnabled(class SlotClass) bool {
 	return ok && spec.Count > 0
 }
 
-func isReservedLabel(label string) bool {
+// IsReservedLabel reports whether label matches a built-in runner label.
+func IsReservedLabel(label string) bool {
 	switch strings.ToLower(strings.TrimSpace(label)) {
 	case "self-hosted", "linux", "x64", "arm64",
 		"little", "big", "mega",
@@ -411,7 +412,7 @@ func (c Config) nodeLabelsForArch(goarch string) []string {
 		}
 	}
 
-	if tag := strings.TrimSpace(c.HostTag); tag != "" && !isReservedLabel(tag) {
+	if tag := strings.TrimSpace(c.HostTag); tag != "" && !IsReservedLabel(tag) {
 		key := strings.ToLower(tag)
 		if !seen[key] {
 			labels = append(labels, tag)
@@ -422,7 +423,7 @@ func (c Config) nodeLabelsForArch(goarch string) []string {
 	aliases := make([]string, 0, len(c.LabelAliases))
 	for alias, target := range c.LabelAliases {
 		trimmed := strings.TrimSpace(alias)
-		if trimmed == "" || isReservedLabel(trimmed) || !c.isSlotEnabled(target) {
+		if trimmed == "" || IsReservedLabel(trimmed) || !c.isSlotEnabled(target) {
 			continue
 		}
 		aliases = append(aliases, trimmed)
@@ -545,7 +546,7 @@ func (c Config) Validate() error {
 	}
 
 	hostTagLower := strings.ToLower(strings.TrimSpace(c.HostTag))
-	if hostTagLower != "" && isReservedLabel(hostTagLower) {
+	if hostTagLower != "" && IsReservedLabel(hostTagLower) {
 		errs = append(errs, fmt.Errorf("host_tag %q conflicts with reserved label", c.HostTag))
 	}
 
@@ -570,7 +571,7 @@ func (c Config) Validate() error {
 			continue
 		}
 		lower := strings.ToLower(trimmed)
-		if isReservedLabel(lower) {
+		if IsReservedLabel(lower) {
 			errs = append(errs, fmt.Errorf("label_aliases[%q] conflicts with reserved label", alias))
 		}
 		if hostTagLower != "" && lower == hostTagLower {

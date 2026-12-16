@@ -446,10 +446,18 @@ func TestValidateHostTagAndLabelAliases(t *testing.T) {
 		"little", "BIG", "mega", "ubuntu-latest", "macos-latest", "windows-latest",
 	}
 	for _, badTag := range reserved {
+		if !IsReservedLabel(badTag) {
+			t.Fatalf("IsReservedLabel(%q) = false, want true", badTag)
+		}
 		cfg := DefaultConfig()
 		cfg.HostTag = badTag
 		if err := cfg.Validate(); err == nil {
 			t.Fatalf("Validate(HostTag=%q) = nil, want reserved label error", badTag)
+		}
+	}
+	for _, nonReserved := range []string{"", "   ", "vps", "pc-01", "custom-light"} {
+		if IsReservedLabel(nonReserved) {
+			t.Fatalf("IsReservedLabel(%q) = true, want false", nonReserved)
 		}
 	}
 

@@ -288,7 +288,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		for alias, target := range in.Config.LabelAliases {
 			if target == config.SlotLittle {
 				trimmed := strings.ToLower(strings.TrimSpace(alias))
-				if trimmed != "" && !isReservedSchedulerLabel(trimmed) {
+				if trimmed != "" && !config.IsReservedLabel(trimmed) {
 					nodeLabelSet[trimmed] = true
 				}
 			}
@@ -714,7 +714,7 @@ func resolveLabelInsensitive(cfg config.Config, label string) (config.SlotClass,
 	case string(config.SlotMega):
 		return config.SlotMega, true
 	}
-	if isReservedSchedulerLabel(lower) {
+	if config.IsReservedLabel(lower) {
 		return "", false
 	}
 	if cls, ok := cfg.ResolveLabel(label); ok {
@@ -738,17 +738,6 @@ func resolveLabelInsensitive(cfg config.Config, label string) (config.SlotClass,
 		}
 	}
 	return "", false
-}
-
-func isReservedSchedulerLabel(lower string) bool {
-	switch lower {
-	case "self-hosted", "linux", "x64", "arm64",
-		"little", "big", "mega",
-		"ubuntu-latest", "macos-latest", "windows-latest":
-		return true
-	default:
-		return false
-	}
 }
 
 func podMemoryMiB(cfg config.Config, pod PodState) int {
