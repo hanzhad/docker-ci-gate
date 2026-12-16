@@ -554,7 +554,7 @@ func checkFirewallPrereqs(ctx context.Context, fsys FS, runCmd CommandRunner, da
 func checkDirectEgressFirewall(ctx context.Context, runCmd CommandRunner) CheckResult {
 	const (
 		name        = "direct_egress_firewall"
-		remediation = "Install and activate cidirect0 firewall rules with 'sudo ci-runners setup --install-firewall'."
+		remediation = "Install and activate cidirect0 firewall rules and Docker network with 'sudo ci-runners setup --install-firewall'."
 	)
 	if !isSystemdUnitActive(ctx, runCmd, DefaultFirewallUnitName) {
 		return CheckResult{
@@ -613,10 +613,18 @@ func checkDirectEgressFirewall(ctx context.Context, runCmd CommandRunner) CheckR
 			Remediation: remediation,
 		}
 	}
+	if out, err := runCmd(ctx, "docker", "network", "inspect", network.DirectBridgeName); err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("Docker network %s not found or unreadable: %v", network.DirectBridgeName, formatCmdError("docker network inspect "+network.DirectBridgeName, out, err)),
+			Remediation: remediation,
+		}
+	}
 	return CheckResult{
 		Name:   name,
 		Status: StatusPass,
-		Detail: fmt.Sprintf("%s is active and IPv4/IPv6 %s firewall isolation rules are present", DefaultFirewallUnitName, network.DirectBridgeName),
+		Detail: fmt.Sprintf("%s is active, IPv4/IPv6 %s firewall isolation rules are present, and Docker network %s exists", DefaultFirewallUnitName, network.DirectBridgeName, network.DirectBridgeName),
 	}
 }
 

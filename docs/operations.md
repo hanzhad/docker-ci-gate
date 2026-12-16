@@ -69,7 +69,7 @@ Outside WSL2, `ci-runners setup --profile sysbox` skips `/dev/kvm`, `wsl_systemd
 ci-runners setup --print-firewall
 ```
 
-2. Install `/usr/local/sbin/ci-runners-firewall.sh` and enable `ci-runners-firewall.service`:
+2. Install `/usr/local/sbin/ci-runners-firewall.sh`, enable `ci-runners-firewall.service`, and create the `cidirect0` Docker network:
 
 ```sh
 sudo ci-runners setup --install-firewall
@@ -120,7 +120,7 @@ slots:
 ```
 
 > [!WARNING]
-> Run `sudo ci-runners setup --install-firewall` and `docker compose up -d` before enabling `egress_mode: direct`.
+> Run `sudo ci-runners setup --install-firewall` (which installs `ci-runners-firewall.service` and creates the `cidirect0` Docker network) before enabling `egress_mode: direct`.
 
 `config.yaml` defaults `runtime_profile` to `kata-dragonball`, while `ci-runners setup` and `ci-runners doctor` auto-select `kata-vz` or `sysbox` on macOS. Spawning pauses when available RAM drops below `memory_floor_mib` or load exceeds `max_load_avg`. Idle `big` slots steal queued `little` jobs after `steal_after_seconds`, and `mega` jobs drain active pods first.
 
@@ -233,7 +233,7 @@ Every runner job exports `CI_RUNNERS_EGRESS_MODE` (`allowlist` or `direct`) and 
 | `ssh-keyscan` or SSH port `22` fails with `NXDOMAIN` | Pod runs in `allowlist` mode: `dnsmasq` returns `NXDOMAIN` and `ci-egress` allows only `80` and `443`. | Use HTTPS (`git` over `443`), or switch the repo to `direct` under `repo_egress_modes`. |
 | Playwright or Chromium tests time out on mocked domains | Chromium inherits `HTTP_PROXY`/`HTTPS_PROXY` in `allowlist` mode and routes mocked hosts to `ci-egress`. | Add mocked hosts to `NO_PROXY`, unset proxy vars in launch options, or switch repo to `direct`. |
 | HTTP `403 Forbidden` with `X-CI-Egress-Block: allowlist` | `ci-egress` rejected a disallowed port or private IP range in `allowlist` mode. | Allow the host/port if supported, or switch the repository to `egress_mode: direct`. |
-| Daemon refuses `direct` pod with `cidirect0` error | Fail-closed check found missing `cidirect0` network or missing `CI-RUNNERS-INPUT`/`DOCKER-USER` firewall rules. | Run `docker compose up -d`, run `sudo ci-runners setup --install-firewall`, and verify with `ci-runners doctor`. |
+| Daemon refuses `direct` pod with `cidirect0` error | Fail-closed check found missing `cidirect0` network or missing `CI-RUNNERS-INPUT`/`DOCKER-USER` firewall rules. | Run `sudo ci-runners setup --install-firewall` and verify with `ci-runners doctor`. |
 
 ### Inner `docker compose` Services and `NO_PROXY`
 

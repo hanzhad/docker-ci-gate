@@ -331,7 +331,7 @@ func CheckDirectEgressReady(ctx context.Context, runCmd CommandRunner) error {
 	}
 	if out, err := runCmd(ctx, "docker", "network", "inspect", network.DirectBridgeName); err != nil {
 		return fmt.Errorf(
-			"direct egress requires Docker network %s; create it via docker compose and run sudo ci-runners setup --install-firewall: %w (%s)",
+			"direct egress requires Docker network %s; run sudo ci-runners setup --install-firewall: %w (%s)",
 			network.DirectBridgeName,
 			err,
 			strings.TrimSpace(string(out)),
