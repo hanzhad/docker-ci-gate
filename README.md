@@ -10,7 +10,7 @@ Standalone, isolated, single-use GitHub Actions runners inside micro-VMs or Sysb
 `self-hosted-ci-runners` runs single-use GitHub Actions jobs across `1` to `10+` independent machines. Supported hosts include WSL2, macOS Apple Silicon via Lima, and native Linux or VPS servers. Each host operates without Kubernetes, cloud lock-in, inbound webhooks, or a central coordinator. Every host polls GitHub outbound over HTTPS using a unique `host_tag` and ephemeral single-use JIT tokens. Long-lived GitHub PATs stay only in `tmpfs` RAM (`/run/ci-runners/pat.d`).
 
 - **`orchestrator` (`ci-runners`):** Polls queued jobs outbound and exposes the Control API (`127.0.0.1:47291` and `/run/ci-runners/api.sock`). It stores PATs only in `/run/ci-runners/pat.d` and spawns one pod per job.
-- **`ci-runner`:** Boots under `tini` and `ci-pod-init` with lazy inner `dockerd`, read-only tool seed overlays, and one-way `.git` mirror seeding. Each pod executes one job with a single-use JIT token and exits.
+- **`ci-runner`:** Boots under `tini` and `ci-pod-init` with lazy inner `dockerd`, shared `ci-runner-cache` symlinks (`/mnt/cache`), and one-way `.git` mirror seeding. Each pod executes one job with a single-use JIT token and exits.
 - **`egress` (`ci-egress`):** Filters pod HTTP and HTTPS traffic on port `3128` across per-pod `/29` bridges (`cipod-<hex8>`) in `allowlist` mode. It enforces IPv4-only egress and blocks private, link-local, CGNAT, and loopback ranges.
 - **`registry` (`registry:2`):** Serves an internal pull-through container cache on port `5000` through `ci-egress`.
 - **`cidirect0` (`direct` mode):** Connects pods directly to public WAN endpoints using `1.1.1.1` and `8.8.8.8` while host iptables drop local and private traffic.
@@ -115,16 +115,17 @@ Automatic guardrails pause new pod launches when host capacity tightens:
 - **`max_load_avg`:** Pauses spawning when host load average exceeds this ceiling (default `numCPU`).
 - **`steal_after_seconds`:** Lets idle `big` slots claim queued `little` jobs after the wait threshold.
 - **Drain mode (`mega`):** Halts new launches and drains active pods when a `mega` job queues.
+- **`cache_max_gb`:** Caps the shared `ci-runner-cache` volume (`/mnt/cache`) at `20` GiB by default (minimum `1`). `orchestrator` prunes oldest entries asynchronously in an isolated `--rm --network none` helper container down to `80%` while protecting entries used within `3600` seconds. Run `docker volume rm ci-runner-cache` when idle to reset the cache safely.
 
 ## Control API, Status Schema, and MCP
 
-- **`status.v2.schema.json`:** `GET /v2/status` and `ci-runners status --json` emit a `schema: 2` JSON payload. It reports lock state, slots, pods, queue depth, rate limits, memory floor, and load.
+- **`status.v2.schema.json`:** `GET /v2/status` and `ci-runners status --json` emit a `schema: 2` JSON payload. It reports lock state, slots, pods, queue depth, `cache_bytes`, `cache_max_bytes`, rate limits, memory floor, and load.
 - **`ci-runners mcp`:** Runs a stdio JSON-RPC 2.0 MCP server exposing `ci_status`, `ci_doctor`, and `ci_job_logs`.
 - **`delivery-gate`:** Routes PR workflows on `little`, `big`, and `mega` labels to isolated `ci-runners` pods.
 
 ## Documentation and Verification
 
-- [Architecture (v2)](docs/architecture.md) — `tini` + `ci-pod-init`, runtime profiles, firewalls, `ci-egress`, `registry`, `.git` mirror seeding, and Control API.
+- [Architecture (v2)](docs/architecture.md) — `tini` + `ci-pod-init`, runtime profiles, `ci-runner-cache`, firewalls, `ci-egress`, `registry`, `.git` mirror seeding, and Control API.
 - [Operations Runbook (v2)](docs/operations.md) — WSL2, Linux Sysbox, macOS Lima setup, `PIN_VAULT_WRAP` / `--unwrap`, `ci-runners setup --install-firewall`, and `delivery-gate`.
 - [Optimizing CI Jobs](docs/optimizing-jobs.md) — slot classes (`little`, `big`, `mega`), `steal_after_seconds`, `mega` drain mode, `host_tag` targeting, `claim_delay_seconds`, `label_aliases`, and `vars.CI_RUNNER`.
 - [Security Policy](SECURITY.md) & [Contributing](CONTRIBUTING.md)

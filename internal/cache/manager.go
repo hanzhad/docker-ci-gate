@@ -136,6 +136,16 @@ func (m *Manager) MaxBytes() int64 {
 	return m.cfg.MaxBytes
 }
 
+// SetMaxBytes updates the configured host cache size limit in bytes, clamping negative values to 0.
+func (m *Manager) SetMaxBytes(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	m.mu.Lock()
+	m.cfg.MaxBytes = maxBytes
+	m.mu.Unlock()
+}
+
 type loggedError struct {
 	err error
 }
