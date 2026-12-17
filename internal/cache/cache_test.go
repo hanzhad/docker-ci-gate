@@ -550,3 +550,87 @@ func TestManagerVolumeInspectMissingAndErrorHandling(t *testing.T) {
 		}
 	})
 }
+
+func TestManagerSetMaxBytesConcurrentAndHelperFlag(t *testing.T) {
+	var logMu sync.Mutex
+	var logs []string
+
+	runner := &mockRunner{
+		runHook: func(_ context.Context, _ string, args []string) (string, string, error) {
+			if len(args) >= 2 && args[0] == "volume" && args[1] == "inspect" {
+				return "[{\"Name\":\"ci-runner-cache\"}]", "", nil
+			}
+			if len(args) >= 1 && args[0] == "run" {
+				return "{\"reclaimed_bytes\":64,\"remaining_bytes\":512}\n", "", nil
+			}
+			return "", "", nil
+		},
+	}
+
+	mgr := New(Config{
+		MaxBytes: 1024,
+		Runner:   runner,
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+	})
+
+	if got := mgr.MaxBytes(); got != 1024 {
+		t.Fatalf("initial MaxBytes() = %d, want 1024", got)
+	}
+
+	mgr.SetMaxBytes(-100)
+	if got := mgr.MaxBytes(); got != 0 {
+		t.Fatalf("MaxBytes() after SetMaxBytes(-100) = %d, want 0", got)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				mgr.SetMaxBytes(int64((id+1)*1024 + i))
+				_ = mgr.MaxBytes()
+				_ = mgr.CachedBytes()
+				mgr.TriggerAsync(context.Background())
+			}
+		}(g)
+	}
+	wg.Wait()
+	mgr.WaitAsync()
+
+	const finalLimit = int64(8192)
+	mgr.SetMaxBytes(finalLimit)
+	if got := mgr.MaxBytes(); got != finalLimit {
+		t.Fatalf("MaxBytes() = %d, want %d", got, finalLimit)
+	}
+
+	beforeCalls := len(runner.snapshotCalls())
+	mgr.TriggerAsync(context.Background())
+	mgr.WaitAsync()
+
+	calls := runner.snapshotCalls()[beforeCalls:]
+	var helperArgs []string
+	for _, c := range calls {
+		if len(c.args) > 0 && c.args[0] == "run" {
+			helperArgs = c.args
+		}
+	}
+	if len(helperArgs) == 0 {
+		t.Fatalf("expected docker run call after final SetMaxBytes, got %+v", calls)
+	}
+	idx := slices.Index(helperArgs, "--max-bytes")
+	if idx < 0 || idx+1 >= len(helperArgs) || helperArgs[idx+1] != "8192" {
+		t.Fatalf("helper args missing --max-bytes 8192: %v", helperArgs)
+	}
+
+	logMu.Lock()
+	lastLog := logs[len(logs)-1]
+	logMu.Unlock()
+	if !strings.Contains(lastLog, "max=8192") {
+		t.Fatalf("expected last prune log to include max=8192, got %q", lastLog)
+	}
+}

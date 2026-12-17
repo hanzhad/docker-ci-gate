@@ -1351,6 +1351,7 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 			patStore := auth.NewPATStore(cfg.Paths.PATDir, auth.WithTmpfsChecker(func(string) error { return nil }))
 			forgeClient := forge.NewGitHubAdapter(patStore)
 			opts := newDaemonOptions(cfg, "ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest", nil, nil, nil)
+			opts = append(opts, daemon.WithConfigReload(filepath.Join(cfg.Paths.StateDir, "missing-config.yaml")))
 			d, err := daemon.NewDaemon(cfg, forgeClient, dockerClient, patStore, opts...)
 			if err != nil {
 				t.Fatalf("NewDaemon failed: %v", err)
