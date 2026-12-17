@@ -404,8 +404,8 @@ func TestPrepareRuntimeBranching(t *testing.T) {
 				return nil
 			},
 			func(PodConfig) error {
-				steps = append(steps, "MountSeedOverlays")
-				if failStep == "MountSeedOverlays" {
+				steps = append(steps, "SetupHostCache")
+				if failStep == "SetupHostCache" {
 					return stepErr
 				}
 				return nil
@@ -428,7 +428,7 @@ func TestPrepareRuntimeBranching(t *testing.T) {
 			if err != nil {
 				t.Fatalf("prepareRuntimeWith(%q) error = %v", profile, err)
 			}
-			wantSteps := []string{"PrepareKataFS", "SetupEphemeralExt4", "MountSeedOverlays", "EvacuateCgroupsForProfile"}
+			wantSteps := []string{"PrepareKataFS", "SetupEphemeralExt4", "SetupHostCache", "EvacuateCgroupsForProfile"}
 			if !slices.Equal(steps, wantSteps) {
 				t.Fatalf("steps = %v, want %v", steps, wantSteps)
 			}
@@ -447,7 +447,7 @@ func TestPrepareRuntimeBranching(t *testing.T) {
 		if err != nil {
 			t.Fatalf("prepareRuntimeWith(sysbox) error = %v", err)
 		}
-		wantSteps := []string{"EnsureEphemeralDir", "MountSeedOverlays", "EvacuateCgroupsForProfile"}
+		wantSteps := []string{"EnsureEphemeralDir", "SetupHostCache", "EvacuateCgroupsForProfile"}
 		if !slices.Equal(steps, wantSteps) {
 			t.Fatalf("steps = %v, want %v", steps, wantSteps)
 		}
@@ -483,6 +483,15 @@ func TestPrepareRuntimeBranching(t *testing.T) {
 		wantSysbox := []string{"EnsureEphemeralDir"}
 		if !slices.Equal(steps, wantSysbox) {
 			t.Fatalf("sysbox steps = %v, want %v", steps, wantSysbox)
+		}
+
+		steps, _, err = runBranch(t, "sysbox", "SetupHostCache")
+		if err == nil {
+			t.Fatalf("expected SetupHostCache error")
+		}
+		wantHostCache := []string{"EnsureEphemeralDir", "SetupHostCache"}
+		if !slices.Equal(steps, wantHostCache) {
+			t.Fatalf("sysbox host-cache steps = %v, want %v", steps, wantHostCache)
 		}
 	})
 }
@@ -550,10 +559,47 @@ func TestCIRunnerDockerfileParity(t *testing.T) {
 
 	t.Run("grants-runner-ownership-of-writable-dirs", func(t *testing.T) {
 		ownerPattern := `(?:runner:runner|1001:1001|"?\$\{?RUNNER_UID\}?:\$\{?RUNNER_GID\}?"?)`
-		for _, dir := range []string{"/opt/ms-playwright", "/opt/hostedtoolcache", "/usr/local/bin"} {
+		for _, dir := range []string{"/opt/hostedtoolcache", "/usr/local/bin"} {
 			re := regexp.MustCompile(`chown\b[^\n;&|]*` + ownerPattern + `[^\n;&|]*\s+` + regexp.QuoteMeta(dir) + `(?:\s|$|;|&|\|)`)
 			if !re.MatchString(joined) {
 				t.Fatalf("images/ci-runner/Dockerfile must grant runner ownership of %s", dir)
+			}
+		}
+	})
+
+	t.Run("removes-seed-and-configures-host-cache-env", func(t *testing.T) {
+		if _, statErr := os.Stat(filepath.Join("..", "..", "images", "ci-runner", "seed.sh")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("images/ci-runner/seed.sh must be removed, statErr=%v", statErr)
+		}
+		for _, forbidden := range []string{"seed-v2.sh", "seed.sh", "/mnt/seed", "/opt/ms-playwright", "PLAYWRIGHT_BROWSERS_PATH"} {
+			if strings.Contains(joined, forbidden) {
+				t.Fatalf("images/ci-runner/Dockerfile must not reference %q", forbidden)
+			}
+		}
+		if !regexp.MustCompile(`mkdir\s+-p\b[^\n]*\s/mnt/cache(?:\s|;|$)`).MatchString(joined) {
+			t.Fatalf("images/ci-runner/Dockerfile must create /mnt/cache")
+		}
+		if !regexp.MustCompile(`mkdir\s+-p\b[^\n]*\s/opt/hostedtoolcache(?:\s|;|$)`).MatchString(joined) {
+			t.Fatalf("images/ci-runner/Dockerfile must create /opt/hostedtoolcache")
+		}
+		for _, requiredEnv := range []string{
+			"AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache",
+			"XDG_CACHE_HOME=/home/runner/.cache",
+		} {
+			if !strings.Contains(joined, requiredEnv) {
+				t.Fatalf("images/ci-runner/Dockerfile ENV must set %s", requiredEnv)
+			}
+		}
+		for _, perLangVar := range []string{
+			"NPM_CONFIG_CACHE",
+			"PIP_CACHE_DIR",
+			"CARGO_HOME",
+			"GOMODCACHE",
+			"GOCACHE",
+			"COMPOSER_CACHE_DIR",
+		} {
+			if strings.Contains(joined, perLangVar) {
+				t.Fatalf("images/ci-runner/Dockerfile must not hardcode per-language cache var %s", perLangVar)
 			}
 		}
 	})
@@ -672,6 +718,87 @@ func TestRunnerEnvAllowlistVsDirect(t *testing.T) {
 		}
 		if got["PATH"] != "/usr/local/bin:/usr/bin" {
 			t.Fatalf("PATH = %q, want preserved base PATH", got["PATH"])
+		}
+	})
+}
+
+func TestConfigFromEnvCacheDefaults(t *testing.T) {
+	cfg := ConfigFromEnv(func(string) string { return "" })
+	if cfg.CacheDir != DefaultCacheDir {
+		t.Fatalf("CacheDir = %q, want %q", cfg.CacheDir, DefaultCacheDir)
+	}
+	if cfg.ToolcacheDir != DefaultToolcacheDir {
+		t.Fatalf("ToolcacheDir = %q, want %q", cfg.ToolcacheDir, DefaultToolcacheDir)
+	}
+	if cfg.RunnerHome != DefaultRunnerHome {
+		t.Fatalf("RunnerHome = %q, want %q", cfg.RunnerHome, DefaultRunnerHome)
+	}
+}
+
+func TestRunnerEnvCacheVarsAndZeroFallbacks(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/local/bin:/usr/bin",
+		"AGENT_TOOLSDIRECTORY=/stale/toolcache",
+		"XDG_CACHE_HOME=/stale/xdg",
+	}
+
+	envMap := func(kvs []string) (map[string]string, map[string]int) {
+		m := make(map[string]string, len(kvs))
+		counts := make(map[string]int, len(kvs))
+		for _, kv := range kvs {
+			k, v, ok := strings.Cut(kv, "=")
+			if ok {
+				m[k] = v
+				counts[k]++
+			}
+		}
+		return m, counts
+	}
+
+	t.Run("zero-value fallbacks and stripping stale cache vars", func(t *testing.T) {
+		got, counts := envMap(RunnerEnv(PodConfig{}, baseEnv))
+		if got["AGENT_TOOLSDIRECTORY"] != DefaultToolcacheDir {
+			t.Fatalf("AGENT_TOOLSDIRECTORY = %q, want %q", got["AGENT_TOOLSDIRECTORY"], DefaultToolcacheDir)
+		}
+		if got["XDG_CACHE_HOME"] != "/home/runner/.cache" {
+			t.Fatalf("XDG_CACHE_HOME = %q, want /home/runner/.cache", got["XDG_CACHE_HOME"])
+		}
+		if got["HOME"] != DefaultRunnerHome {
+			t.Fatalf("HOME = %q, want %q", got["HOME"], DefaultRunnerHome)
+		}
+		if counts["AGENT_TOOLSDIRECTORY"] != 1 || counts["XDG_CACHE_HOME"] != 1 {
+			t.Fatalf("expected exactly 1 entry each for cache env vars, got counts=%v", counts)
+		}
+		for _, perLangVar := range []string{
+			"NPM_CONFIG_CACHE",
+			"npm_config_cache",
+			"PIP_CACHE_DIR",
+			"CARGO_HOME",
+			"GOMODCACHE",
+			"GOCACHE",
+			"COMPOSER_CACHE_DIR",
+			"PLAYWRIGHT_BROWSERS_PATH",
+		} {
+			if _, exists := got[perLangVar]; exists {
+				t.Fatalf("RunnerEnv must not export per-language cache var %s", perLangVar)
+			}
+		}
+	})
+
+	t.Run("custom RunnerHome and ToolcacheDir", func(t *testing.T) {
+		cfg := PodConfig{
+			RunnerHome:   "/custom/runner",
+			ToolcacheDir: "/custom/toolcache",
+		}
+		got, _ := envMap(RunnerEnv(cfg, baseEnv))
+		if got["AGENT_TOOLSDIRECTORY"] != "/custom/toolcache" {
+			t.Fatalf("AGENT_TOOLSDIRECTORY = %q, want /custom/toolcache", got["AGENT_TOOLSDIRECTORY"])
+		}
+		if got["XDG_CACHE_HOME"] != "/custom/runner/.cache" {
+			t.Fatalf("XDG_CACHE_HOME = %q, want /custom/runner/.cache", got["XDG_CACHE_HOME"])
+		}
+		if got["HOME"] != "/custom/runner" {
+			t.Fatalf("HOME = %q, want /custom/runner", got["HOME"])
 		}
 	})
 }
