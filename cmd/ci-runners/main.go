@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/cache"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/control"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
@@ -144,6 +145,13 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 		}
 		return 0
 
+	case "cache-prune-helper":
+		if err := runCachePruneHelperCmd(rest, stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "ci-runners cache-prune-helper: %v\n", err)
+			return 1
+		}
+		return 0
+
 	case "_sock-proxy":
 		if err := runSockProxyCmd(rest, stdin, stdout, stderr, deps); err != nil {
 			fmt.Fprintf(stderr, "ci-runners _sock-proxy: %v\n", err)
@@ -170,8 +178,9 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  setup         Check host readiness for the active profile and print remediation")
 	_, _ = fmt.Fprintln(w, "  doctor        Check host readiness, config, and Control API /v2/health")
 	_, _ = fmt.Fprintln(w, "  mcp           Run the stdio MCP server (ci_status, ci_doctor, ci_job_logs)")
-	_, _ = fmt.Fprintln(w, "  version       Print version and commit information")
-	_, _ = fmt.Fprintln(w, "  _sock-proxy   Bridge stdin/stdout to the Control API Unix socket")
+	_, _ = fmt.Fprintln(w, "  version             Print version and commit information")
+	_, _ = fmt.Fprintln(w, "  cache-prune-helper  Prune a host cache directory to a byte limit")
+	_, _ = fmt.Fprintln(w, "  _sock-proxy         Bridge stdin/stdout to the Control API Unix socket")
 }
 
 func runDaemonCmd(args []string, stderr io.Writer) error {
@@ -1036,4 +1045,47 @@ func runMCPCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cl
 		},
 	}
 	return srv.Serve(context.Background(), stdin, stdout)
+}
+
+type cachePruneHelperOutput struct {
+	ReclaimedBytes int64 `json:"reclaimed_bytes"`
+	RemainingBytes int64 `json:"remaining_bytes"`
+}
+
+func runCachePruneHelperCmd(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("cache-prune-helper", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var dir string
+	var maxBytes int64
+	fs.StringVar(&dir, "dir", "/mnt/cache", "Cache directory path to prune")
+	fs.Int64Var(&maxBytes, "max-bytes", -1, "Maximum host cache size in bytes (>= 0)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if maxBytes < 0 {
+		return fmt.Errorf("--max-bytes must be >= 0 (got %d)", maxBytes)
+	}
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
+		return errors.New("--dir must not be empty")
+	}
+
+	reclaimed, remaining, err := cache.PruneHostCache(cleanDir, maxBytes, time.Now())
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(cachePruneHelperOutput{
+		ReclaimedBytes: reclaimed,
+		RemainingBytes: remaining,
+	})
+	if err != nil {
+		return fmt.Errorf("encode prune stats: %w", err)
+	}
+	_, _ = fmt.Fprintln(stdout, string(payload))
+	return nil
 }
