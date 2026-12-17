@@ -267,9 +267,11 @@ func TestCLIDockerClientBuildRunArgsAndListPodsFiltering(t *testing.T) {
 		"ci-runner-cache-",
 		"ci-runner-pnpm-",
 		"ci-runner-git-",
+		"ci-runner-seed",
+		"/mnt/seed",
 	} {
 		if strings.Contains(strings.Join(runCmd, " "), forbidden) {
-			t.Fatalf("RunPod unexpectedly contained forbidden v1/privileged arg %q: %v", forbidden, runCmd)
+			t.Fatalf("RunPod unexpectedly contained forbidden v1/privileged/seed arg %q: %v", forbidden, runCmd)
 		}
 	}
 	joined := strings.Join(runCmd, " ")
@@ -282,7 +284,7 @@ func TestCLIDockerClientBuildRunArgsAndListPodsFiltering(t *testing.T) {
 		"b 7:* rwm",
 		"c 10:237 rwm",
 		"net.ipv4.ip_forward=1",
-		"ci-runner-seed:/mnt/seed:ro",
+		"ci-runner-cache:/mnt/cache:rw",
 		"CI_CPUS=4",
 		"ci-runners.runner-id=box-org-app-00000001",
 		"ci-runners.slot-class=big",
@@ -701,6 +703,12 @@ func TestStatusSnapshotJSONShapeAndConcurrentAccess(t *testing.T) {
 	if bigSlot["max_busy_seconds"] != float64(cfg.Slots.Big.MaxBusySeconds) {
 		t.Fatalf("slots.big.max_busy_seconds = %v, want %d", bigSlot["max_busy_seconds"], cfg.Slots.Big.MaxBusySeconds)
 	}
+	if doc["cache_bytes"] != float64(0) {
+		t.Fatalf("cache_bytes = %v, want 0 when hostCache is nil", doc["cache_bytes"])
+	}
+	if doc["cache_max_bytes"] != float64(cfg.CacheMaxBytes()) {
+		t.Fatalf("cache_max_bytes = %v, want %d", doc["cache_max_bytes"], cfg.CacheMaxBytes())
+	}
 
 	// Concurrent RunOnce + Pause/Resume + Snapshot stress check under -race.
 	var wg sync.WaitGroup
@@ -1020,7 +1028,7 @@ func TestCLIDockerClientBuildRunArgsRuntimeProfiles(t *testing.T) {
 			MemoryMiB:       4096,
 			AutoRemove:      true,
 			StopTimeout:     45,
-			SeedVolume:      "custom-seed",
+			CacheVolume:     "custom-cache",
 			ScratchDir:      "/var/lib/ci-runners/scratch/pod1",
 			Network:         "ci-net-1",
 			IPv4:            "10.249.1.2",
@@ -1093,12 +1101,17 @@ func TestCLIDockerClientBuildRunArgsRuntimeProfiles(t *testing.T) {
 				{"--env", "EPHEMERAL_SIZE_GB=40"},
 				{"--env", "CI_EGRESS_PROXY=http://10.249.1.1:3128"},
 				{"--env", "CI_REGISTRY_MIRROR=http://10.249.1.1:5000"},
-				{"--volume", "custom-seed:/mnt/seed:ro"},
+				{"--volume", "custom-cache:/mnt/cache:rw"},
 				{"--volume", "/var/lib/ci-runners/scratch/pod1:/mnt/pod-scratch:rw"},
 			}
 			for _, kv := range requiredPairs {
 				if !hasArgPair(runArgs, kv[0], kv[1]) {
 					t.Fatalf("missing %s %s in %v", kv[0], kv[1], runArgs)
+				}
+			}
+			for _, forbidden := range []string{"/mnt/seed", "ci-runner-seed"} {
+				if strings.Contains(strings.Join(runArgs, " "), forbidden) {
+					t.Fatalf("RunPod args unexpectedly contained %q: %v", forbidden, runArgs)
 				}
 			}
 

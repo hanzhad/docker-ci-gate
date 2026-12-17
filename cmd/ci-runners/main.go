@@ -249,6 +249,17 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		gitSeedMgr.WithHostScratchRoot(filepath.Join(hostStateDir, "scratch"))
 	}
 	opts := newDaemonOptions(cfg, runnerImage, logf, podNetMgr, gitSeedMgr)
+	helperImage := strings.TrimSpace(os.Getenv("CI_ORCHESTRATOR_IMAGE"))
+	if helperImage == "" {
+		helperImage = cache.DefaultHelperImage
+	}
+	cacheMgr := cache.New(cache.Config{
+		VolumeName:  daemon.DefaultCacheVolume,
+		MaxBytes:    cfg.CacheMaxBytes(),
+		HelperImage: helperImage,
+		Logf:        logf,
+	})
+	opts = append(opts, daemon.WithHostCachePruner(cacheMgr, daemon.DefaultHostCachePruneInterval))
 	if regCacheDir := strings.TrimSpace(os.Getenv("CI_REGISTRY_CACHE_DIR")); regCacheDir != "" {
 		capBytes := int64(registry.DefaultCacheCapGB) << 30
 		if rawGB := strings.TrimSpace(os.Getenv("CI_REGISTRY_CACHE_CAP_GB")); rawGB != "" {
@@ -625,6 +636,8 @@ func printHumanStatus(w io.Writer, snap daemon.StatusSnapshot) {
 		snap.Slots.Mega.Used, snap.Slots.Mega.Count)
 	_, _ = fmt.Fprintf(w, "pods=%d queue=%d non_local_queued=%d repos=%d\n",
 		len(snap.Pods), len(snap.Queue), snap.NonLocalQueued, len(snap.Repos))
+	_, _ = fmt.Fprintf(w, "cache_bytes=%d cache_max_bytes=%d\n",
+		snap.CacheBytes, snap.CacheMaxBytes)
 	if snap.Waiting != nil && *snap.Waiting != "" {
 		_, _ = fmt.Fprintf(w, "waiting: %s\n", *snap.Waiting)
 	}

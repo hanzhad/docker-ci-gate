@@ -35,8 +35,10 @@ const (
 	DefaultKataVZRuntime = "io.containerd.kata.v2"
 	// DefaultSysboxRuntime is the Sysbox unprivileged container runtime name.
 	DefaultSysboxRuntime = "sysbox-runc"
-	// DefaultSeedVolume is the read-only Docker volume seeded with Node and Playwright.
-	DefaultSeedVolume = "ci-runner-seed"
+	// DefaultCacheVolume is the shared read-write Docker volume mounted at /mnt/cache.
+	DefaultCacheVolume = "ci-runner-cache"
+	// DefaultCacheDir is the mount path inside runner pods for the shared host cache.
+	DefaultCacheDir = "/mnt/cache"
 	// DefaultEphemeralSizeGB is the sparse ext4 disk size allocated inside each Kata pod.
 	DefaultEphemeralSizeGB = 32
 )
@@ -57,7 +59,7 @@ type RunPodSpec struct {
 	MemoryMiB       int
 	AutoRemove      bool
 	StopTimeout     int
-	SeedVolume      string
+	CacheVolume     string
 	ScratchDir      string
 	Network         string
 	IPv4            string
@@ -242,9 +244,9 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		}
 	}
 
-	seedVolume := strings.TrimSpace(spec.SeedVolume)
-	if seedVolume == "" {
-		seedVolume = DefaultSeedVolume
+	cacheVolume := strings.TrimSpace(spec.CacheVolume)
+	if cacheVolume == "" {
+		cacheVolume = DefaultCacheVolume
 	}
 
 	ephemeralGB := spec.EphemeralSizeGB
@@ -312,7 +314,7 @@ func (c *CLIDockerClient) BuildRunArgs(spec RunPodSpec) ([]string, error) {
 		args = append(args, "--env", fmt.Sprintf("CI_REGISTRY_MIRROR=%s", mirror))
 	}
 	args = append(args,
-		"--volume", fmt.Sprintf("%s:/mnt/seed:ro", seedVolume),
+		"--volume", fmt.Sprintf("%s:%s:rw", cacheVolume, DefaultCacheDir),
 	)
 	if scratch := strings.TrimSpace(spec.ScratchDir); scratch != "" {
 		args = append(args, "--volume", fmt.Sprintf("%s:/mnt/pod-scratch:rw", scratch))
