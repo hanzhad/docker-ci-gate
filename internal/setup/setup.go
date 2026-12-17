@@ -158,7 +158,7 @@ func Run(ctx context.Context, opts Options) Report {
 				Name:        "runtime_profile",
 				Status:      StatusFail,
 				Detail:      fmt.Sprintf("unknown runtime profile %q", opts.RuntimeProfile),
-				Remediation: "Set runtime_profile to kata-dragonball, kata-vz, or sysbox.",
+				Remediation: "Set runtime_profile to kata-dragonball, kata-vz, sysbox, tart, qemu, or hyperv.",
 			},
 		})
 	}
@@ -190,6 +190,14 @@ func Run(ctx context.Context, opts Options) Report {
 	pinVaultWrap := strings.TrimSpace(opts.PinVaultWrap)
 	if pinVaultWrap == "" {
 		pinVaultWrap = strings.TrimSpace(os.Getenv("PIN_VAULT_WRAP"))
+	}
+
+	effectiveProfile := opts.RuntimeProfile
+	if effectiveProfile == "" && opts.Config != nil {
+		effectiveProfile = opts.Config.EffectiveRuntimeProfile()
+	}
+	if effectiveProfile.IsVM() {
+		return runVMChecks(ctx, fsys, runCmd, goos, goarch, effectiveProfile, opts.Config, kvmPath)
 	}
 
 	if goos != "linux" {

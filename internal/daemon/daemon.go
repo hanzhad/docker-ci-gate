@@ -19,6 +19,7 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/vm"
 )
 
 // Option configures optional Daemon dependencies.
@@ -351,7 +352,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.hostCache != nil {
 		defer d.hostCache.WaitAsync()
 	}
-	if d.podNet != nil {
+	if d.podNet != nil && !d.runtimeProfile.IsVM() {
 		if err := d.podNet.Reconcile(ctx); err != nil {
 			d.logf("pod network reconcile warning: %v", err)
 		}
@@ -551,6 +552,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		reapedPods[reap.PodName] = true
 	}
 
+	isVM := d.runtimeProfile.IsVM()
 	spawnedPods := make([]scheduler.PodState, 0, len(plan.Spawns))
 	spawnedJobIDs := make(map[int64]bool, len(plan.Spawns))
 	for i, sp := range plan.Spawns {
@@ -566,7 +568,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		}
 
 		egressMode := cfg.EffectiveEgressMode(sp.Repo)
-		if egressMode == config.EgressModeDirect {
+		if egressMode == config.EgressModeDirect && !isVM {
 			if checkErr := d.directEgressCheck(ctx); checkErr != nil {
 				d.planner.ClearIssued(sp.JobID)
 				d.logf("%s: direct egress check failed for job %d (rolled back issued): %v", sp.Repo, sp.JobID, checkErr)
@@ -610,9 +612,9 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		}
 
 		var allocatedNet string
-		if egressMode == config.EgressModeDirect {
+		if !isVM && egressMode == config.EgressModeDirect {
 			spec.Network = network.DirectBridgeName
-		} else if d.podNet != nil {
+		} else if !isVM && d.podNet != nil {
 			netAlloc, netErr := d.podNet.Allocate(ctx, sp.RunnerName)
 			if netErr != nil {
 				d.planner.ClearIssued(sp.JobID)
@@ -663,6 +665,9 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 				}
 			}
 			d.planner.ClearIssued(sp.JobID)
+			if errors.Is(runErr, vm.ErrCapacityReached) {
+				plan.Waiting = "slots"
+			}
 			d.logf("%s: RunPod for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, runErr)
 			continue
 		}
@@ -687,7 +692,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 	}
 	finalPods = append(finalPods, spawnedPods...)
 
-	if d.podNet != nil || d.gitSeed != nil {
+	runPodNet := d.podNet != nil && !isVM
+	if runPodNet || d.gitSeed != nil {
 		activePodNames := make(map[string]bool, len(finalPods))
 		for _, pod := range finalPods {
 			if pod.Name != "" {
@@ -697,7 +703,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 				activePodNames[pod.RunnerName] = true
 			}
 		}
-		if d.podNet != nil {
+		if runPodNet {
 			if sweepErr := d.podNet.SweepOrphans(ctx, activePodNames); sweepErr != nil {
 				d.logf("pod network orphan sweep warning: %v", sweepErr)
 			}
@@ -964,8 +970,18 @@ func (d *Daemon) maybeReloadConfig() {
 	}
 }
 
+func cloneVMConfig(vmCfg config.VMConfig) config.VMConfig {
+	out := vmCfg
+	if vmCfg.Headless != nil {
+		v := *vmCfg.Headless
+		out.Headless = &v
+	}
+	return out
+}
+
 func cloneConfig(cfg config.Config) config.Config {
 	out := cfg
+	out.VM = cloneVMConfig(cfg.VM)
 	if cfg.RepoEgressModes != nil {
 		out.RepoEgressModes = maps.Clone(cfg.RepoEgressModes)
 	}
@@ -980,6 +996,7 @@ func cloneConfig(cfg config.Config) config.Config {
 
 func mergeReloadedConfig(base, reloaded config.Config) config.Config {
 	out := cloneConfig(base)
+	out.VM = cloneVMConfig(base.VM)
 	out.HostTag = reloaded.HostTag
 	out.EgressMode = reloaded.EgressMode
 	out.RepoEgressModes = maps.Clone(reloaded.RepoEgressModes)
@@ -1003,6 +1020,9 @@ func startupBoundChanges(baseline, candidate config.Config) []string {
 	var changed []string
 	if baseline.RuntimeProfile != candidate.RuntimeProfile {
 		changed = append(changed, "runtime_profile")
+	}
+	if !reflect.DeepEqual(baseline.VM, candidate.VM) {
+		changed = append(changed, "vm")
 	}
 	if baseline.ControlAddr != candidate.ControlAddr {
 		changed = append(changed, "control_addr")

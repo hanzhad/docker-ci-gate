@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -34,7 +35,13 @@ const (
 	RuntimeKataDragonball RuntimeProfile = "kata-dragonball"
 	RuntimeKataVZ         RuntimeProfile = "kata-vz"
 	RuntimeSysbox         RuntimeProfile = "sysbox"
+	RuntimeTart           RuntimeProfile = "tart"
+	RuntimeQEMU           RuntimeProfile = "qemu"
+	RuntimeHyperV         RuntimeProfile = "hyperv"
 )
+
+// MaxTartConcurrentVMs is the Apple Virtualization.framework per-host limit for macOS VMs.
+const MaxTartConcurrentVMs = 2
 
 // EgressMode selects the network egress policy for runner pods.
 type EgressMode string
@@ -82,10 +89,22 @@ type Paths struct {
 	PauseFile        string `yaml:"pause_file"`
 }
 
+// VMConfig holds settings for native VM runtime profiles (tart, qemu, hyperv).
+type VMConfig struct {
+	BaseImage  string `yaml:"base_image,omitempty"`
+	WorkDir    string `yaml:"work_dir,omitempty"`
+	Binary     string `yaml:"binary,omitempty"`
+	SwitchName string `yaml:"switch_name,omitempty"`
+	Headless   *bool  `yaml:"headless,omitempty"`
+	SSHUser    string `yaml:"ssh_user,omitempty"`
+	SSHKeyPath string `yaml:"ssh_key_path,omitempty"`
+}
+
 // Config holds the full ci-runners configuration.
 type Config struct {
 	HostTag                 string                `yaml:"host_tag"`
 	RuntimeProfile          RuntimeProfile        `yaml:"runtime_profile"`
+	VM                      VMConfig              `yaml:"vm,omitempty"`
 	EgressMode              EgressMode            `yaml:"egress_mode,omitempty"`
 	RepoEgressModes         map[string]EgressMode `yaml:"repo_egress_modes,omitempty"`
 	CacheMaxGB              int                   `yaml:"cache_max_gb"`
@@ -270,10 +289,32 @@ func syncDerivedPaths(cfg *Config, defaultPaths Paths, defaultSock string) {
 // IsValid reports whether p is a supported runtime profile.
 func (p RuntimeProfile) IsValid() bool {
 	switch p {
-	case RuntimeKataDragonball, RuntimeKataVZ, RuntimeSysbox:
+	case RuntimeKataDragonball, RuntimeKataVZ, RuntimeSysbox, RuntimeTart, RuntimeQEMU, RuntimeHyperV:
 		return true
 	default:
 		return false
+	}
+}
+
+// IsVM reports whether p runs jobs in a native VM rather than a container sandbox.
+func (p RuntimeProfile) IsVM() bool {
+	switch p {
+	case RuntimeTart, RuntimeQEMU, RuntimeHyperV:
+		return true
+	default:
+		return false
+	}
+}
+
+// TargetOSLabel returns the runner OS label for p.
+func (p RuntimeProfile) TargetOSLabel() string {
+	switch p {
+	case RuntimeTart:
+		return "macOS"
+	case RuntimeQEMU, RuntimeHyperV:
+		return "Windows"
+	default:
+		return "Linux"
 	}
 }
 
@@ -374,7 +415,7 @@ func (c Config) isSlotEnabled(class SlotClass) bool {
 // IsReservedLabel reports whether label matches a built-in runner label.
 func IsReservedLabel(label string) bool {
 	switch strings.ToLower(strings.TrimSpace(label)) {
-	case "self-hosted", "linux", "x64", "arm64",
+	case "self-hosted", "linux", "macos", "windows", "x64", "arm64",
 		"little", "big", "mega",
 		"ubuntu-latest", "macos-latest", "windows-latest":
 		return true
@@ -401,10 +442,11 @@ func (c Config) NodeLabels() []string {
 }
 
 func (c Config) nodeLabelsForArch(goarch string) []string {
-	labels := []string{"self-hosted", "Linux"}
+	osLabel := c.EffectiveRuntimeProfile().TargetOSLabel()
+	labels := []string{"self-hosted", osLabel}
 	seen := map[string]bool{
-		"self-hosted": true,
-		"linux":       true,
+		"self-hosted":            true,
+		strings.ToLower(osLabel): true,
 	}
 
 	if arch := hostArchLabel(goarch); arch != "" {
@@ -487,6 +529,9 @@ func (c Config) Validate() error {
 
 	if c.RuntimeProfile != "" && !c.RuntimeProfile.IsValid() {
 		errs = append(errs, fmt.Errorf("invalid runtime_profile %q", c.RuntimeProfile))
+	}
+	if c.VM.BaseImage != "" && !validVMBaseImage(c.VM.BaseImage) {
+		errs = append(errs, fmt.Errorf("invalid vm.base_image %q", c.VM.BaseImage))
 	}
 	if c.EgressMode != "" && !c.EgressMode.IsValid() {
 		errs = append(errs, fmt.Errorf("invalid egress_mode %q", c.EgressMode))
@@ -608,6 +653,20 @@ func (c Config) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func validVMBaseImage(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidOwner reports whether owner matches GitHub owner syntax.

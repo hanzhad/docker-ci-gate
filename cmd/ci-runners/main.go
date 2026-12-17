@@ -29,6 +29,7 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/registry"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/setup"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/vm"
 	"gopkg.in/yaml.v3"
 )
 
@@ -235,6 +236,13 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 
 	patStore := auth.NewPATStore(cfg.Paths.PATDir)
 	forgeClient := forge.NewGitHubAdapter(patStore)
+	if cfg.EffectiveRuntimeProfile().IsVM() {
+		vmClient, vmOpts, vmErr := buildVMDaemonClientAndOptions(cfg, runnerImage, logf)
+		if vmErr != nil {
+			return vmErr
+		}
+		return serveDaemon(cfg, allowNonLoopback, apiToken, forgeClient, vmClient, patStore, vmOpts, logf)
+	}
 	dockerClient := newDaemonDockerClient(cfg, runnerImage)
 
 	podNetMgr := daemon.NewDockerPodNetworkManager(
@@ -274,13 +282,11 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		opts = append(opts, daemon.WithRegistryCacheCap(regCapper, daemon.DefaultRegistryCapInterval))
 	}
 
-	d, err := daemon.NewDaemon(
-		cfg,
-		forgeClient,
-		dockerClient,
-		patStore,
-		opts...,
-	)
+	return serveDaemon(cfg, allowNonLoopback, apiToken, forgeClient, dockerClient, patStore, opts, logf)
+}
+
+func serveDaemon(cfg config.Config, allowNonLoopback bool, apiToken auth.APIToken, forgeClient forge.Client, dockerClient daemon.DockerClient, patStore auth.TokenProvider, opts []daemon.Option, logf func(string, ...any)) error {
+	d, err := daemon.NewDaemon(cfg, forgeClient, dockerClient, patStore, opts...)
 	if err != nil {
 		return err
 	}
@@ -312,6 +318,36 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		return errors.Join(runErr, shutErr)
 	}
 	return shutErr
+}
+
+func buildVMDaemonClientAndOptions(
+	cfg config.Config,
+	runnerImage string,
+	logf func(string, ...any),
+) (daemon.DockerClient, []daemon.Option, error) {
+	profile := cfg.EffectiveRuntimeProfile()
+	if strings.TrimSpace(cfg.VM.BaseImage) == "" {
+		return nil, nil, fmt.Errorf("runtime_profile %q requires non-empty vm.base_image", profile)
+	}
+	vmCfg := cfg.VM
+	if strings.TrimSpace(vmCfg.WorkDir) == "" {
+		vmCfg.WorkDir = filepath.Join(cfg.Paths.StateDir, "vms")
+	}
+	var drv vm.Driver
+	switch profile {
+	case config.RuntimeTart:
+		drv = vm.NewTartDriver(nil, nil, nil)
+	case config.RuntimeQEMU:
+		drv = vm.NewQEMUDriver(nil, nil, vmCfg.WorkDir, "")
+	case config.RuntimeHyperV:
+		drv = vm.NewHyperVDriver(nil, vmCfg.WorkDir, vmCfg.Binary)
+	}
+	vmMgr, err := vm.NewManager(profile, drv, vmCfg.WorkDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	opts := append(newDaemonOptions(cfg, runnerImage, logf, nil, nil), daemon.WithConfigReload(cfg.Paths.ConfigFile))
+	return daemon.NewVMPodClient(vmMgr, vmCfg), opts, nil
 }
 
 func newDaemonDockerClient(cfg config.Config, runnerImage string) *daemon.CLIDockerClient {
@@ -717,7 +753,7 @@ func validateProfileFlag(raw string) (config.RuntimeProfile, error) {
 	}
 	profile := config.RuntimeProfile(trimmed)
 	if !profile.IsValid() {
-		return "", fmt.Errorf("invalid --profile %q: expected kata-dragonball, kata-vz, or sysbox", trimmed)
+		return "", fmt.Errorf("invalid --profile %q: expected kata-dragonball, kata-vz, sysbox, tart, qemu, or hyperv", trimmed)
 	}
 	return profile, nil
 }
@@ -757,7 +793,7 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	fs.BoolVar(&asJSON, "json", false, "Print readiness report as JSON")
 	fs.BoolVar(&printFirewall, "print-firewall", false, "Print the firewall script and systemd unit to stdout")
 	fs.BoolVar(&installFirewall, "install-firewall", false, "Install and enable ci-runners-firewall.service (requires root)")
-	fs.StringVar(&profileRaw, "profile", "", "Runtime profile (kata-dragonball, kata-vz, sysbox)")
+	fs.StringVar(&profileRaw, "profile", "", "Runtime profile (kata-dragonball, kata-vz, sysbox, tart, qemu, hyperv)")
 	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
 
 	if err := fs.Parse(args); err != nil {
@@ -846,7 +882,7 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	var tFlags controlTransportFlags
 	fs.BoolVar(&asJSON, "json", false, "Print doctor report as JSON")
 	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
-	fs.StringVar(&profileRaw, "profile", "", "Runtime profile override (kata-dragonball, kata-vz, sysbox)")
+	fs.StringVar(&profileRaw, "profile", "", "Runtime profile override (kata-dragonball, kata-vz, sysbox, tart, qemu, hyperv)")
 	registerTransportFlags(fs, &tFlags)
 
 	if err := fs.Parse(args); err != nil {
