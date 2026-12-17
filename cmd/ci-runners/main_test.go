@@ -1497,3 +1497,83 @@ func TestCLICachePruneHelperCommand(t *testing.T) {
 		t.Fatalf("cache-prune-helper stats = %+v, want {ReclaimedBytes:600 RemainingBytes:600}", stats)
 	}
 }
+
+func TestCLISetupAndDoctorVMProfileFlags(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "api.sock")
+	ctrl := &cliTestController{snapshot: newCLITestSnapshot("vm-flag-ver")}
+	srv, err := control.NewServer(ctrl, control.Options{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	readyReport := setup.BuildReport([]setup.CheckResult{{Name: "vm", Status: setup.StatusPass, Detail: "ready"}})
+	var gotOpts setup.Options
+	deps := defaultCLIDeps()
+	deps.defaultSocketPath = sockPath
+	deps.setupCheckerWithOpts = func(_ context.Context, opts setup.Options) setup.Report {
+		gotOpts = opts
+		return readyReport
+	}
+
+	for _, prof := range []config.RuntimeProfile{config.RuntimeTart, config.RuntimeQEMU, config.RuntimeHyperV} {
+		for _, cmd := range []string{"setup", "doctor"} {
+			gotOpts = setup.Options{}
+			var stdout, stderr bytes.Buffer
+			code := runCLI([]string{cmd, "--profile", string(prof), "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+			if code != 0 {
+				t.Fatalf("%s --profile %s failed: code=%d stderr=%s", cmd, prof, code, stderr.String())
+			}
+			if gotOpts.RuntimeProfile != prof {
+				t.Fatalf("%s --profile %s: got RuntimeProfile=%q", cmd, prof, gotOpts.RuntimeProfile)
+			}
+		}
+	}
+
+	if _, err := validateProfileFlag("invalid-prof"); err == nil || !strings.Contains(err.Error(), "tart") || !strings.Contains(err.Error(), "qemu") || !strings.Contains(err.Error(), "hyperv") {
+		t.Fatalf("expected invalid --profile error listing tart/qemu/hyperv, got %v", err)
+	}
+}
+
+func TestCLIVMDaemonClientAndOptionsWiring(t *testing.T) {
+	for _, prof := range []config.RuntimeProfile{config.RuntimeTart, config.RuntimeQEMU, config.RuntimeHyperV} {
+		t.Run(string(prof), func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.RuntimeProfile = prof
+			cfg.Paths.StateDir = t.TempDir()
+			cfg.Paths.PauseFile = filepath.Join(cfg.Paths.StateDir, "paused")
+			cfg.Paths.PATDir = filepath.Join(cfg.Paths.StateDir, "pat.d")
+
+			// Fail closed when vm.base_image is empty.
+			if _, _, err := buildVMDaemonClientAndOptions(cfg, "", nil); err == nil || !strings.Contains(err.Error(), "vm.base_image") {
+				t.Fatalf("expected vm.base_image error for %s, got %v", prof, err)
+			}
+
+			cfg.VM.BaseImage = "ghcr.io/org/vm-base:latest"
+			client, opts, err := buildVMDaemonClientAndOptions(cfg, "", nil)
+			if err != nil {
+				t.Fatalf("buildVMDaemonClientAndOptions(%s): %v", prof, err)
+			}
+			if _, ok := client.(*daemon.VMPodClient); !ok {
+				t.Fatalf("expected *daemon.VMPodClient for %s, got %T", prof, client)
+			}
+
+			patStore := auth.NewPATStore(cfg.Paths.PATDir, auth.WithTmpfsChecker(func(string) error { return nil }))
+			d, err := daemon.NewDaemon(cfg, forge.NewGitHubAdapter(patStore), client, patStore, opts...)
+			if err != nil {
+				t.Fatalf("NewDaemon(%s): %v", prof, err)
+			}
+			if d == nil {
+				t.Fatalf("NewDaemon(%s) returned nil", prof)
+			}
+		})
+	}
+}

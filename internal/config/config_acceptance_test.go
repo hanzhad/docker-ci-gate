@@ -177,7 +177,7 @@ func TestConfigAcceptanceHostTagAndAliasValidation(t *testing.T) {
 	}
 
 	reservedTags := []string{
-		"self-hosted", "SELF-HOSTED", "Linux", " linux ", "x64", "X64",
+		"self-hosted", "SELF-HOSTED", "Linux", " linux ", "macos", "macOS", "windows", "Windows", " macos ", " windows ", "x64", "X64",
 		"arm64", "ARM64", "little", "BIG", "mega",
 		"ubuntu-latest", "macos-latest", "windows-latest",
 	}
@@ -202,6 +202,10 @@ func TestConfigAcceptanceHostTagAndAliasValidation(t *testing.T) {
 		{name: "empty key", aliases: map[string]config.SlotClass{"": config.SlotBig}},
 		{name: "whitespace key", aliases: map[string]config.SlotClass{" \t ": config.SlotBig}},
 		{name: "reserved label linux", aliases: map[string]config.SlotClass{"linux": config.SlotBig}},
+		{name: "reserved label macos", aliases: map[string]config.SlotClass{"macos": config.SlotBig}},
+		{name: "reserved label macOS", aliases: map[string]config.SlotClass{"macOS": config.SlotLittle}},
+		{name: "reserved label windows", aliases: map[string]config.SlotClass{"windows": config.SlotBig}},
+		{name: "reserved label Windows", aliases: map[string]config.SlotClass{"Windows": config.SlotLittle}},
 		{name: "reserved label arm64", aliases: map[string]config.SlotClass{"arm64": config.SlotBig}},
 		{name: "reserved label macos-latest", aliases: map[string]config.SlotClass{"macos-latest": config.SlotLittle}},
 		{name: "reserved label big", aliases: map[string]config.SlotClass{"Big": config.SlotBig}},
@@ -224,6 +228,91 @@ func TestConfigAcceptanceHostTagAndAliasValidation(t *testing.T) {
 	dupYAML := "label_aliases:\n  Fast: big\n  fast: little\n"
 	if _, err := config.Parse([]byte(dupYAML)); err == nil {
 		t.Fatal("Parse(duplicate case-insensitive alias) = nil, want error")
+	}
+
+	// Verify Parse rejects reserved macos/windows keys in label_aliases.
+	for _, reservedAlias := range []string{"macos", "macOS", "windows", "Windows"} {
+		if _, err := config.Parse([]byte("label_aliases:\n  " + reservedAlias + ": big\n")); err == nil {
+			t.Fatalf("Parse(label_aliases.%s) = nil, want reserved label error", reservedAlias)
+		}
+	}
+}
+
+func TestConfigAcceptanceVMNodeLabelsAndContainerPreservation(t *testing.T) {
+	profiles := []struct {
+		profile      config.RuntimeProfile
+		wantOS       string
+		forbiddenOSs []string
+	}{
+		{profile: config.RuntimeTart, wantOS: "macOS", forbiddenOSs: []string{"Linux", "Windows"}},
+		{profile: config.RuntimeQEMU, wantOS: "Windows", forbiddenOSs: []string{"Linux", "macOS"}},
+		{profile: config.RuntimeHyperV, wantOS: "Windows", forbiddenOSs: []string{"Linux", "macOS"}},
+		{profile: config.RuntimeKataDragonball, wantOS: "Linux", forbiddenOSs: []string{"macOS", "Windows"}},
+		{profile: config.RuntimeKataVZ, wantOS: "Linux", forbiddenOSs: []string{"macOS", "Windows"}},
+		{profile: config.RuntimeSysbox, wantOS: "Linux", forbiddenOSs: []string{"macOS", "Windows"}},
+	}
+
+	for _, tc := range profiles {
+		t.Run(string(tc.profile), func(t *testing.T) {
+			yamlCfg := "runtime_profile: " + string(tc.profile) + "\n" +
+				"host_tag: \" node-01 \"\n" +
+				"slots:\n" +
+				"  little:\n    count: 1\n" +
+				"  big:\n    count: 2\n" +
+				"  mega:\n    count: 1\n" +
+				"label_aliases:\n" +
+				"  zeta-big: big\n" +
+				"  alpha-small: little\n"
+
+			parsed, err := config.Parse([]byte(yamlCfg))
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+			loaded, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+
+			want := []string{"self-hosted", tc.wantOS}
+			if arch, ok := expectedRuntimeArchLabel(); ok {
+				want = append(want, arch)
+			}
+			want = append(want, "little", "big", "mega", "node-01", "alpha-small", "zeta-big")
+
+			for _, cfg := range []config.Config{parsed, loaded} {
+				got := cfg.NodeLabels()
+				if !slices.Equal(got, want) {
+					t.Fatalf("%s NodeLabels() = %v, want %v", tc.profile, got, want)
+				}
+				for _, forbidden := range tc.forbiddenOSs {
+					if slices.Contains(got, forbidden) {
+						t.Fatalf("%s NodeLabels() unexpectedly contains %q: %v", tc.profile, forbidden, got)
+					}
+				}
+			}
+
+			// Unvalidated struct must still strip reserved OS labels in host_tag and label_aliases.
+			unvalidated := config.DefaultConfig()
+			unvalidated.RuntimeProfile = tc.profile
+			unvalidated.HostTag = "Windows"
+			unvalidated.LabelAliases = map[string]config.SlotClass{
+				"macOS": config.SlotBig,
+				"fast":  config.SlotBig,
+			}
+			gotUnvalidated := unvalidated.NodeLabels()
+			wantUnvalidated := []string{"self-hosted", tc.wantOS}
+			if arch, ok := expectedRuntimeArchLabel(); ok {
+				wantUnvalidated = append(wantUnvalidated, arch)
+			}
+			wantUnvalidated = append(wantUnvalidated, "little", "big", "fast")
+			if !slices.Equal(gotUnvalidated, wantUnvalidated) {
+				t.Fatalf("%s unvalidated NodeLabels() = %v, want %v", tc.profile, gotUnvalidated, wantUnvalidated)
+			}
+		})
 	}
 }
 

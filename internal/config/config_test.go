@@ -995,3 +995,168 @@ func TestCacheMaxGBParseValidateAndBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestVMProfilesMethodsLabelsAndValidation(t *testing.T) {
+	if RuntimeTart != "tart" || RuntimeQEMU != "qemu" || RuntimeHyperV != "hyperv" {
+		t.Fatalf("unexpected VM profile constants: %q %q %q", RuntimeTart, RuntimeQEMU, RuntimeHyperV)
+	}
+	if MaxTartConcurrentVMs != 2 {
+		t.Fatalf("MaxTartConcurrentVMs = %d, want 2", MaxTartConcurrentVMs)
+	}
+
+	cases := []struct {
+		profile   RuntimeProfile
+		wantValid bool
+		wantVM    bool
+		wantOS    string
+		wantOCI   string
+	}{
+		{"", false, false, "Linux", OCIRuntimeKataDragonball},
+		{RuntimeKataDragonball, true, false, "Linux", OCIRuntimeKataDragonball},
+		{RuntimeKataVZ, true, false, "Linux", OCIRuntimeKataVZ},
+		{RuntimeSysbox, true, false, "Linux", OCIRuntimeSysbox},
+		{RuntimeTart, true, true, "macOS", ""},
+		{RuntimeQEMU, true, true, "Windows", ""},
+		{RuntimeHyperV, true, true, "Windows", ""},
+		{RuntimeProfile("unknown"), false, false, "Linux", ""},
+	}
+	for _, tc := range cases {
+		if got := tc.profile.IsValid(); got != tc.wantValid {
+			t.Errorf("RuntimeProfile(%q).IsValid() = %v, want %v", tc.profile, got, tc.wantValid)
+		}
+		if got := tc.profile.IsVM(); got != tc.wantVM {
+			t.Errorf("RuntimeProfile(%q).IsVM() = %v, want %v", tc.profile, got, tc.wantVM)
+		}
+		if got := tc.profile.TargetOSLabel(); got != tc.wantOS {
+			t.Errorf("RuntimeProfile(%q).TargetOSLabel() = %q, want %q", tc.profile, got, tc.wantOS)
+		}
+		if got := tc.profile.OCIRuntime(); got != tc.wantOCI {
+			t.Errorf("RuntimeProfile(%q).OCIRuntime() = %q, want %q", tc.profile, got, tc.wantOCI)
+		}
+	}
+
+	// Parse accepts VM profiles without requiring vm.base_image at parse time.
+	for _, p := range []RuntimeProfile{RuntimeTart, RuntimeQEMU, RuntimeHyperV} {
+		parsed, err := Parse([]byte("runtime_profile: " + string(p) + "\n"))
+		if err != nil {
+			t.Fatalf("Parse(runtime_profile: %s) error = %v", p, err)
+		}
+		if parsed.EffectiveRuntimeProfile() != p {
+			t.Fatalf("EffectiveRuntimeProfile() = %q, want %q", parsed.EffectiveRuntimeProfile(), p)
+		}
+	}
+
+	// VMConfig YAML round-trip including Headless *bool and omitempty.
+	headless := false
+	vmCfg := DefaultConfig()
+	vmCfg.RuntimeProfile = RuntimeQEMU
+	vmCfg.VM = VMConfig{
+		BaseImage:  "ghcr.io/org/win11-runner:2026.12",
+		WorkDir:    "/var/lib/ci-runners/vms",
+		Binary:     "/usr/bin/qemu-system-x86_64",
+		SwitchName: "br-ci",
+		Headless:   &headless,
+		SSHUser:    "runner",
+		SSHKeyPath: "/etc/ci-runners/id_ed25519",
+	}
+	raw, err := yaml.Marshal(vmCfg)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(vmCfg) error = %v", err)
+	}
+	rt, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse(vmCfg) error = %v", err)
+	}
+	if !reflect.DeepEqual(rt.VM, vmCfg.VM) || rt.VM.Headless == nil || *rt.VM.Headless {
+		t.Fatalf("round-trip VMConfig = %+v, want %+v", rt.VM, vmCfg.VM)
+	}
+
+	// Reserved labels include macos and windows.
+	for _, lbl := range []string{"macos", "macOS", "windows", "Windows", " macos "} {
+		if !IsReservedLabel(lbl) {
+			t.Fatalf("IsReservedLabel(%q) = false, want true", lbl)
+		}
+		badTag := DefaultConfig()
+		badTag.HostTag = lbl
+		if err := badTag.Validate(); err == nil {
+			t.Fatalf("Validate(HostTag=%q) succeeded, want reserved error", lbl)
+		}
+		badAlias := DefaultConfig()
+		badAlias.LabelAliases = map[string]SlotClass{lbl: SlotBig}
+		if err := badAlias.Validate(); err == nil {
+			t.Fatalf("Validate(LabelAliases[%q]) succeeded, want reserved error", lbl)
+		}
+	}
+
+	// nodeLabelsForArch emits native OS label for VM profiles and preserves container Linux label.
+	labelCases := []struct {
+		profile RuntimeProfile
+		goarch  string
+		wantOS  string
+		wantArc string
+	}{
+		{RuntimeKataDragonball, "amd64", "Linux", "X64"},
+		{RuntimeKataVZ, "arm64", "Linux", "ARM64"},
+		{RuntimeSysbox, "amd64", "Linux", "X64"},
+		{RuntimeTart, "arm64", "macOS", "ARM64"},
+		{RuntimeTart, "amd64", "macOS", "X64"},
+		{RuntimeQEMU, "amd64", "Windows", "X64"},
+		{RuntimeHyperV, "amd64", "Windows", "X64"},
+		{RuntimeHyperV, "arm64", "Windows", "ARM64"},
+	}
+	for _, tc := range labelCases {
+		c := DefaultConfig()
+		c.RuntimeProfile = tc.profile
+		got := c.nodeLabelsForArch(tc.goarch)
+		want := []string{"self-hosted", tc.wantOS, tc.wantArc, "little", "big"}
+		if !slices.Equal(got, want) {
+			t.Errorf("nodeLabelsForArch(%s, %s) = %v, want %v", tc.profile, tc.goarch, got, want)
+		}
+	}
+	// NodeLabels() matches TargetOSLabel() for current runtime.GOARCH.
+	tartCfg := DefaultConfig()
+	tartCfg.RuntimeProfile = RuntimeTart
+	if got := tartCfg.NodeLabels(); !slices.Contains(got, "macOS") || slices.Contains(got, "Linux") {
+		t.Fatalf("tart NodeLabels() = %v, want macOS without Linux", got)
+	}
+
+	// vm.base_image validation: valid OCI refs and paths vs whitespace, control chars, and '..' traversal.
+	for _, validImg := range []string{
+		"",
+		"sonoma-base",
+		"ghcr.io/org/image:tag",
+		"ghcr.io/cirruslabs/macos-sonoma-base:latest",
+		"/var/lib/ci-runners/win11.qcow2",
+		`C:\vms\win11.vhdx`,
+	} {
+		c := DefaultConfig()
+		c.RuntimeProfile = RuntimeTart
+		c.VM.BaseImage = validImg
+		if err := c.Validate(); err != nil {
+			t.Errorf("Validate(VM.BaseImage=%q) error = %v, want nil", validImg, err)
+		}
+	}
+	for _, badImg := range []string{
+		"bad image",
+		" leading",
+		"trailing ",
+		"tab\timg",
+		"nl\nimg",
+		"nul\x00img",
+		"esc\x1bimg",
+		"del\x7fimg",
+		"..",
+		"../secret",
+		"dir/..",
+		"dir/../secret",
+		`dir\..\secret`,
+		`C:\vms\..\secret.vhdx`,
+	} {
+		c := DefaultConfig()
+		c.RuntimeProfile = RuntimeQEMU
+		c.VM.BaseImage = badImg
+		if err := c.Validate(); err == nil {
+			t.Errorf("Validate(VM.BaseImage=%q) = nil, want error", badImg)
+		}
+	}
+}

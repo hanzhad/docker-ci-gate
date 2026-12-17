@@ -1112,3 +1112,189 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
+	t.Run("invalid_profile_remediation_lists_vm_profiles", func(t *testing.T) {
+		r := Run(context.Background(), Options{
+			GOOS:           "linux",
+			RuntimeProfile: config.RuntimeProfile("unknown"),
+			FS:             newReadyFakeFS(),
+			RunCmd:         readyRunner,
+		})
+		c := findCheck(t, r, "runtime_profile")
+		for _, want := range []string{"tart", "qemu", "hyperv"} {
+			if !strings.Contains(c.Remediation, want) {
+				t.Fatalf("expected %q in runtime_profile remediation %q", want, c.Remediation)
+			}
+		}
+	})
+
+	t.Run("tart_ready_and_failures", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.RuntimeProfile = config.RuntimeTart
+		cfg.VM.BaseImage = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+
+		readyTart := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "sysctl" && len(args) == 2 && args[1] == "kern.hv_support" {
+				return []byte("1\n"), nil
+			}
+			if (name == "tart" || name == "/opt/tart") && len(args) == 1 && args[0] == "--version" {
+				return []byte("tart 2.22.0\n"), nil
+			}
+			return nil, errors.New("unexpected command: " + name)
+		}
+
+		r := Run(context.Background(), Options{
+			GOOS:   "darwin",
+			GOARCH: "arm64",
+			Config: &cfg,
+			RunCmd: readyTart,
+		})
+		if !r.OK {
+			t.Fatalf("expected OK=true for ready tart, got %+v", r)
+		}
+		for _, checkName := range []string{"host_arch", "kern_hv_support", "tart_cli", "vm_base_image"} {
+			if c := findCheck(t, r, checkName); c.Status != StatusPass {
+				t.Fatalf("%s status = %s, want pass (%+v)", checkName, c.Status, c)
+			}
+		}
+
+		// Binary override honored.
+		cfgBin := cfg
+		cfgBin.VM.Binary = "/opt/tart"
+		if rBin := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfgBin, RunCmd: readyTart}); !rBin.OK {
+			t.Fatalf("expected OK=true with vm.binary override, got %+v", rBin)
+		}
+
+		// Wrong OS fails host_os.
+		if rLinux := Run(context.Background(), Options{GOOS: "linux", GOARCH: "arm64", Config: &cfg, RunCmd: readyTart}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
+			t.Fatalf("expected host_os fail on linux for tart, got %+v", rLinux)
+		}
+		// Wrong arch fails host_arch.
+		if rAMD := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "amd64", Config: &cfg, RunCmd: readyTart}); rAMD.OK || findCheck(t, rAMD, "host_arch").Status != StatusFail {
+			t.Fatalf("expected host_arch fail on amd64 for tart, got %+v", rAMD)
+		}
+		// kern.hv_support != 1 fails.
+		if rHV := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "sysctl" {
+				return []byte("0\n"), nil
+			}
+			return readyTart(ctx, name, args...)
+		}}); rHV.OK || findCheck(t, rHV, "kern_hv_support").Status != StatusFail {
+			t.Fatalf("expected kern_hv_support fail, got %+v", rHV)
+		}
+		// Missing tart binary fails.
+		if rCLI := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "tart" {
+				return nil, errors.New("not found")
+			}
+			return readyTart(ctx, name, args...)
+		}}); rCLI.OK || findCheck(t, rCLI, "tart_cli").Status != StatusFail {
+			t.Fatalf("expected tart_cli fail, got %+v", rCLI)
+		}
+		// Empty vm.base_image fails closed (both Config: nil and BaseImage: "").
+		if rNilCfg := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", RuntimeProfile: config.RuntimeTart, RunCmd: readyTart}); rNilCfg.OK || findCheck(t, rNilCfg, "vm_base_image").Status != StatusFail {
+			t.Fatalf("expected vm_base_image fail when Config is nil, got %+v", rNilCfg)
+		}
+	})
+
+	t.Run("qemu_ready_and_failures", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.RuntimeProfile = config.RuntimeQEMU
+		cfg.VM.BaseImage = "/var/lib/ci-runners/win11.qcow2"
+		fsys := newReadyFakeFS()
+
+		readyQEMU := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if (name == "qemu-img" || name == "qemu-system-x86_64" || name == "qemu-system-aarch64") && len(args) == 1 && args[0] == "--version" {
+				return []byte(name + " 8.2.0\n"), nil
+			}
+			return nil, errors.New("unexpected command: " + name)
+		}
+
+		for _, arch := range []string{"amd64", "arm64"} {
+			r := Run(context.Background(), Options{
+				GOOS:   "linux",
+				GOARCH: arch,
+				FS:     fsys,
+				Config: &cfg,
+				RunCmd: readyQEMU,
+			})
+			if !r.OK {
+				t.Fatalf("expected OK=true for qemu/%s, got %+v", arch, r)
+			}
+			for _, checkName := range []string{"kvm", "qemu_img", "qemu_system", "vm_base_image"} {
+				if c := findCheck(t, r, checkName); c.Status != StatusPass {
+					t.Fatalf("qemu/%s %s = %s, want pass", arch, checkName, c.Status)
+				}
+			}
+		}
+
+		// Wrong OS fails host_os.
+		if rMac := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", FS: fsys, Config: &cfg, RunCmd: readyQEMU}); rMac.OK || findCheck(t, rMac, "host_os").Status != StatusFail {
+			t.Fatalf("expected host_os fail on darwin for qemu, got %+v", rMac)
+		}
+		// Missing /dev/kvm fails kvm check.
+		noKVM := newReadyFakeFS()
+		delete(noKVM.stats, DefaultKVMPath)
+		if rKVM := Run(context.Background(), Options{GOOS: "linux", GOARCH: "amd64", FS: noKVM, Config: &cfg, RunCmd: readyQEMU}); rKVM.OK || findCheck(t, rKVM, "kvm").Status != StatusFail {
+			t.Fatalf("expected kvm fail, got %+v", rKVM)
+		}
+		// Missing qemu-img fails.
+		if rImg := Run(context.Background(), Options{GOOS: "linux", GOARCH: "amd64", FS: fsys, Config: &cfg, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "qemu-img" {
+				return nil, errors.New("not found")
+			}
+			return readyQEMU(ctx, name, args...)
+		}}); rImg.OK || findCheck(t, rImg, "qemu_img").Status != StatusFail {
+			t.Fatalf("expected qemu_img fail, got %+v", rImg)
+		}
+		// Empty vm.base_image fails closed.
+		emptyImg := cfg
+		emptyImg.VM.BaseImage = ""
+		if rBase := Run(context.Background(), Options{GOOS: "linux", GOARCH: "amd64", FS: fsys, Config: &emptyImg, RunCmd: readyQEMU}); rBase.OK || findCheck(t, rBase, "vm_base_image").Status != StatusFail {
+			t.Fatalf("expected vm_base_image fail, got %+v", rBase)
+		}
+	})
+
+	t.Run("hyperv_ready_and_failures", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.RuntimeProfile = config.RuntimeHyperV
+		cfg.VM.BaseImage = `C:\VMs\win11-base.vhdx`
+
+		readyHV := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "powershell.exe" && strings.Contains(strings.Join(args, " "), "Get-VMHost") {
+				return []byte(""), nil
+			}
+			return nil, errors.New("unexpected command: " + name)
+		}
+
+		r := Run(context.Background(), Options{
+			GOOS:   "windows",
+			GOARCH: "amd64",
+			Config: &cfg,
+			RunCmd: readyHV,
+		})
+		if !r.OK {
+			t.Fatalf("expected OK=true for ready hyperv, got %+v", r)
+		}
+		for _, checkName := range []string{"hyperv_host", "vm_base_image"} {
+			if c := findCheck(t, r, checkName); c.Status != StatusPass {
+				t.Fatalf("%s status = %s, want pass", checkName, c.Status)
+			}
+		}
+
+		if rLinux := Run(context.Background(), Options{GOOS: "linux", Config: &cfg, RunCmd: readyHV}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
+			t.Fatalf("expected host_os fail on linux for hyperv, got %+v", rLinux)
+		}
+		if rPS := Run(context.Background(), Options{GOOS: "windows", Config: &cfg, RunCmd: func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("Hyper-V role not installed"), errors.New("exit status 1")
+		}}); rPS.OK || findCheck(t, rPS, "hyperv_host").Status != StatusFail {
+			t.Fatalf("expected hyperv_host fail, got %+v", rPS)
+		}
+		emptyImg := cfg
+		emptyImg.VM.BaseImage = ""
+		if rBase := Run(context.Background(), Options{GOOS: "windows", Config: &emptyImg, RunCmd: readyHV}); rBase.OK || findCheck(t, rBase, "vm_base_image").Status != StatusFail {
+			t.Fatalf("expected vm_base_image fail, got %+v", rBase)
+		}
+	})
+}
