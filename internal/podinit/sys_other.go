@@ -27,8 +27,8 @@ func SetupEphemeralExt4(_ PodConfig) error {
 	return errors.New("ci-pod-init requires Linux")
 }
 
-// MountSeedOverlays is only supported on Linux micro-VMs.
-func MountSeedOverlays(_ PodConfig) error {
+// SetupHostCache is only supported on Linux micro-VMs.
+func SetupHostCache(_ PodConfig) error {
 	return errors.New("ci-pod-init requires Linux")
 }
 
