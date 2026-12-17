@@ -118,6 +118,20 @@ func WithRegistryCacheCap(capper RegistryCacheCapper, interval time.Duration) Op
 	}
 }
 
+// WithHostCachePruner configures asynchronous LRU pruning for the shared host cache volume.
+func WithHostCachePruner(pruner HostCachePruner, interval time.Duration) Option {
+	return func(d *Daemon) {
+		if pruner != nil {
+			d.hostCache = pruner
+			if interval > 0 {
+				d.hostCachePruneInterval = interval
+			} else {
+				d.hostCachePruneInterval = DefaultHostCachePruneInterval
+			}
+		}
+	}
+}
+
 // WithDirectEgressChecker overrides the fail-closed cidirect0 readiness check.
 func WithDirectEgressChecker(fn func(context.Context) error) Option {
 	return func(d *Daemon) {
@@ -130,24 +144,28 @@ func WithDirectEgressChecker(fn func(context.Context) error) Option {
 // Daemon coordinates forge polling, pure scheduling, container lifecycle,
 // pause persistence, and StatusSnapshot publication.
 type Daemon struct {
-	cfg                  config.Config
-	forge                forge.Client
-	docker               DockerClient
-	tokens               auth.TokenProvider
-	planner              *scheduler.Planner
-	sysinfo              *SysInfoReader
-	now                  func() time.Time
-	logf                 func(string, ...any)
-	version              string
-	commit               string
-	runnerImage          string
-	runtimeProfile       config.RuntimeProfile
-	podNet               PodNetworkManager
-	gitSeed              GitSeedManager
-	registryCache        RegistryCacheCapper
-	registryCapInterval  time.Duration
-	lastRegistryCapCheck time.Time
-	directEgressCheck    func(context.Context) error
+	cfg                    config.Config
+	forge                  forge.Client
+	docker                 DockerClient
+	tokens                 auth.TokenProvider
+	planner                *scheduler.Planner
+	sysinfo                *SysInfoReader
+	now                    func() time.Time
+	logf                   func(string, ...any)
+	version                string
+	commit                 string
+	runnerImage            string
+	runtimeProfile         config.RuntimeProfile
+	podNet                 PodNetworkManager
+	gitSeed                GitSeedManager
+	registryCache          RegistryCacheCapper
+	registryCapInterval    time.Duration
+	lastRegistryCapCheck   time.Time
+	hostCache              HostCachePruner
+	hostCachePruneInterval time.Duration
+	lastHostCachePrune     time.Time
+	prevActivePods         map[string]bool
+	directEgressCheck      func(context.Context) error
 
 	tickMu sync.Mutex
 	mu     sync.RWMutex
@@ -180,9 +198,10 @@ func NewDaemon(
 		logf:                func(string, ...any) {},
 		version:             "dev",
 		commit:              "unknown",
-		runnerImage:         DefaultRunnerImage,
-		runtimeProfile:      cfg.EffectiveRuntimeProfile(),
-		registryCapInterval: DefaultRegistryCapInterval,
+		runnerImage:            DefaultRunnerImage,
+		runtimeProfile:         cfg.EffectiveRuntimeProfile(),
+		registryCapInterval:    DefaultRegistryCapInterval,
+		hostCachePruneInterval: DefaultHostCachePruneInterval,
 		directEgressCheck: func(ctx context.Context) error {
 			return CheckDirectEgressReady(ctx, defaultCommandRunner)
 		},
@@ -295,6 +314,9 @@ func (d *Daemon) Snapshot() StatusSnapshot {
 
 // Run executes scheduling ticks until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
+	if d.hostCache != nil {
+		defer d.hostCache.WaitAsync()
+	}
 	if d.podNet != nil {
 		if err := d.podNet.Reconcile(ctx); err != nil {
 			d.logf("pod network reconcile warning: %v", err)
@@ -367,6 +389,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			MemoryFloorMB:     metrics.MemoryFloorMB,
 			Load:              metrics.LoadAvg1m,
 			LoadCeiling:       metrics.LoadCeiling,
+			CacheBytes:        d.cachedHostBytes(),
+			CacheMaxBytes:     tickCfg.CacheMaxBytes(),
 			Waiting:           &waiting,
 			Repos:             make([]RepoStatus, 0),
 		}
@@ -655,6 +679,26 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		}
 	}
 
+	currentActivePods := make(map[string]bool, len(finalPods))
+	for _, pod := range finalPods {
+		if key := podTrackingKey(pod); key != "" {
+			currentActivePods[key] = true
+		}
+	}
+	podExited := false
+	for podName := range d.prevActivePods {
+		if !currentActivePods[podName] {
+			podExited = true
+			break
+		}
+	}
+	d.prevActivePods = currentActivePods
+
+	if d.hostCache != nil && (d.lastHostCachePrune.IsZero() || now.Sub(d.lastHostCachePrune) >= d.hostCachePruneInterval || podExited) {
+		d.lastHostCachePrune = now
+		d.hostCache.TriggerAsync(ctx)
+	}
+
 	usedSlots := make(map[config.SlotClass]int, 3)
 	podStatuses := make([]PodStatus, 0, len(finalPods))
 	for _, pod := range finalPods {
@@ -736,6 +780,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		MemoryFloorMB:     metrics.MemoryFloorMB,
 		Load:              metrics.LoadAvg1m,
 		LoadCeiling:       metrics.LoadCeiling,
+		CacheBytes:        d.cachedHostBytes(),
+		CacheMaxBytes:     tickCfg.CacheMaxBytes(),
 		Waiting:           waitingPtr,
 		Repos:             repoStatuses,
 	}
@@ -794,6 +840,20 @@ func (d *Daemon) NextPollInterval(activePodsCount, localQueuedCount int, now tim
 		}
 	}
 	return interval
+}
+
+func (d *Daemon) cachedHostBytes() int64 {
+	if d.hostCache == nil {
+		return 0
+	}
+	return d.hostCache.CachedBytes()
+}
+
+func podTrackingKey(pod scheduler.PodState) string {
+	if pod.Name != "" {
+		return pod.Name
+	}
+	return pod.RunnerName
 }
 
 func (d *Daemon) setSnapshot(snap StatusSnapshot) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -49,6 +50,9 @@ const (
 	OCIRuntimeSysbox         = "sysbox-runc"
 )
 
+// DefaultCacheMaxGB is the default host cache size limit in GiB.
+const DefaultCacheMaxGB = 20
+
 // SlotSpec defines capacity and runtime limits for one slot class.
 type SlotSpec struct {
 	Count             int `yaml:"count"`
@@ -84,6 +88,7 @@ type Config struct {
 	RuntimeProfile          RuntimeProfile        `yaml:"runtime_profile"`
 	EgressMode              EgressMode            `yaml:"egress_mode,omitempty"`
 	RepoEgressModes         map[string]EgressMode `yaml:"repo_egress_modes,omitempty"`
+	CacheMaxGB              int                   `yaml:"cache_max_gb"`
 	Repos                   []string              `yaml:"repos"`
 	Slots                   SlotsConfig           `yaml:"slots"`
 	LabelAliases            map[string]SlotClass  `yaml:"label_aliases"`
@@ -151,6 +156,7 @@ func DefaultConfig() Config {
 	return Config{
 		RuntimeProfile: RuntimeKataDragonball,
 		EgressMode:     EgressModeAllowlist,
+		CacheMaxGB:     DefaultCacheMaxGB,
 		Slots: SlotsConfig{
 			Little: SlotSpec{
 				Count:          2,
@@ -327,6 +333,14 @@ func (c Config) UsesDirectEgress() bool {
 		}
 	}
 	return false
+}
+
+// CacheMaxBytes returns the configured host cache size limit in bytes, or 0 when non-positive.
+func (c Config) CacheMaxBytes() int64 {
+	if c.CacheMaxGB <= 0 {
+		return 0
+	}
+	return int64(c.CacheMaxGB) << 30
 }
 
 func isValidSlotClass(class SlotClass) bool {
@@ -543,6 +557,12 @@ func (c Config) Validate() error {
 	}
 	if c.MaxBusySeconds < 0 {
 		errs = append(errs, fmt.Errorf("max_busy_seconds must be >= 0 (got %d)", c.MaxBusySeconds))
+	}
+	const maxCacheMaxGB int64 = math.MaxInt64 >> 30
+	if c.CacheMaxGB < 1 {
+		errs = append(errs, fmt.Errorf("cache_max_gb must be >= 1 (got %d)", c.CacheMaxGB))
+	} else if int64(c.CacheMaxGB) > maxCacheMaxGB {
+		errs = append(errs, fmt.Errorf("cache_max_gb must be <= %d (got %d)", maxCacheMaxGB, c.CacheMaxGB))
 	}
 
 	hostTagLower := strings.ToLower(strings.TrimSpace(c.HostTag))
