@@ -503,6 +503,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		memAvail = &v
 	}
 
+	isTart := in.Config.EffectiveRuntimeProfile() == config.RuntimeTart
 	activeCount := len(in.ActivePods)
 	claimDelay := time.Duration(in.Config.ClaimDelaySeconds) * time.Second
 	stealAfter := time.Duration(in.Config.Slots.Big.StealAfterSeconds) * time.Second
@@ -602,6 +603,11 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 				return plan
 			}
 
+			if isTart && activeCount >= config.MaxTartConcurrentVMs {
+				setWaiting("slots")
+				continue
+			}
+
 			if reason, ok := canAdmitResources(in.Config.Slots.Mega); !ok {
 				setWaiting(reason)
 				if reason == "load" {
@@ -617,6 +623,10 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 				setWaiting("slots")
 				continue
 			}
+			if isTart && activeCount >= config.MaxTartConcurrentVMs {
+				setWaiting("slots")
+				continue
+			}
 			if reason, ok := canAdmitResources(in.Config.Slots.Big); !ok {
 				setWaiting(reason)
 				if reason == "load" {
@@ -627,6 +637,10 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 			admitSpawn(item, config.SlotBig, config.SlotBig, in.Config.Slots.Big)
 
 		case config.SlotLittle:
+			if isTart && activeCount >= config.MaxTartConcurrentVMs {
+				setWaiting("slots")
+				continue
+			}
 			if in.Config.Slots.Little.Count > 0 && plan.SlotUsage[config.SlotLittle] < in.Config.Slots.Little.Count {
 				if reason, ok := canAdmitResources(in.Config.Slots.Little); !ok {
 					setWaiting(reason)

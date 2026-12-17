@@ -1117,3 +1117,145 @@ func TestClaimDelaySecondsEnforcement(t *testing.T) {
 		}
 	})
 }
+
+func TestVMProfileRoutingAndTartConcurrencyCap(t *testing.T) {
+	t0 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	t.Run("macOS and Windows OS routing and cross-OS isolation", func(t *testing.T) {
+		for _, tc := range []struct {
+			profile  config.RuntimeProfile
+			wantOS   string
+			rejectOS string
+		}{
+			{config.RuntimeTart, "macOS", "Linux"},
+			{config.RuntimeQEMU, "Windows", "Linux"},
+			{config.RuntimeHyperV, "Windows", "macOS"},
+			{config.RuntimeKataDragonball, "Linux", "macOS"},
+		} {
+			cfg := testConfig()
+			cfg.RuntimeProfile = tc.profile
+			cfg.HostTag = "vmnode"
+			cfg.Slots.Little.Count = 2
+			cfg.Slots.Big.Count = 2
+			cfg.Slots.Mega.Count = 1
+			cfg.LabelAliases = map[string]config.SlotClass{"fast": config.SlotLittle}
+
+			jobs := []forge.WorkflowJob{
+				{ID: 1, RunID: 1, Status: "queued", Labels: []string{"self-hosted", tc.wantOS}, CreatedAt: t0},
+				{ID: 2, RunID: 2, Status: "queued", Labels: []string{"self-hosted", strings.ToLower(tc.wantOS), "vmnode", "fast"}, CreatedAt: t0.Add(time.Second)},
+				{ID: 3, RunID: 3, Status: "queued", Labels: []string{"self-hosted", tc.rejectOS}, CreatedAt: t0.Add(2 * time.Second)},
+			}
+			p := NewPlanner(WithIDGenerator(seqIDGen()))
+			plan := p.PlanTick(TickInput{
+				Now:    t0,
+				Config: cfg,
+				RepoSnapshots: map[string]RepoSnapshot{
+					"org/alpha": {PollOK: true, QueuedJobs: jobs},
+				},
+			})
+			if len(plan.Spawns) != 2 {
+				t.Fatalf("%s: got %d spawns, want 2: %+v", tc.profile, len(plan.Spawns), plan.Spawns)
+			}
+			if plan.Spawns[0].JobID != 1 || plan.Spawns[0].SlotClass != config.SlotBig {
+				t.Fatalf("%s: job 1 spawn = %+v, want SlotBig", tc.profile, plan.Spawns[0])
+			}
+			if plan.Spawns[1].JobID != 2 || plan.Spawns[1].SlotClass != config.SlotLittle {
+				t.Fatalf("%s: job 2 spawn = %+v, want SlotLittle", tc.profile, plan.Spawns[1])
+			}
+			if plan.NonLocalQueued != 1 {
+				t.Fatalf("%s: NonLocalQueued = %d, want 1", tc.profile, plan.NonLocalQueued)
+			}
+		}
+	})
+
+	t.Run("tart enforces 2-VM cap across big and little without starving mega drain", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.RuntimeProfile = config.RuntimeTart
+		cfg.Slots.Little.Count = 2
+		cfg.Slots.Big.Count = 4
+		cfg.Slots.Mega.Count = 1
+
+		// 3 queued jobs on an empty tart host -> spawns at most 2, sets Waiting="slots".
+		jobs := []forge.WorkflowJob{
+			{ID: 1, RunID: 1, Status: "queued", Labels: []string{"self-hosted", "macOS", "big"}, CreatedAt: t0},
+			{ID: 2, RunID: 2, Status: "queued", Labels: []string{"self-hosted", "macOS", "little"}, CreatedAt: t0.Add(time.Second)},
+			{ID: 3, RunID: 3, Status: "queued", Labels: []string{"self-hosted", "macOS", "big"}, CreatedAt: t0.Add(2 * time.Second)},
+		}
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
+		})
+		if len(plan.Spawns) != 2 || plan.Spawns[0].JobID != 1 || plan.Spawns[1].JobID != 2 {
+			t.Fatalf("empty tart host: spawns = %+v, want jobs 1 and 2", plan.Spawns)
+		}
+		if plan.Waiting != "slots" {
+			t.Fatalf("empty tart host: Waiting = %q, want slots", plan.Waiting)
+		}
+
+		// 2 active VMs + queued little (before) and mega (after) -> little skipped for cap, mega enters drain!
+		activeTwo := []PodState{
+			{Name: "vm-1", RunnerName: "vm-1", Repo: "org/alpha", JobID: 11, SlotClass: config.SlotBig, JobClass: config.SlotBig, CreatedAt: t0},
+			{Name: "vm-2", RunnerName: "vm-2", Repo: "org/alpha", JobID: 12, SlotClass: config.SlotLittle, JobClass: config.SlotLittle, CreatedAt: t0},
+		}
+		cfgSteal := cfg
+		cfgSteal.Slots.Little.Count = 0
+		drainPlan := NewPlanner(WithIDGenerator(seqIDGen())).PlanTick(TickInput{
+			Now:           t0.Add(10 * time.Second),
+			Config:        cfgSteal,
+			MemoryAvailMB: intPtr(65536),
+			ActivePods:    activeTwo,
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {
+					PollOK: true,
+					QueuedJobs: []forge.WorkflowJob{
+						{ID: 21, RunID: 21, Status: "queued", Labels: []string{"self-hosted", "macOS", "little"}, CreatedAt: t0},
+						{ID: 22, RunID: 22, Status: "queued", Labels: []string{"self-hosted", "macOS", "mega"}, CreatedAt: t0.Add(time.Second)},
+					},
+				},
+			},
+		})
+		if len(drainPlan.Spawns) != 0 || drainPlan.Draining == nil || drainPlan.Waiting != "draining" {
+			t.Fatalf("tart mega drain with 2 active VMs: spawns=%d draining=%+v waiting=%q", len(drainPlan.Spawns), drainPlan.Draining, drainPlan.Waiting)
+		}
+
+		// 2 active VMs + only little/big jobs -> blocked with Waiting="slots".
+		blockedPlan := NewPlanner(WithIDGenerator(seqIDGen())).PlanTick(TickInput{
+			Now:        t0.Add(10 * time.Second),
+			Config:     cfgSteal,
+			ActivePods: activeTwo,
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {
+					PollOK: true,
+					QueuedJobs: []forge.WorkflowJob{
+						{ID: 31, RunID: 31, Status: "queued", Labels: []string{"self-hosted", "macOS", "little"}, CreatedAt: t0},
+					},
+				},
+			},
+		})
+		if len(blockedPlan.Spawns) != 0 || blockedPlan.Waiting != "slots" {
+			t.Fatalf("tart 2-VM cap block: spawns=%d waiting=%q, want 0 and slots", len(blockedPlan.Spawns), blockedPlan.Waiting)
+		}
+
+		// Non-tart profiles (qemu/hyperv) allow > 2 concurrent VMs when slots allow.
+		cfgQEMU := cfg
+		cfgQEMU.RuntimeProfile = config.RuntimeQEMU
+		qemuPlan := NewPlanner(WithIDGenerator(seqIDGen())).PlanTick(TickInput{
+			Now:        t0,
+			Config:     cfgQEMU,
+			ActivePods: activeTwo,
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {
+					PollOK: true,
+					QueuedJobs: []forge.WorkflowJob{
+						{ID: 41, RunID: 41, Status: "queued", Labels: []string{"self-hosted", "Windows", "big"}, CreatedAt: t0},
+					},
+				},
+			},
+		})
+		if len(qemuPlan.Spawns) != 1 || qemuPlan.Spawns[0].JobID != 41 {
+			t.Fatalf("qemu >2 VMs: got %+v, want 1 spawn", qemuPlan.Spawns)
+		}
+	})
+}
