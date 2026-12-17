@@ -1,10 +1,12 @@
 package config_test
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -223,4 +225,91 @@ func TestConfigAcceptanceHostTagAndAliasValidation(t *testing.T) {
 	if _, err := config.Parse([]byte(dupYAML)); err == nil {
 		t.Fatal("Parse(duplicate case-insensitive alias) = nil, want error")
 	}
+}
+
+func TestConfigAcceptanceCacheMaxGB(t *testing.T) {
+	def := config.DefaultConfig()
+	if config.DefaultCacheMaxGB != 20 || def.CacheMaxGB != 20 {
+		t.Fatalf("DefaultCacheMaxGB=%d DefaultConfig().CacheMaxGB=%d, want 20", config.DefaultCacheMaxGB, def.CacheMaxGB)
+	}
+	if def.CacheMaxBytes() != int64(20)<<30 {
+		t.Fatalf("DefaultConfig().CacheMaxBytes() = %d, want %d", def.CacheMaxBytes(), int64(20)<<30)
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("DefaultConfig().Validate() error = %v", err)
+	}
+
+	maxAllowed := int(math.MaxInt64 >> 30)
+	t.Run("omitted and valid cache_max_gb via Parse and Load", func(t *testing.T) {
+		cases := []struct {
+			name string
+			yaml string
+			want int
+		}{
+			{name: "omitted defaults to 20", yaml: "host_tag: vps\n", want: 20},
+			{name: "minimum valid 1", yaml: "cache_max_gb: 1\n", want: 1},
+			{name: "custom 64", yaml: "cache_max_gb: 64\n", want: 64},
+			{name: "max non-overflowing", yaml: "cache_max_gb: " + strconv.Itoa(maxAllowed) + "\n", want: maxAllowed},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, err := config.Parse([]byte(tc.yaml))
+				if err != nil {
+					t.Fatalf("Parse() error = %v", err)
+				}
+				if parsed.CacheMaxGB != tc.want || parsed.CacheMaxBytes() != int64(tc.want)<<30 {
+					t.Fatalf("Parse() CacheMaxGB=%d bytes=%d, want %d", parsed.CacheMaxGB, parsed.CacheMaxBytes(), tc.want)
+				}
+
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+					t.Fatalf("WriteFile() error = %v", err)
+				}
+				loaded, err := config.Load(path)
+				if err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				if loaded.CacheMaxGB != tc.want || loaded.CacheMaxBytes() != int64(tc.want)<<30 {
+					t.Fatalf("Load() CacheMaxGB=%d bytes=%d, want %d", loaded.CacheMaxGB, loaded.CacheMaxBytes(), tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid cache_max_gb and legacy cache_mode keys rejected", func(t *testing.T) {
+		for _, bad := range []int{0, -1, maxAllowed + 1} {
+			raw := "cache_max_gb: " + strconv.Itoa(bad) + "\n"
+			if _, err := config.Parse([]byte(raw)); err == nil {
+				t.Fatalf("Parse(%d) = nil, want error", bad)
+			}
+			path := filepath.Join(t.TempDir(), "bad.yaml")
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+			if _, err := config.Load(path); err == nil {
+				t.Fatalf("Load(%d) = nil, want error", bad)
+			}
+			cfg := config.DefaultConfig()
+			cfg.CacheMaxGB = bad
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate(%d) = nil, want error", bad)
+			}
+		}
+
+		for _, legacy := range []string{
+			"cache_mode: shared\n",
+			"repo_cache_modes:\n  hanzhad/self-hosted-ci-runners: isolated\n",
+		} {
+			if _, err := config.Parse([]byte(legacy)); err == nil {
+				t.Fatalf("Parse(%q) = nil, want unknown-field error", legacy)
+			}
+			path := filepath.Join(t.TempDir(), "legacy.yaml")
+			if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+			if _, err := config.Load(path); err == nil {
+				t.Fatalf("Load(%q) = nil, want unknown-field error", legacy)
+			}
+		}
+	})
 }

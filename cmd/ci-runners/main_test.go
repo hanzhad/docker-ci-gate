@@ -71,6 +71,8 @@ func newCLITestSnapshot(versionStr string) daemon.StatusSnapshot {
 		RateLimit:     map[string]forge.RateLimitState{},
 		MemoryFloorMB: 2048,
 		LoadCeiling:   4.0,
+		CacheBytes:    1024,
+		CacheMaxBytes: 2048,
 		Repos:         []daemon.RepoStatus{},
 	}
 }
@@ -294,6 +296,9 @@ func TestCLITransportPrecedenceAndCommands(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "ci-runners tcp-ver (testsha)") {
 		t.Fatalf("unexpected human status output: %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "cache_bytes=1024 cache_max_bytes=2048") {
+		t.Fatalf("expected cache_bytes and cache_max_bytes in human status output: %q", stdout.String())
 	}
 }
 

@@ -1,11 +1,47 @@
 package cache
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type recordedCall struct {
+	name string
+	args []string
+}
+
+type mockRunner struct {
+	mu      sync.Mutex
+	calls   []recordedCall
+	runHook func(ctx context.Context, name string, args []string) (string, string, error)
+}
+
+func (m *mockRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, recordedCall{name: name, args: append([]string(nil), args...)})
+	hook := m.runHook
+	m.mu.Unlock()
+
+	if hook != nil {
+		return hook(ctx, name, args)
+	}
+	return "", "", nil
+}
+
+func (m *mockRunner) snapshotCalls() []recordedCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]recordedCall(nil), m.calls...)
+}
 
 func writeSizedFile(t *testing.T, path string, size int, atime, mtime time.Time) {
 	t.Helper()
@@ -323,4 +359,194 @@ func TestPruneHostCacheIgnoresSymlinksAndHandlesStrayFiles(t *testing.T) {
 	assertMissing(t, strayPW)
 	assertExists(t, keepPW)
 	assertExists(t, outsideFile)
+}
+
+func TestManagerSingleFlightAndHelperInvocation(t *testing.T) {
+	var runCount atomic.Int32
+	started := make(chan struct{}, 1)
+	gate := make(chan struct{})
+
+	var logMu sync.Mutex
+	var logs []string
+
+	runner := &mockRunner{
+		runHook: func(_ context.Context, name string, args []string) (string, string, error) {
+			if len(args) >= 2 && args[0] == "volume" && args[1] == "inspect" {
+				return "[{\"Name\":\"ci-runner-cache\"}]", "", nil
+			}
+			if len(args) >= 1 && args[0] == "run" {
+				runCount.Add(1)
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-gate
+				return "debug line\n{\"reclaimed_bytes\":1024,\"remaining_bytes\":4096}\n", "", nil
+			}
+			return "", "", fmt.Errorf("unexpected command: %s %v", name, args)
+		},
+	}
+
+	mgr := New(Config{
+		VolumeName:  DefaultVolumeName,
+		MaxBytes:    20 << 30,
+		HelperImage: "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v2",
+		Runner:      runner,
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+	})
+
+	if mgr.MaxBytes() != 20<<30 {
+		t.Fatalf("MaxBytes() = %d, want %d", mgr.MaxBytes(), int64(20)<<30)
+	}
+
+	mgr.TriggerAsync(context.Background())
+	<-started
+	mgr.TriggerAsync(context.Background())
+	mgr.TriggerAsync(context.Background())
+	close(gate)
+	mgr.WaitAsync()
+
+	if got := runCount.Load(); got != 1 {
+		t.Fatalf("helper run count = %d, want 1 (single-flight)", got)
+	}
+	if got := mgr.CachedBytes(); got != 4096 {
+		t.Fatalf("CachedBytes() = %d, want 4096", got)
+	}
+
+	calls := runner.snapshotCalls()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 docker calls (inspect + run), got %d: %+v", len(calls), calls)
+	}
+	wantInspect := []string{"volume", "inspect", DefaultVolumeName}
+	if !slices.Equal(calls[0].args, wantInspect) {
+		t.Fatalf("inspect args = %v, want %v", calls[0].args, wantInspect)
+	}
+	wantRun := []string{
+		"run", "--rm", "--network", "none", "--user", "0:0",
+		"-v", "ci-runner-cache:/mnt/cache:rw",
+		"ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v2",
+		"cache-prune-helper",
+		"--dir", "/mnt/cache",
+		"--max-bytes", fmt.Sprintf("%d", int64(20)<<30),
+	}
+	if !slices.Equal(calls[1].args, wantRun) {
+		t.Fatalf("run args = %v, want %v", calls[1].args, wantRun)
+	}
+
+	logMu.Lock()
+	joinedLogs := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joinedLogs, "reclaimed=1024") || !strings.Contains(joinedLogs, "remaining=4096") {
+		t.Fatalf("expected reclaimed/remaining stats in logs, got: %q", joinedLogs)
+	}
+}
+
+func TestManagerVolumeInspectMissingAndErrorHandling(t *testing.T) {
+	t.Run("no such volume resets CachedBytes to zero and skips helper", func(t *testing.T) {
+		var logs []string
+		runner := &mockRunner{
+			runHook: func(_ context.Context, _ string, args []string) (string, string, error) {
+				if len(args) >= 2 && args[0] == "volume" && args[1] == "inspect" {
+					return "", "Error response from daemon: No such volume: ci-runner-cache", errors.New("exit status 1")
+				}
+				t.Fatalf("unexpected docker call after missing volume: %v", args)
+				return "", "", nil
+			},
+		}
+
+		mgr := New(Config{
+			MaxBytes: 1024,
+			Runner:   runner,
+			Logf: func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			},
+		})
+		mgr.mu.Lock()
+		mgr.lastBytes = 9999
+		mgr.mu.Unlock()
+
+		mgr.TriggerAsync(context.Background())
+		mgr.WaitAsync()
+
+		if got := mgr.CachedBytes(); got != 0 {
+			t.Fatalf("CachedBytes() = %d, want 0 when volume is missing", got)
+		}
+		if len(logs) != 0 {
+			t.Fatalf("unexpected logs for missing volume: %v", logs)
+		}
+		if len(runner.snapshotCalls()) != 1 {
+			t.Fatalf("expected only inspect call, got %+v", runner.snapshotCalls())
+		}
+	})
+
+	t.Run("other inspect error logs and preserves CachedBytes", func(t *testing.T) {
+		var logs []string
+		runner := &mockRunner{
+			runHook: func(_ context.Context, _ string, args []string) (string, string, error) {
+				if len(args) >= 2 && args[0] == "volume" && args[1] == "inspect" {
+					return "", "Cannot connect to the Docker daemon", errors.New("exit status 1")
+				}
+				t.Fatalf("unexpected docker call after inspect error: %v", args)
+				return "", "", nil
+			},
+		}
+
+		mgr := New(Config{
+			MaxBytes: 1024,
+			Runner:   runner,
+			Logf: func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			},
+		})
+		mgr.mu.Lock()
+		mgr.lastBytes = 7777
+		mgr.mu.Unlock()
+
+		mgr.TriggerAsync(context.Background())
+		mgr.WaitAsync()
+
+		if got := mgr.CachedBytes(); got != 7777 {
+			t.Fatalf("CachedBytes() = %d, want preserved 7777", got)
+		}
+		if len(logs) != 1 || !strings.Contains(logs[0], "inspect cache volume") {
+			t.Fatalf("expected single inspect error log, got %v", logs)
+		}
+	})
+
+	t.Run("helper run failure logs and preserves CachedBytes", func(t *testing.T) {
+		var logs []string
+		runner := &mockRunner{
+			runHook: func(_ context.Context, _ string, args []string) (string, string, error) {
+				if len(args) >= 2 && args[0] == "volume" && args[1] == "inspect" {
+					return "[]", "", nil
+				}
+				return "", "permission denied", errors.New("exit status 125")
+			},
+		}
+
+		mgr := New(Config{
+			MaxBytes: 1024,
+			Runner:   runner,
+			Logf: func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			},
+		})
+		mgr.mu.Lock()
+		mgr.lastBytes = 5555
+		mgr.mu.Unlock()
+
+		mgr.TriggerAsync(context.Background())
+		mgr.WaitAsync()
+
+		if got := mgr.CachedBytes(); got != 5555 {
+			t.Fatalf("CachedBytes() = %d, want preserved 5555", got)
+		}
+		if len(logs) != 1 || !strings.Contains(logs[0], "prune cache volume") {
+			t.Fatalf("expected prune failure log, got %v", logs)
+		}
+	})
 }

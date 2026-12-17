@@ -88,6 +88,8 @@ func newEmptyTestSnapshot(now time.Time) daemon.StatusSnapshot {
 		RateLimit:      map[string]forge.RateLimitState{},
 		MemoryFloorMB:  2048,
 		LoadCeiling:    8.0,
+		CacheBytes:     0,
+		CacheMaxBytes:  20 << 30,
 		Repos:          []daemon.RepoStatus{},
 	}
 }
@@ -177,6 +179,8 @@ func newPopulatedTestSnapshot(now time.Time) daemon.StatusSnapshot {
 		MemoryFloorMB:     2048,
 		Load:              &loadVal,
 		LoadCeiling:       8.0,
+		CacheBytes:        4 << 30,
+		CacheMaxBytes:     20 << 30,
 		Waiting:           &waiting,
 		Repos: []daemon.RepoStatus{
 			{Repo: "acme/app", Private: true, PollOK: true},
@@ -542,6 +546,20 @@ func TestStatusSnapshotMatchesStatusV2Schema(t *testing.T) {
 	badNullArray["pods"] = nil
 	if err := validateAgainstJSONSchema(schema, schema, badNullArray, "$"); err == nil {
 		t.Fatalf("expected schema validation to reject null pods array")
+	}
+
+	var badNegCache map[string]any
+	_ = json.Unmarshal(validBytes, &badNegCache)
+	badNegCache["cache_bytes"] = float64(-1)
+	if err := validateAgainstJSONSchema(schema, schema, badNegCache, "$"); err == nil {
+		t.Fatalf("expected schema validation to reject negative cache_bytes")
+	}
+
+	var missingCacheMax map[string]any
+	_ = json.Unmarshal(validBytes, &missingCacheMax)
+	delete(missingCacheMax, "cache_max_bytes")
+	if err := validateAgainstJSONSchema(schema, schema, missingCacheMax, "$"); err == nil {
+		t.Fatalf("expected schema validation to reject missing cache_max_bytes")
 	}
 }
 
