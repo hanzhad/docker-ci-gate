@@ -1591,10 +1591,25 @@ func TestDaemonHostTagArchRoutingAndClaimDelay(t *testing.T) {
 	dk := &fakeDocker{}
 	planner := scheduler.NewPlanner(scheduler.WithIDGenerator(func() string { return "abcd1234" }))
 
+	procDir := t.TempDir()
+	memInfoPath := filepath.Join(procDir, "meminfo")
+	loadAvgPath := filepath.Join(procDir, "loadavg")
+	if err := os.WriteFile(memInfoPath, []byte("MemAvailable: 67108864 kB\n"), 0o600); err != nil {
+		t.Fatalf("write meminfo: %v", err)
+	}
+	if err := os.WriteFile(loadAvgPath, []byte("0.10 0.10 0.10 1/100 1\n"), 0o600); err != nil {
+		t.Fatalf("write loadavg: %v", err)
+	}
+
 	d, err := NewDaemon(
 		cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
 		WithClock(func() time.Time { return now }),
 		WithPlanner(planner),
+		WithSysInfoReader(&SysInfoReader{
+			MemInfoPath: memInfoPath,
+			LoadAvgPath: loadAvgPath,
+			LimitsDir:   cfg.Paths.MachineLimitsDir,
+		}),
 	)
 	if err != nil {
 		t.Fatalf("NewDaemon() error = %v", err)
