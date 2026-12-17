@@ -293,6 +293,205 @@ func TestListQueuedRunsDedupAndOrdering(t *testing.T) {
 	}
 }
 
+func TestListQueuedRunsETag304AndDropOnDecodeError(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	var mode atomic.Int32 // 0=normal with ETag, 1=malformed JSON with ETag
+	var notModifiedCount atomic.Int32
+	var mu sync.Mutex
+	seenINM := map[string][]string{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/app/actions/runs" {
+			http.NotFound(w, r)
+			return
+		}
+		status := r.URL.Query().Get("status")
+		inm := r.Header.Get("If-None-Match")
+		mu.Lock()
+		seenINM[status] = append(seenINM[status], inm)
+		mu.Unlock()
+
+		if mode.Load() == 1 {
+			w.Header().Set("ETag", `"runs-bad"`)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{not-json`))
+			return
+		}
+
+		switch status {
+		case "queued":
+			if inm == `"runs-queued-1"` {
+				notModifiedCount.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"runs-queued-1"`)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"workflow_runs": []map[string]any{
+					{"id": 10, "run_attempt": 1, "name": "ci", "head_branch": "main", "status": "queued", "created_at": t0},
+				},
+			})
+		case "in_progress":
+			if inm == `"runs-inprog-1"` {
+				notModifiedCount.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"runs-inprog-1"`)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"workflow_runs": []map[string]any{
+					{"id": 20, "run_attempt": 1, "name": "ci", "head_branch": "feat", "status": "in_progress", "created_at": t0.Add(time.Second)},
+				},
+			})
+		default:
+			http.Error(w, "unexpected status", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := NewGitHubAdapter(newStubTokens(map[string]string{"acme": "tok-acme"}), WithBaseURL(srv.URL))
+	ctx := context.Background()
+
+	runs1, err := adapter.ListQueuedRuns(ctx, "acme/app")
+	if err != nil {
+		t.Fatalf("ListQueuedRuns call 1 failed: %v", err)
+	}
+	if len(runs1) != 2 || runs1[0].ID != 10 || runs1[1].ID != 20 {
+		t.Fatalf("call 1 runs = %+v, want IDs [10 20]", runs1)
+	}
+
+	// Second call must send If-None-Match and reuse cached bodies on 304.
+	runs2, err := adapter.ListQueuedRuns(ctx, "acme/app")
+	if err != nil {
+		t.Fatalf("ListQueuedRuns call 2 (304) failed: %v", err)
+	}
+	if len(runs2) != 2 || runs2[0].ID != 10 || runs2[1].ID != 20 {
+		t.Fatalf("call 2 (304) runs = %+v, want IDs [10 20]", runs2)
+	}
+	if notModifiedCount.Load() != 2 {
+		t.Fatalf("304 count = %d, want 2", notModifiedCount.Load())
+	}
+
+	// Malformed JSON response must drop the cached ETag so the next call does not send it.
+	mode.Store(1)
+	if _, err := adapter.ListQueuedRuns(ctx, "acme/app"); err == nil {
+		t.Fatal("expected JSON decode error on malformed workflow runs payload")
+	}
+
+	mode.Store(0)
+	if _, err := adapter.ListQueuedRuns(ctx, "acme/app"); err != nil {
+		t.Fatalf("ListQueuedRuns recovery call failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenINM["queued"]) != 4 || seenINM["queued"][1] != `"runs-queued-1"` || seenINM["queued"][3] != "" {
+		t.Fatalf("queued If-None-Match history = %q, want [\"\" \"\\\"runs-queued-1\\\"\" \"\\\"runs-queued-1\\\"\" \"\"]", seenINM["queued"])
+	}
+	if len(seenINM["in_progress"]) < 2 || seenINM["in_progress"][1] != `"runs-inprog-1"` {
+		t.Fatalf("in_progress If-None-Match history = %q, want second entry \"\\\"runs-inprog-1\\\"\"", seenINM["in_progress"])
+	}
+}
+
+func TestListRunnersETag304AndDropOnDecodeError(t *testing.T) {
+	var srvURL string
+	var mode atomic.Int32 // 0=normal with ETag + pagination, 1=malformed JSON with ETag
+	var notModifiedCount atomic.Int32
+	var mu sync.Mutex
+	seenP1INM := make([]string, 0)
+	seenP2INM := make([]string, 0)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/app/actions/runners" {
+			http.NotFound(w, r)
+			return
+		}
+		page := r.URL.Query().Get("page")
+		inm := r.Header.Get("If-None-Match")
+		if page == "" || page == "1" {
+			mu.Lock()
+			seenP1INM = append(seenP1INM, inm)
+			mu.Unlock()
+			if mode.Load() == 1 {
+				w.Header().Set("ETag", `"runners-bad"`)
+				_, _ = w.Write([]byte(`{not-json`))
+				return
+			}
+			if inm == `"runners-p1"` {
+				notModifiedCount.Add(1)
+				// Omit Link header on 304 to verify cached Link reuse.
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"runners-p1"`)
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/acme/app/actions/runners?per_page=100&page=2>; rel="next"`, srvURL))
+			_, _ = w.Write([]byte(`{"runners":[{"id":1,"name":"runner-1","status":"online","busy":false}]}`))
+			return
+		}
+		if page == "2" {
+			mu.Lock()
+			seenP2INM = append(seenP2INM, inm)
+			mu.Unlock()
+			if inm == `"runners-p2"` {
+				notModifiedCount.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"runners-p2"`)
+			_, _ = w.Write([]byte(`{"runners":[{"id":2,"name":"runner-2","status":"online","busy":true}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	adapter := NewGitHubAdapter(newStubTokens(map[string]string{"acme": "tok-acme"}), WithBaseURL(srv.URL))
+	ctx := context.Background()
+
+	runners1, err := adapter.ListRunners(ctx, "acme/app")
+	if err != nil {
+		t.Fatalf("ListRunners call 1 failed: %v", err)
+	}
+	if len(runners1) != 2 || runners1[0].ID != 1 || runners1[1].ID != 2 {
+		t.Fatalf("call 1 runners = %+v, want IDs [1 2]", runners1)
+	}
+
+	// Second call must hit 304 on both page 1 and page 2.
+	runners2, err := adapter.ListRunners(ctx, "acme/app")
+	if err != nil {
+		t.Fatalf("ListRunners call 2 (304) failed: %v", err)
+	}
+	if len(runners2) != 2 || runners2[0].ID != 1 || runners2[1].ID != 2 {
+		t.Fatalf("call 2 (304) runners = %+v, want IDs [1 2]", runners2)
+	}
+	if notModifiedCount.Load() != 2 {
+		t.Fatalf("304 count = %d, want 2", notModifiedCount.Load())
+	}
+
+	// Malformed JSON response must drop the cached ETag so the next call sends empty If-None-Match.
+	mode.Store(1)
+	if _, err := adapter.ListRunners(ctx, "acme/app"); err == nil {
+		t.Fatal("expected JSON decode error on malformed runners payload")
+	}
+
+	mode.Store(0)
+	if _, err := adapter.ListRunners(ctx, "acme/app"); err != nil {
+		t.Fatalf("ListRunners recovery call failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenP1INM) != 4 || seenP1INM[1] != `"runners-p1"` || seenP1INM[3] != "" {
+		t.Fatalf("page 1 If-None-Match history = %q, want [\"\" \"\\\"runners-p1\\\"\" \"\\\"runners-p1\\\"\" \"\"]", seenP1INM)
+	}
+	if len(seenP2INM) < 2 || seenP2INM[1] != `"runners-p2"` {
+		t.Fatalf("page 2 If-None-Match history = %q, want second entry \"\\\"runners-p2\\\"\"", seenP2INM)
+	}
+}
+
 func TestListRunJobsFilteringPaginatedETagAndEviction(t *testing.T) {
 	var srvURL string
 	var p1Reqs, p2Reqs atomic.Int32

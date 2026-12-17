@@ -34,6 +34,7 @@ type fakeForge struct {
 	deleteResult      forge.DeleteResult
 	deleteErr         error
 	deleteCalls       []deleteCall
+	listRunnersCalls  []string
 	onListRuns        func()
 	onCreateJITConfig func()
 }
@@ -103,6 +104,7 @@ func (f *fakeForge) CreateJITConfig(_ context.Context, repo, runnerName string, 
 func (f *fakeForge) ListRunners(_ context.Context, repo string) ([]forge.Runner, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listRunnersCalls = append(f.listRunnersCalls, repo)
 	return slices.Clone(f.runners[repo]), nil
 }
 
@@ -2084,4 +2086,92 @@ func TestDaemonHotReloadConcurrentNextPollIntervalRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestDaemonRunOnceSkipsListRunnersWhenIdle(t *testing.T) {
+	t0 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	t.Run("skips ListRunners when repos have no active pods and no runs", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.Repos = []string{"org/idle-a", "org/idle-b"}
+		fg := newFakeForge()
+		dk := &fakeDocker{}
+
+		d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if len(fg.listRunnersCalls) != 0 {
+			t.Fatalf("ListRunners calls = %v, want none when idle", fg.listRunnersCalls)
+		}
+		snap := d.Snapshot()
+		if len(snap.Repos) != 2 || !snap.Repos[0].PollOK || !snap.Repos[1].PollOK {
+			t.Fatalf("unexpected repo statuses when idle: %+v", snap.Repos)
+		}
+	})
+
+	t.Run("calls ListRunners only for repo with active pod", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.Repos = []string{"org/active", "org/idle"}
+		fg := newFakeForge()
+		dk := &fakeDocker{
+			pods: []scheduler.PodState{
+				{
+					Name:       "box-org-active-11111111",
+					RunnerName: "box-org-active-11111111",
+					Repo:       "org/active",
+					JobID:      101,
+					SlotClass:  config.SlotLittle,
+					JobClass:   config.SlotLittle,
+					CreatedAt:  t0,
+				},
+			},
+		}
+
+		d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		want := []string{"org/active"}
+		if !slices.Equal(fg.listRunnersCalls, want) {
+			t.Fatalf("ListRunners calls = %v, want %v", fg.listRunnersCalls, want)
+		}
+	})
+
+	t.Run("calls ListRunners only for repo with queued or in-progress run", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.Repos = []string{"org/busy", "org/idle"}
+		fg := newFakeForge()
+		fg.runs["org/busy"] = []forge.WorkflowRun{
+			{ID: 10, Name: "CI", HeadBranch: "main", Status: "in_progress", CreatedAt: t0},
+		}
+		dk := &fakeDocker{}
+
+		d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		want := []string{"org/busy"}
+		if !slices.Equal(fg.listRunnersCalls, want) {
+			t.Fatalf("ListRunners calls = %v, want %v", fg.listRunnersCalls, want)
+		}
+	})
 }
