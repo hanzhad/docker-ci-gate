@@ -71,6 +71,8 @@ func newCLITestSnapshot(versionStr string) daemon.StatusSnapshot {
 		RateLimit:     map[string]forge.RateLimitState{},
 		MemoryFloorMB: 2048,
 		LoadCeiling:   4.0,
+		CacheBytes:    1024,
+		CacheMaxBytes: 2048,
 		Repos:         []daemon.RepoStatus{},
 	}
 }
@@ -294,6 +296,9 @@ func TestCLITransportPrecedenceAndCommands(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "ci-runners tcp-ver (testsha)") {
 		t.Fatalf("unexpected human status output: %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "cache_bytes=1024 cache_max_bytes=2048") {
+		t.Fatalf("expected cache_bytes and cache_max_bytes in human status output: %q", stdout.String())
 	}
 }
 
@@ -1346,6 +1351,7 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 			patStore := auth.NewPATStore(cfg.Paths.PATDir, auth.WithTmpfsChecker(func(string) error { return nil }))
 			forgeClient := forge.NewGitHubAdapter(patStore)
 			opts := newDaemonOptions(cfg, "ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest", nil, nil, nil)
+			opts = append(opts, daemon.WithConfigReload(filepath.Join(cfg.Paths.StateDir, "missing-config.yaml")))
 			d, err := daemon.NewDaemon(cfg, forgeClient, dockerClient, patStore, opts...)
 			if err != nil {
 				t.Fatalf("NewDaemon failed: %v", err)
@@ -1435,5 +1441,59 @@ func TestCLISetupAndDoctorConfigPropagation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCLICachePruneHelperCommand(t *testing.T) {
+	deps := defaultCLIDeps()
+
+	// 1. Missing --max-bytes (defaults to -1) or negative --max-bytes fails.
+	for _, args := range [][]string{
+		{"cache-prune-helper", "--dir", t.TempDir()},
+		{"cache-prune-helper", "--dir", t.TempDir(), "--max-bytes", "-5"},
+		{"cache-prune-helper", "--max-bytes", "100", "extra-pos-arg"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(args, strings.NewReader(""), &stdout, &stderr, deps)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for %v, got 0 (stdout=%q)", args, stdout.String())
+		}
+	}
+
+	// 2. Valid --dir and --max-bytes prunes stale entries and outputs JSON stats.
+	root := t.TempDir()
+	old := time.Now().Add(-4 * time.Hour)
+	staleA := filepath.Join(root, "xdg", "pip", "old-a.bin")
+	staleB := filepath.Join(root, "xdg", "pip", "old-b.bin")
+	if err := os.MkdirAll(filepath.Dir(staleA), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{staleA, staleB} {
+		if err := os.WriteFile(p, make([]byte, 600), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI(
+		[]string{"cache-prune-helper", "--dir", root, "--max-bytes", "1000"},
+		strings.NewReader(""),
+		&stdout,
+		&stderr,
+		deps,
+	)
+	if code != 0 {
+		t.Fatalf("cache-prune-helper failed: code=%d stderr=%s", code, stderr.String())
+	}
+
+	var stats cachePruneHelperOutput
+	if err := json.Unmarshal(stdout.Bytes(), &stats); err != nil {
+		t.Fatalf("decode cache-prune-helper output JSON %q: %v", stdout.String(), err)
+	}
+	if stats.ReclaimedBytes != 600 || stats.RemainingBytes != 600 {
+		t.Fatalf("cache-prune-helper stats = %+v, want {ReclaimedBytes:600 RemainingBytes:600}", stats)
 	}
 }

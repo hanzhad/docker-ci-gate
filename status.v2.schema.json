@@ -23,6 +23,8 @@
     "memory_floor_mb",
     "load",
     "load_ceiling",
+    "cache_bytes",
+    "cache_max_bytes",
     "waiting",
     "repos"
   ],
@@ -105,6 +107,14 @@
     },
     "load_ceiling": {
       "type": "number"
+    },
+    "cache_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "cache_max_bytes": {
+      "type": "integer",
+      "minimum": 0
     },
     "waiting": {
       "type": ["string", "null"]

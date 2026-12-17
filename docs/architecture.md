@@ -6,7 +6,7 @@
 
 ## Compose Topology
 
-- **`orchestrator` (`ci-runners`, `images/ci-runners/Dockerfile`, `alpine:3.24`, UID `65532`):** Stores GitHub PATs in `/run/ci-runners/pat.d` (`tmpfs`) and polls queued runs. It schedules slots, serves the Control API, and never runs repository code.
+- **`orchestrator` (`ci-runners`, `images/ci-runners/Dockerfile`, `alpine:3.24`, UID `65532`):** Stores GitHub PATs in `/run/ci-runners/pat.d` (`tmpfs`) and polls queued runs. It schedules slots, serves the Control API, triggers isolated cache prune helpers (`CI_ORCHESTRATOR_IMAGE`), and never runs repository code.
 - **`egress` (`ci-egress`, `images/ci-egress/Dockerfile`, `alpine:3.24`, UID `65532`):** Runs an IPv4-only HTTP/HTTPS proxy on `:3128` across per-pod `/29` bridges.
 - **`registry` (`registry:2`):** Runs a pull-through mirror for `https://registry-1.docker.io` (`ttl: 168h`) on port `5000` backed by `ci-registry-data`. `ci-egress` forwards `:5000` on each pod bridge to `registry`, and `orchestrator` enforces `CI_REGISTRY_CACHE_CAP_GB`.
 - **`ci-runner` (`images/ci-runner/Dockerfile`, `ubuntu:24.04`, UID `1001`):** Executes one queued job with a single-use JIT token. It exits with `AutoRemove=false` so `orchestrator` collects diagnostics before removal.
@@ -27,7 +27,7 @@
 Each runner pod starts with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ci-pod-init"]`.
 
 1. Validate `JITCONFIG` and `CI_RUNTIME_PROFILE` (`kata-dragonball`, `kata-vz`, or `sysbox`).
-2. Prepare the sparse ephemeral disk, read-only seed overlays, and cgroup v2 hierarchy for the active profile.
+2. Prepare the sparse ephemeral disk, `/mnt/cache` symlinks, and cgroup v2 hierarchy for the active profile.
 3. In `allowlist` mode, configure proxy settings in Docker, APT, sudoers, and `/home/runner/.docker/config.json`.
 4. In `allowlist` mode, start `dnsmasq` as an NXDOMAIN sinkhole on `127.0.0.1` and update `/etc/resolv.conf`.
 5. In `direct` mode, omit proxy settings, skip `dnsmasq`, and write `1.1.1.1` and `8.8.8.8` to `/etc/resolv.conf`.
@@ -39,9 +39,9 @@ Each runner pod starts with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/
 
 | Profile | OCI Runtime | Pod Preparation | Docker Security Flags |
 | --- | --- | --- | --- |
-| `kata-dragonball` | `io.containerd.kata-rs.v2` | Runs `PrepareKataFS`, sparse ext4 on `/mnt/ephemeral`, strict overlayfs on `/mnt/seed`, cgroup evacuation | `--cap-add=ALL`, unconfined seccomp/apparmor, loop cgroup rules, `net.ipv4.ip_forward=1` |
+| `kata-dragonball` | `io.containerd.kata-rs.v2` | Runs `PrepareKataFS`, sparse ext4 on `/mnt/ephemeral`, links `/mnt/cache` subdirectories, evacuates cgroups | `--cap-add=ALL`, unconfined seccomp/apparmor, loop cgroup rules, `net.ipv4.ip_forward=1` |
 | `kata-vz` | `io.containerd.kata.v2` | Runs `PrepareKataFS` and sparse ext4 inside a Lima `vz` Linux VM on Apple M3/M4 | Same Kata flags inside the Linux guest |
-| `sysbox` | `sysbox-runc` | Skips `PrepareKataFS` and loopback, creates `/mnt/ephemeral`, retries `userxattr` overlayfs or `cp -a` | Omits `--cap-add=ALL`, unconfined seccomp/apparmor, and device cgroup rules |
+| `sysbox` | `sysbox-runc` | Skips `PrepareKataFS` and loopback, creates `/mnt/ephemeral`, links `/mnt/cache` subdirectories | Omits `--cap-add=ALL`, unconfined seccomp/apparmor, and device cgroup rules |
 
 ## Dual Egress Modes and Firewall (`CI-RUNNERS-INPUT` + `DOCKER-USER`)
 
@@ -63,9 +63,15 @@ Each runner pod starts with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/
 2. **WAN-only forwarding:** `DOCKER-USER` allows `cidirect0` forwarding only through `DEFAULT_WAN_IF` or `DEFAULT_WAN_IF6` and drops all other interfaces.
 3. **Private and metadata drop:** `DOCKER-USER` drops non-routable IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `127.0.0.0/8`, `224.0.0.0/4`) CIDRs. It also drops IPv6 (`fc00::/7`, `fe80::/10`, `::1/128`, `ff00::/8`) CIDRs.
 
-## Read-Only Seed Overlays and One-Way `.git` Mirror
+## Shared Host Cache (`ci-runner-cache`) and One-Way `.git` Mirror
 
-- **Read-only tool seeds:** The `ci-runner-seed` volume mounts read-only at `/mnt/seed:ro`. `ci-pod-init` overlays tool directories onto `/mnt/ephemeral` so jobs cannot pollute shared seeds.
+- **Shared cache volume:** Each pod mounts `ci-runner-cache` read-write at `/mnt/cache`. Docker creates the named volume automatically on first pod start.
+- **Symlink initialization:** `ci-pod-init` creates `/mnt/cache/xdg` and `/mnt/cache/toolcache` and sets `1001:1001` ownership on those root directories. It links `/home/runner/.cache` to `/mnt/cache/xdg` and `/opt/hostedtoolcache` to `/mnt/cache/toolcache` for `kata-dragonball`, `kata-vz`, and `sysbox`.
+- **Standard environment variables:** `ci-pod-init` sets `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache` and `XDG_CACHE_HOME=/home/runner/.cache` without language-specific cache overrides. All other paths under `/home/runner` (`actions-runner`, `_work`, `.docker`, `.gitconfig`) stay ephemeral per pod.
+- **Isolated LRU pruner:** `orchestrator` never mounts `ci-runner-cache` directly. It runs `ci-runners cache-prune-helper` inside an isolated `--rm --network none` container using `CI_ORCHESTRATOR_IMAGE`.
+- **Prune triggers and policy:** `orchestrator` triggers pruning asynchronously with single-flight protection on startup, every `10` minutes, and after pod exit. When usage exceeds `cache_max_gb` (default `20`, minimum `1`), the pruner deletes oldest entries by `max(atime, mtime)` down to `<= 80%`.
+- **Protection and granularity:** The pruner never deletes files or directories accessed within the last `3600` seconds. It deletes `/mnt/cache/toolcache/<tool>/<version>` and `/mnt/cache/xdg/ms-playwright/<entry>` atomically by directory and prunes other `/mnt/cache/xdg/*` entries per file with stale empty-directory cleanup.
+- **Safe reset:** Remove the volume with `docker volume rm ci-runner-cache` when idle. The next runner pod recreates `/mnt/cache/xdg` and `/mnt/cache/toolcache` automatically.
 - **One-way `.git` mirror:** `LocalGitSeedManager` maintains bare mirrors under `~/.local/state/ci-runners/mirrors/` using `HardenedGitEnv` (`protocol.file.allow=never`, `http.followRedirects=false`, `core.hooksPath=/dev/null`). `ExportSeed` copies objects and refs into pod scratch storage without hooks or credentials, and pods never write back.
 
 ## Scheduler, Guardrails, Control API, and MCP
@@ -74,4 +80,4 @@ Each runner pod starts with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/
 - **Work stealing and drain mode:** Idle `big` slots claim queued `little` jobs after `steal_after_seconds`. When a `mega` job queues, `orchestrator` halts new launches and drains active pods before starting `mega`.
 - **Resource guardrails:** Spawning pauses whenever host `MemAvailable` falls below `memory_floor_mib` or load exceeds `max_load_avg`.
 - **Control API:** Serves `/v2/health`, `/v2/healthz`, `/v2/status`, `/v2/pause`, and `/v2/resume` over `/run/ci-runners/api.sock` (`0660`, group `ci-api`). It also listens on `127.0.0.1:47291` with a Bearer token from `api.token` and rejects `Origin` and `Sec-Fetch-*` headers.
-- **Status and MCP:** `GET /v2/status` and `ci-runners status --json` match `status.v2.schema.json` (`schema: 2`). `ci-runners mcp` exposes `ci_status`, `ci_doctor`, and `ci_job_logs` over stdio JSON-RPC 2.0.
+- **Status and MCP:** `GET /v2/status` and `ci-runners status --json` match `status.v2.schema.json` (`schema: 2`), including `cache_bytes` and `cache_max_bytes`. `ci-runners mcp` exposes `ci_status`, `ci_doctor`, and `ci_job_logs` over stdio JSON-RPC 2.0.

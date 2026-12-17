@@ -25,6 +25,8 @@ const (
 	DefaultRegistryPort = 5000
 	// DefaultRegistryCapInterval is the periodic interval for registry cache cap checks.
 	DefaultRegistryCapInterval = 10 * time.Minute
+	// DefaultHostCachePruneInterval is the periodic interval for host cache LRU pruning.
+	DefaultHostCachePruneInterval = 10 * time.Minute
 )
 
 // PodNetworkAllocation holds per-pod /29 network parameters passed to RunPodSpec.
@@ -53,6 +55,15 @@ type GitSeedManager interface {
 // RegistryCacheCapper enforces the pull-through registry cache size cap.
 type RegistryCacheCapper interface {
 	Enforce(ctx context.Context) error
+}
+
+// HostCachePruner manages asynchronous LRU pruning and byte metrics for ci-runner-cache.
+type HostCachePruner interface {
+	TriggerAsync(ctx context.Context)
+	WaitAsync()
+	CachedBytes() int64
+	MaxBytes() int64
+	SetMaxBytes(maxBytes int64)
 }
 
 // DockerPodNetworkManager adapts network.Manager to PodNetworkManager.

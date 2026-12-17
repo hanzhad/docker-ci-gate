@@ -11,7 +11,7 @@ import (
 	"syscall"
 )
 
-// PrepareRuntime prepares pod filesystems, seed overlays, and cgroups for the configured profile.
+// PrepareRuntime prepares pod filesystems, host cache links, and cgroups for the configured profile.
 var PrepareRuntime = defaultPrepareRuntime
 
 // EnsureEphemeralDir creates cfg.EphemeralDir without mounting an ext4 loopback image.
@@ -37,7 +37,7 @@ func defaultPrepareRuntime(_ context.Context, cfg PodConfig) error {
 		PrepareKataFS,
 		SetupEphemeralExt4,
 		EnsureEphemeralDir,
-		MountSeedOverlays,
+		SetupHostCache,
 		EvacuateCgroupsForProfile,
 	)
 }
@@ -47,7 +47,7 @@ func prepareRuntimeWith(
 	prepareKataFS func() error,
 	setupEphemeralExt4 func(PodConfig) error,
 	ensureEphemeralDir func(PodConfig) error,
-	mountSeedOverlays func(PodConfig) error,
+	setupHostCache func(PodConfig) error,
 	evacuateCgroups func(string) error,
 ) error {
 	if err := validateRuntimeProfile(cfg.RuntimeProfile); err != nil {
@@ -65,8 +65,8 @@ func prepareRuntimeWith(
 			return fmt.Errorf("setup ephemeral ext4: %w", err)
 		}
 	}
-	if err := mountSeedOverlays(cfg); err != nil {
-		return fmt.Errorf("mount seed overlays: %w", err)
+	if err := setupHostCache(cfg); err != nil {
+		return fmt.Errorf("setup host cache: %w", err)
 	}
 	if err := evacuateCgroups(cfg.RuntimeProfile); err != nil {
 		return fmt.Errorf("evacuate cgroups: %w", err)

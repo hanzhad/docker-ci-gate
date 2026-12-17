@@ -2,10 +2,14 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -118,6 +122,20 @@ func WithRegistryCacheCap(capper RegistryCacheCapper, interval time.Duration) Op
 	}
 }
 
+// WithHostCachePruner configures asynchronous LRU pruning for the shared host cache volume.
+func WithHostCachePruner(pruner HostCachePruner, interval time.Duration) Option {
+	return func(d *Daemon) {
+		if pruner != nil {
+			d.hostCache = pruner
+			if interval > 0 {
+				d.hostCachePruneInterval = interval
+			} else {
+				d.hostCachePruneInterval = DefaultHostCachePruneInterval
+			}
+		}
+	}
+}
+
 // WithDirectEgressChecker overrides the fail-closed cidirect0 readiness check.
 func WithDirectEgressChecker(fn func(context.Context) error) Option {
 	return func(d *Daemon) {
@@ -127,27 +145,49 @@ func WithDirectEgressChecker(fn func(context.Context) error) Option {
 	}
 }
 
+// WithConfigReload enables automatic SHA-256 config.yaml hot-reloading on each RunOnce tick.
+func WithConfigReload(path string) Option {
+	return func(d *Daemon) {
+		d.configPath = strings.TrimSpace(path)
+	}
+}
+
 // Daemon coordinates forge polling, pure scheduling, container lifecycle,
 // pause persistence, and StatusSnapshot publication.
 type Daemon struct {
-	cfg                  config.Config
-	forge                forge.Client
-	docker               DockerClient
-	tokens               auth.TokenProvider
-	planner              *scheduler.Planner
-	sysinfo              *SysInfoReader
-	now                  func() time.Time
-	logf                 func(string, ...any)
-	version              string
-	commit               string
-	runnerImage          string
-	runtimeProfile       config.RuntimeProfile
-	podNet               PodNetworkManager
-	gitSeed              GitSeedManager
-	registryCache        RegistryCacheCapper
-	registryCapInterval  time.Duration
-	lastRegistryCapCheck time.Time
-	directEgressCheck    func(context.Context) error
+	cfg                    config.Config
+	forge                  forge.Client
+	docker                 DockerClient
+	tokens                 auth.TokenProvider
+	planner                *scheduler.Planner
+	sysinfo                *SysInfoReader
+	now                    func() time.Time
+	logf                   func(string, ...any)
+	version                string
+	commit                 string
+	runnerImage            string
+	runtimeProfile         config.RuntimeProfile
+	podNet                 PodNetworkManager
+	gitSeed                GitSeedManager
+	registryCache          RegistryCacheCapper
+	registryCapInterval    time.Duration
+	lastRegistryCapCheck   time.Time
+	hostCache              HostCachePruner
+	hostCachePruneInterval time.Duration
+	lastHostCachePrune     time.Time
+	prevActivePods         map[string]bool
+	directEgressCheck      func(context.Context) error
+
+	configPath          string
+	lastConfigHash      [32]byte
+	hasConfigHash       bool
+	baselineFileCfg     config.Config
+	hasBaselineFileCfg  bool
+	lastFailedConfigErr string
+	failedConfigHash    [32]byte
+	hasFailedConfigHash bool
+	lastWarnStartupHash [32]byte
+	hasWarnStartupHash  bool
 
 	tickMu sync.Mutex
 	mu     sync.RWMutex
@@ -180,9 +220,10 @@ func NewDaemon(
 		logf:                func(string, ...any) {},
 		version:             "dev",
 		commit:              "unknown",
-		runnerImage:         DefaultRunnerImage,
-		runtimeProfile:      cfg.EffectiveRuntimeProfile(),
-		registryCapInterval: DefaultRegistryCapInterval,
+		runnerImage:            DefaultRunnerImage,
+		runtimeProfile:         cfg.EffectiveRuntimeProfile(),
+		registryCapInterval:    DefaultRegistryCapInterval,
+		hostCachePruneInterval: DefaultHostCachePruneInterval,
 		directEgressCheck: func(ctx context.Context) error {
 			return CheckDirectEgressReady(ctx, defaultCommandRunner)
 		},
@@ -192,6 +233,18 @@ func NewDaemon(
 	}
 	if d.sysinfo == nil {
 		d.sysinfo = NewSysInfoReader(cfg, d.logf)
+	}
+	if d.configPath != "" {
+		if data, readErr := os.ReadFile(d.configPath); readErr == nil {
+			sum := sha256.Sum256(data)
+			if parsed, parseErr := config.Parse(data); parseErr == nil {
+				parsed.Paths.ConfigFile = d.configPath
+				d.lastConfigHash = sum
+				d.hasConfigHash = true
+				d.baselineFileCfg = cloneConfig(parsed)
+				d.hasBaselineFileCfg = true
+			}
+		}
 	}
 
 	paused, err := readPauseFileExists(cfg.Paths.PauseFile)
@@ -295,6 +348,9 @@ func (d *Daemon) Snapshot() StatusSnapshot {
 
 // Run executes scheduling ticks until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
+	if d.hostCache != nil {
+		defer d.hostCache.WaitAsync()
+	}
 	if d.podNet != nil {
 		if err := d.podNet.Reconcile(ctx); err != nil {
 			d.logf("pod network reconcile warning: %v", err)
@@ -324,11 +380,14 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 	d.tickMu.Lock()
 	defer d.tickMu.Unlock()
 
+	d.maybeReloadConfig()
+	cfg := d.currentConfig()
+
 	now := d.now().UTC()
 	paused := d.Paused()
-	metrics := d.sysinfo.Read(d.cfg)
+	metrics := d.sysinfo.Read(cfg)
 
-	tickCfg := d.cfg
+	tickCfg := cfg
 	tickCfg.MemoryFloorMiB = metrics.MemoryFloorMB
 	tickCfg.MaxLoadAvg = metrics.LoadCeiling
 
@@ -367,6 +426,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			MemoryFloorMB:     metrics.MemoryFloorMB,
 			Load:              metrics.LoadAvg1m,
 			LoadCeiling:       metrics.LoadCeiling,
+			CacheBytes:        d.cachedHostBytes(),
+			CacheMaxBytes:     tickCfg.CacheMaxBytes(),
 			Waiting:           &waiting,
 			Repos:             make([]RepoStatus, 0),
 		}
@@ -378,11 +439,11 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		d.logf("docker cleanup exited pods warning: %v", cleanErr)
 	}
 
-	repoSnapshots := make(map[string]scheduler.RepoSnapshot, len(d.cfg.Repos))
-	repoStatuses := make([]RepoStatus, 0, len(d.cfg.Repos))
+	repoSnapshots := make(map[string]scheduler.RepoSnapshot, len(cfg.Repos))
+	repoStatuses := make([]RepoStatus, 0, len(cfg.Repos))
 	runMeta := make(map[int64]forge.WorkflowRun)
 
-	for _, repo := range d.cfg.Repos {
+	for _, repo := range cfg.Repos {
 		if err := d.forge.CheckPrivate(ctx, repo); err != nil {
 			d.logf("%s: private check failed: %v", repo, err)
 			repoSnapshots[repo] = scheduler.RepoSnapshot{PollOK: false}
@@ -504,7 +565,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			break
 		}
 
-		egressMode := d.cfg.EffectiveEgressMode(sp.Repo)
+		egressMode := cfg.EffectiveEgressMode(sp.Repo)
 		if egressMode == config.EgressModeDirect {
 			if checkErr := d.directEgressCheck(ctx); checkErr != nil {
 				d.planner.ClearIssued(sp.JobID)
@@ -655,6 +716,26 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		}
 	}
 
+	currentActivePods := make(map[string]bool, len(finalPods))
+	for _, pod := range finalPods {
+		if key := podTrackingKey(pod); key != "" {
+			currentActivePods[key] = true
+		}
+	}
+	podExited := false
+	for podName := range d.prevActivePods {
+		if !currentActivePods[podName] {
+			podExited = true
+			break
+		}
+	}
+	d.prevActivePods = currentActivePods
+
+	if d.hostCache != nil && (d.lastHostCachePrune.IsZero() || now.Sub(d.lastHostCachePrune) >= d.hostCachePruneInterval || podExited) {
+		d.lastHostCachePrune = now
+		d.hostCache.TriggerAsync(ctx)
+	}
+
 	usedSlots := make(map[config.SlotClass]int, 3)
 	podStatuses := make([]PodStatus, 0, len(finalPods))
 	for _, pod := range finalPods {
@@ -736,6 +817,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		MemoryFloorMB:     metrics.MemoryFloorMB,
 		Load:              metrics.LoadAvg1m,
 		LoadCeiling:       metrics.LoadCeiling,
+		CacheBytes:        d.cachedHostBytes(),
+		CacheMaxBytes:     tickCfg.CacheMaxBytes(),
 		Waiting:           waitingPtr,
 		Repos:             repoStatuses,
 	}
@@ -747,11 +830,15 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 // NextPollInterval chooses between IdlePollIntervalSeconds and PollIntervalSeconds,
 // clamped by the earliest circuit-breaker reset when all configured owners are open.
 func (d *Daemon) NextPollInterval(activePodsCount, localQueuedCount int, now time.Time) time.Duration {
+	d.mu.RLock()
 	idleSec := d.cfg.IdlePollIntervalSeconds
+	activeSec := d.cfg.PollIntervalSeconds
+	repos := slices.Clone(d.cfg.Repos)
+	d.mu.RUnlock()
+
 	if idleSec <= 0 {
 		idleSec = 30
 	}
-	activeSec := d.cfg.PollIntervalSeconds
 	if activeSec <= 0 {
 		activeSec = 20
 	}
@@ -761,7 +848,7 @@ func (d *Daemon) NextPollInterval(activePodsCount, localQueuedCount int, now tim
 		interval = time.Duration(idleSec) * time.Second
 	}
 
-	owners := configuredOwners(d.cfg.Repos)
+	owners := configuredOwners(repos)
 	if len(owners) == 0 {
 		return interval
 	}
@@ -794,6 +881,172 @@ func (d *Daemon) NextPollInterval(activePodsCount, localQueuedCount int, now tim
 		}
 	}
 	return interval
+}
+
+func (d *Daemon) currentConfig() config.Config {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return cloneConfig(d.cfg)
+}
+
+func (d *Daemon) maybeReloadConfig() {
+	if d.configPath == "" {
+		return
+	}
+
+	data, err := os.ReadFile(d.configPath)
+	if err != nil {
+		errMsg := err.Error()
+		if d.lastFailedConfigErr != errMsg {
+			d.logf("config reload failed (keeping active config): read %s: %v", d.configPath, err)
+			d.lastFailedConfigErr = errMsg
+		}
+		d.hasFailedConfigHash = false
+		d.failedConfigHash = [32]byte{}
+		return
+	}
+
+	sum := sha256.Sum256(data)
+	if d.hasConfigHash && sum == d.lastConfigHash {
+		d.lastFailedConfigErr = ""
+		d.hasFailedConfigHash = false
+		d.failedConfigHash = [32]byte{}
+		return
+	}
+
+	newCfg, err := config.Parse(data)
+	if err != nil {
+		if !d.hasFailedConfigHash || sum != d.failedConfigHash {
+			d.logf("config reload failed (keeping active config): %v", err)
+			d.hasFailedConfigHash = true
+			d.failedConfigHash = sum
+		}
+		d.lastFailedConfigErr = ""
+		return
+	}
+	newCfg.Paths.ConfigFile = d.configPath
+
+	if !d.hasBaselineFileCfg {
+		d.baselineFileCfg = cloneConfig(newCfg)
+		d.hasBaselineFileCfg = true
+	} else if changedStartup := startupBoundChanges(d.baselineFileCfg, newCfg); len(changedStartup) > 0 {
+		if !d.hasWarnStartupHash || sum != d.lastWarnStartupHash {
+			d.logf("config reload warning: startup-bound fields (%s) require orchestrator restart; keeping active startup values",
+				strings.Join(changedStartup, ", "))
+			d.hasWarnStartupHash = true
+			d.lastWarnStartupHash = sum
+		}
+	} else {
+		d.hasWarnStartupHash = false
+		d.lastWarnStartupHash = [32]byte{}
+	}
+
+	d.mu.Lock()
+	prevCfg := d.cfg
+	mergedCfg := mergeReloadedConfig(prevCfg, newCfg)
+	changedRuntime := !runtimeConfigEqual(prevCfg, mergedCfg)
+	d.cfg = mergedCfg
+	d.mu.Unlock()
+
+	if d.hostCache != nil {
+		d.hostCache.SetMaxBytes(mergedCfg.CacheMaxBytes())
+	}
+
+	wasHasConfigHash := d.hasConfigHash
+	d.lastConfigHash = sum
+	d.hasConfigHash = true
+	d.lastFailedConfigErr = ""
+	d.hasFailedConfigHash = false
+	d.failedConfigHash = [32]byte{}
+
+	if wasHasConfigHash || changedRuntime {
+		d.logf("reloaded config from %s", d.configPath)
+	}
+}
+
+func cloneConfig(cfg config.Config) config.Config {
+	out := cfg
+	if cfg.RepoEgressModes != nil {
+		out.RepoEgressModes = maps.Clone(cfg.RepoEgressModes)
+	}
+	if cfg.Repos != nil {
+		out.Repos = slices.Clone(cfg.Repos)
+	}
+	if cfg.LabelAliases != nil {
+		out.LabelAliases = maps.Clone(cfg.LabelAliases)
+	}
+	return out
+}
+
+func mergeReloadedConfig(base, reloaded config.Config) config.Config {
+	out := cloneConfig(base)
+	out.HostTag = reloaded.HostTag
+	out.EgressMode = reloaded.EgressMode
+	out.RepoEgressModes = maps.Clone(reloaded.RepoEgressModes)
+	out.CacheMaxGB = reloaded.CacheMaxGB
+	out.Repos = slices.Clone(reloaded.Repos)
+	out.Slots = reloaded.Slots
+	out.LabelAliases = maps.Clone(reloaded.LabelAliases)
+	out.MemoryFloorMiB = reloaded.MemoryFloorMiB
+	out.MaxLoadAvg = reloaded.MaxLoadAvg
+	out.PollIntervalSeconds = reloaded.PollIntervalSeconds
+	out.IdlePollIntervalSeconds = reloaded.IdlePollIntervalSeconds
+	out.BootGraceSeconds = reloaded.BootGraceSeconds
+	out.ClaimDelaySeconds = reloaded.ClaimDelaySeconds
+	out.ColdQuietTicks = reloaded.ColdQuietTicks
+	out.MegaDrainWarnSeconds = reloaded.MegaDrainWarnSeconds
+	out.MaxBusySeconds = reloaded.MaxBusySeconds
+	return out
+}
+
+func startupBoundChanges(baseline, candidate config.Config) []string {
+	var changed []string
+	if baseline.RuntimeProfile != candidate.RuntimeProfile {
+		changed = append(changed, "runtime_profile")
+	}
+	if baseline.ControlAddr != candidate.ControlAddr {
+		changed = append(changed, "control_addr")
+	}
+	if baseline.ControlSocket != candidate.ControlSocket {
+		changed = append(changed, "control_socket")
+	}
+	if !reflect.DeepEqual(baseline.Paths, candidate.Paths) {
+		changed = append(changed, "paths")
+	}
+	return changed
+}
+
+func runtimeConfigEqual(a, b config.Config) bool {
+	return a.HostTag == b.HostTag &&
+		a.EgressMode == b.EgressMode &&
+		maps.Equal(a.RepoEgressModes, b.RepoEgressModes) &&
+		a.CacheMaxGB == b.CacheMaxGB &&
+		slices.Equal(a.Repos, b.Repos) &&
+		a.Slots == b.Slots &&
+		maps.Equal(a.LabelAliases, b.LabelAliases) &&
+		a.MemoryFloorMiB == b.MemoryFloorMiB &&
+		a.MaxLoadAvg == b.MaxLoadAvg &&
+		a.PollIntervalSeconds == b.PollIntervalSeconds &&
+		a.IdlePollIntervalSeconds == b.IdlePollIntervalSeconds &&
+		a.BootGraceSeconds == b.BootGraceSeconds &&
+		a.ClaimDelaySeconds == b.ClaimDelaySeconds &&
+		a.ColdQuietTicks == b.ColdQuietTicks &&
+		a.MegaDrainWarnSeconds == b.MegaDrainWarnSeconds &&
+		a.MaxBusySeconds == b.MaxBusySeconds
+}
+
+func (d *Daemon) cachedHostBytes() int64 {
+	if d.hostCache == nil {
+		return 0
+	}
+	return d.hostCache.CachedBytes()
+}
+
+func podTrackingKey(pod scheduler.PodState) string {
+	if pod.Name != "" {
+		return pod.Name
+	}
+	return pod.RunnerName
 }
 
 func (d *Daemon) setSnapshot(snap StatusSnapshot) {

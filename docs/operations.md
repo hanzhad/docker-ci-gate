@@ -103,6 +103,7 @@ repo_egress_modes:
 repos:
   - acme/demo
   - acme/e2e-app
+cache_max_gb: 20
 memory_floor_mib: 2048
 max_load_avg: 8
 slots:
@@ -122,7 +123,16 @@ slots:
 > [!WARNING]
 > Run `sudo ci-runners setup --install-firewall` (which installs `ci-runners-firewall.service` and creates the `cidirect0` Docker network) before enabling `egress_mode: direct`.
 
-`config.yaml` defaults `runtime_profile` to `kata-dragonball`, while `ci-runners setup` and `ci-runners doctor` auto-select `kata-vz` or `sysbox` on macOS. Spawning pauses when available RAM drops below `memory_floor_mib` or load exceeds `max_load_avg`. Idle `big` slots steal queued `little` jobs after `steal_after_seconds`, and `mega` jobs drain active pods first.
+`config.yaml` defaults `runtime_profile` to `kata-dragonball`, while `ci-runners setup` and `ci-runners doctor` auto-select `kata-vz` or `sysbox` on macOS. `cache_max_gb` defaults to `20` GiB and rejects values `< 1`. Spawning pauses when available RAM drops below `memory_floor_mib` or load exceeds `max_load_avg`. Idle `big` slots steal queued `little` jobs after `steal_after_seconds`, and `mega` jobs drain active pods first.
+
+### Automatic Configuration Hot-Reload
+
+`orchestrator` checks `config.yaml` by SHA-256 hash on every poll tick and reloads changes without a container restart. `docker-compose.yml` mounts the parent directory (`${CI_RUNNERS_CONFIG_DIR:-./config}:/etc/ci-runners:ro`) so atomic editor saves propagate immediately. Keeping the container running preserves RAM-only GitHub PATs in `/run/ci-runners/pat.d` (`tmpfs`).
+
+- **Live-reloaded fields:** `host_tag`, `egress_mode`, `repo_egress_modes`, `cache_max_gb`, `repos`, `slots`, `label_aliases`, `memory_floor_mib`, `max_load_avg`, `poll_interval_seconds`, `idle_poll_interval_seconds`, `boot_grace_seconds`, `claim_delay_seconds`, `cold_quiet_ticks`, `mega_drain_warn_seconds`, and `max_busy_seconds`.
+- **Startup-bound fields (require restart):** `runtime_profile`, `control_addr`, `control_socket`, and `paths`. `orchestrator` logs a warning and keeps the startup values when these fields change on disk.
+- **Invalid-config retention:** If `config.yaml` fails read, YAML parse, or validation, `orchestrator` logs the error and retains the last valid config.
+- **Active pod safety:** Reloads never stop or kill running runner pods; new scheduling, polling, status, and cache-pruning ticks use the reloaded values.
 
 ### Binary Release Installation
 
@@ -182,7 +192,17 @@ export CI_RUNNER_IMAGE="ci-runner:local"
 docker compose up -d --build
 ```
 
-`docker-compose.yml` mounts `/run/ci-runners` as `tmpfs`, binds `127.0.0.1:47291`, and starts `orchestrator`, `egress`, and `registry`. Set `CI_RUNNERS_SOCKET` to override the socket path or `CI_REGISTRY_CACHE_CAP_GB` to cap registry disk usage.
+`docker-compose.yml` mounts `/run/ci-runners` as `tmpfs`, binds `127.0.0.1:47291`, and starts `orchestrator`, `egress`, and `registry`. Set `CI_RUNNERS_SOCKET` to override the socket path or `CI_REGISTRY_CACHE_CAP_GB` to cap registry disk usage. Set `CI_ORCHESTRATOR_IMAGE` to override the helper image used for isolated `ci-runner-cache` pruning.
+
+### Host Cache (`ci-runner-cache`) and Safe Reset
+
+Each runner pod mounts the shared `ci-runner-cache` Docker volume at `/mnt/cache` without manual volume creation. `ci-pod-init` links `/home/runner/.cache` to `/mnt/cache/xdg` and `/opt/hostedtoolcache` to `/mnt/cache/toolcache`, keeping `AGENT_TOOLSDIRECTORY` and `XDG_CACHE_HOME` active without per-language cache overrides.
+
+1. Set `cache_max_gb` in `config.yaml` (default `20`, minimum `1`) to control the host cache ceiling.
+2. Inspect `cache_bytes` and `cache_max_bytes` in `ci-runners status` or `ci-runners status --json`.
+3. Run `ci-runners pause` and wait for active pods to finish before resetting the cache.
+4. Run `docker volume rm ci-runner-cache` to delete all cached data safely.
+5. Run `ci-runners resume` so the next runner pod recreates `/mnt/cache/xdg` and `/mnt/cache/toolcache` automatically.
 
 ## 3. Token Permissions and RAM-Only Unlock
 
@@ -220,7 +240,7 @@ Run these commands to verify readiness, control reachability, and active pods:
 
 - `ci-runners setup [--profile <profile>] [--config <path>]`: checks host prerequisites for the selected profile.
 - `ci-runners doctor [--profile <profile>] [--config <path>]`: checks host readiness, validates `config.yaml`, and probes `/v2/health`.
-- `ci-runners status [--json]`: prints lock state, pause state, `little`/`big`/`mega` usage, pods, queue, and rate limits (`status.v2.schema.json`).
+- `ci-runners status [--json]`: prints lock state, pause state, `little`/`big`/`mega` usage, pods, queue, `cache_bytes`, `cache_max_bytes`, and rate limits (`status.v2.schema.json`).
 - `ci-runners pause` / `ci-runners resume`: pauses or resumes new pod launches without killing active jobs.
 - `docker compose logs -f orchestrator`: streams polling, scheduling, and pod lifecycle logs.
 
