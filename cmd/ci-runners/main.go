@@ -259,7 +259,10 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		HelperImage: helperImage,
 		Logf:        logf,
 	})
-	opts = append(opts, daemon.WithHostCachePruner(cacheMgr, daemon.DefaultHostCachePruneInterval))
+	opts = append(opts,
+		daemon.WithHostCachePruner(cacheMgr, daemon.DefaultHostCachePruneInterval),
+		daemon.WithConfigReload(cfg.Paths.ConfigFile),
+	)
 	if regCacheDir := strings.TrimSpace(os.Getenv("CI_REGISTRY_CACHE_DIR")); regCacheDir != "" {
 		capBytes := int64(registry.DefaultCacheCapGB) << 30
 		if rawGB := strings.TrimSpace(os.Getenv("CI_REGISTRY_CACHE_CAP_GB")); rawGB != "" {

@@ -63,6 +63,7 @@ type HostCachePruner interface {
 	WaitAsync()
 	CachedBytes() int64
 	MaxBytes() int64
+	SetMaxBytes(maxBytes int64)
 }
 
 // DockerPodNetworkManager adapts network.Manager to PodNetworkManager.

@@ -1677,3 +1677,411 @@ func TestDaemonHostTagArchRoutingAndClaimDelay(t *testing.T) {
 		t.Fatalf("snap2.Waiting = %v, want nil", *snap2.Waiting)
 	}
 }
+
+func writeTestConfigAtomically(t *testing.T, path, content string) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile(%s): %v", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatalf("Rename(%s -> %s): %v", tmp, path, err)
+	}
+}
+
+func TestDaemonHotReloadSafeFieldsAndActivePodsPreserved(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	initialYAML := `host_tag: host-a
+egress_mode: allowlist
+cache_max_gb: 20
+repos:
+  - org/app
+memory_floor_mib: 2048
+max_load_avg: 8
+poll_interval_seconds: 20
+idle_poll_interval_seconds: 30
+boot_grace_seconds: 90
+claim_delay_seconds: 0
+cold_quiet_ticks: 2
+mega_drain_warn_seconds: 1800
+max_busy_seconds: 2700
+slots:
+  little:
+    count: 1
+    cpus: 2
+    memory_mib: 2048
+    max_busy_seconds: 600
+  big:
+    count: 2
+    cpus: 4
+    memory_mib: 4096
+    max_busy_seconds: 900
+    steal_after_seconds: 30
+`
+	writeTestConfigAtomically(t, cfgPath, initialYAML)
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	// Simulate CLI --addr override without changing config.yaml.
+	cfg.ControlAddr = "0.0.0.0:47291"
+	cfg.Paths.PauseFile = filepath.Join(dir, "paused")
+	cfg.Paths.MachineLimitsDir = filepath.Join(dir, "missing-limits")
+
+	t0 := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	fg := newFakeForge()
+	fg.runners["org/app"] = []forge.Runner{{ID: 1, Name: "host-a-org-app-11111111", Busy: true}}
+	dk := &fakeDocker{
+		pods: []scheduler.PodState{
+			{
+				Name:       "host-a-org-app-11111111",
+				RunnerName: "host-a-org-app-11111111",
+				Repo:       "org/app",
+				JobID:      101,
+				SlotClass:  config.SlotLittle,
+				JobClass:   config.SlotLittle,
+				CreatedAt:  t0,
+			},
+		},
+	}
+	pruner := &fakeHostCachePruner{maxBytes: cfg.CacheMaxBytes()}
+	var logMu sync.Mutex
+	var logs []string
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+
+	d, err := NewDaemon(
+		cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+		WithClock(func() time.Time { return t0 }),
+		WithLogger(logf),
+		WithHostCachePruner(pruner, 10*time.Minute),
+		WithConfigReload(cfgPath),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+
+	// Tick 1: unchanged file must not log reload or startup-bound warnings.
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 1 RunOnce: %v", err)
+	}
+	if snap := d.Snapshot(); snap.CacheMaxBytes != int64(20)<<30 {
+		t.Fatalf("tick 1 CacheMaxBytes = %d, want %d", snap.CacheMaxBytes, int64(20)<<30)
+	}
+	if pruner.MaxBytes() != int64(20)<<30 {
+		t.Fatalf("tick 1 pruner.MaxBytes = %d, want %d", pruner.MaxBytes(), int64(20)<<30)
+	}
+	logMu.Lock()
+	if len(logs) != 0 {
+		logMu.Unlock()
+		t.Fatalf("expected 0 logs on unchanged tick 1, got %v", logs)
+	}
+	logMu.Unlock()
+
+	// Update safe runtime fields atomically, removing org/app and reducing little slots to 0.
+	updatedYAML := `host_tag: host-b
+egress_mode: direct
+repo_egress_modes:
+  org/newapp: allowlist
+cache_max_gb: 35
+repos:
+  - org/newapp
+label_aliases:
+  fast: big
+memory_floor_mib: 1024
+max_load_avg: 12
+poll_interval_seconds: 10
+idle_poll_interval_seconds: 45
+boot_grace_seconds: 120
+claim_delay_seconds: 0
+cold_quiet_ticks: 4
+mega_drain_warn_seconds: 900
+max_busy_seconds: 3600
+slots:
+  little:
+    count: 0
+    cpus: 2
+    memory_mib: 2048
+    max_busy_seconds: 600
+  big:
+    count: 1
+    cpus: 8
+    memory_mib: 12288
+    max_busy_seconds: 900
+    steal_after_seconds: 30
+`
+	writeTestConfigAtomically(t, cfgPath, updatedYAML)
+
+	fg.runs["org/newapp"] = []forge.WorkflowRun{{ID: 20, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: t0}}
+	fg.jobs[20] = []forge.WorkflowJob{{
+		ID: 201, RunID: 20, Repo: "org/newapp", Name: "build", Status: "queued",
+		Labels: []string{"self-hosted", "fast"}, CreatedAt: t0,
+	}}
+
+	wait, err := d.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("tick 2 RunOnce: %v", err)
+	}
+	if wait != 10*time.Second {
+		t.Fatalf("tick 2 wait = %v, want 10s from reloaded poll_interval_seconds", wait)
+	}
+	if idle := d.NextPollInterval(0, 0, t0); idle != 45*time.Second {
+		t.Fatalf("reloaded idle poll = %v, want 45s", idle)
+	}
+
+	// Active pod on removed org/app must NOT be stopped or force-removed.
+	if len(dk.stopCalls) != 0 || len(dk.forceCalls) != 0 {
+		t.Fatalf("active pod must not be stopped/killed on reload: stop=%v force=%v", dk.stopCalls, dk.forceCalls)
+	}
+
+	// New job on org/newapp should spawn using reloaded alias, resources, and repo_egress_modes.
+	if len(dk.runCalls) != 1 {
+		t.Fatalf("expected 1 RunPod call for org/newapp, got %d", len(dk.runCalls))
+	}
+	sp := dk.runCalls[0]
+	if sp.Repo != "org/newapp" || sp.SlotClass != config.SlotBig || sp.CPUs != 8 || sp.MemoryMiB != 12288 || sp.EgressMode != config.EgressModeAllowlist {
+		t.Fatalf("unexpected spawned pod spec after reload: %+v", sp)
+	}
+
+	// Cache limit, guardrails, and CLI startup override preservation.
+	if pruner.MaxBytes() != int64(35)<<30 {
+		t.Fatalf("pruner.MaxBytes = %d, want %d", pruner.MaxBytes(), int64(35)<<30)
+	}
+	snap := d.Snapshot()
+	if snap.CacheMaxBytes != int64(35)<<30 || snap.MemoryFloorMB != 1024 || snap.LoadCeiling != 12 {
+		t.Fatalf("unexpected snapshot after reload: cacheMax=%d memFloor=%d loadCeiling=%v",
+			snap.CacheMaxBytes, snap.MemoryFloorMB, snap.LoadCeiling)
+	}
+	reloadedCfg := d.currentConfig()
+	if reloadedCfg.ControlAddr != "0.0.0.0:47291" {
+		t.Fatalf("ControlAddr = %q, want preserved CLI override 0.0.0.0:47291", reloadedCfg.ControlAddr)
+	}
+
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "reloaded config from "+cfgPath) {
+		t.Fatalf("expected reload log, got %v", logs)
+	}
+	if strings.Contains(joined, "startup-bound") {
+		t.Fatalf("unexpected startup-bound warning on CLI override: %v", logs)
+	}
+}
+
+func TestDaemonHotReloadStartupBoundFieldsPreservedAndWarnOnce(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	v1 := "runtime_profile: kata-dragonball\ncontrol_addr: 127.0.0.1:47291\ncontrol_socket: /run/ci-runners/api.sock\nrepos:\n  - org/app\n"
+	writeTestConfigAtomically(t, cfgPath, v1)
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	cfg.Paths.PauseFile = filepath.Join(dir, "paused")
+
+	var logs []string
+	d, err := NewDaemon(
+		cfg, newFakeForge(), &fakeDocker{}, fakeTokens{},
+		WithLogger(func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}),
+		WithConfigReload(cfgPath),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+
+	v2 := "runtime_profile: sysbox\ncontrol_addr: 127.0.0.1:49999\ncontrol_socket: /tmp/other.sock\ncache_max_gb: 25\npaths:\n  state_dir: /tmp/other-state\nrepos:\n  - org/app\n"
+	writeTestConfigAtomically(t, cfgPath, v2)
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 1 RunOnce: %v", err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 2 RunOnce: %v", err)
+	}
+
+	gotCfg := d.currentConfig()
+	if gotCfg.RuntimeProfile != config.RuntimeKataDragonball || gotCfg.ControlAddr != "127.0.0.1:47291" || gotCfg.ControlSocket != "/run/ci-runners/api.sock" {
+		t.Fatalf("startup-bound fields were overwritten: %+v", gotCfg)
+	}
+	if gotCfg.CacheMaxGB != 25 {
+		t.Fatalf("safe field CacheMaxGB = %d, want 25", gotCfg.CacheMaxGB)
+	}
+
+	warnCount := 0
+	for _, entry := range logs {
+		if strings.Contains(entry, "startup-bound") {
+			warnCount++
+			for _, field := range []string{"runtime_profile", "control_addr", "control_socket", "paths"} {
+				if !strings.Contains(entry, field) {
+					t.Fatalf("startup-bound warning missing %q: %q", field, entry)
+				}
+			}
+		}
+	}
+	if warnCount != 1 {
+		t.Fatalf("expected 1 deduplicated startup-bound warning, got %d (%v)", warnCount, logs)
+	}
+}
+
+func TestDaemonHotReloadInvalidConfigRetentionAndCycleLogging(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	v1 := "cache_max_gb: 20\nrepos:\n  - org/app\n"
+	writeTestConfigAtomically(t, cfgPath, v1)
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	cfg.Paths.PauseFile = filepath.Join(dir, "paused")
+
+	t0 := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	fg := newFakeForge()
+	fg.runners["org/app"] = []forge.Runner{{ID: 1, Name: "box-org-app-11111111", Busy: true}}
+	dk := &fakeDocker{
+		pods: []scheduler.PodState{{
+			Name: "box-org-app-11111111", RunnerName: "box-org-app-11111111",
+			Repo: "org/app", JobID: 101, SlotClass: config.SlotLittle, JobClass: config.SlotLittle, CreatedAt: t0,
+		}},
+	}
+	pruner := &fakeHostCachePruner{maxBytes: cfg.CacheMaxBytes()}
+	var logs []string
+
+	d, err := NewDaemon(
+		cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+		WithClock(func() time.Time { return t0 }),
+		WithLogger(func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}),
+		WithHostCachePruner(pruner, 10*time.Minute),
+		WithConfigReload(cfgPath),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 1 (V1) RunOnce: %v", err)
+	}
+
+	// 1. Invalid YAML -> logs once across two ticks and keeps V1 active.
+	writeTestConfigAtomically(t, cfgPath, "repos: [unclosed\n")
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("invalid yaml tick 1: %v", err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("invalid yaml tick 2: %v", err)
+	}
+
+	// 2. Validation error (cache_max_gb: 0) -> logs once across two ticks and keeps V1 active.
+	vBad := "cache_max_gb: 0\nrepos:\n  - org/other\n"
+	writeTestConfigAtomically(t, cfgPath, vBad)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("validation error tick 1: %v", err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("validation error tick 2: %v", err)
+	}
+
+	// 3. Missing/unreadable file -> logs once across two ticks and keeps V1 active.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatalf("Remove(%s): %v", cfgPath, err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("missing file tick 1: %v", err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("missing file tick 2: %v", err)
+	}
+
+	// Active config and running pods must remain untouched throughout.
+	if got := d.currentConfig(); got.CacheMaxGB != 20 || !slices.Equal(got.Repos, []string{"org/app"}) {
+		t.Fatalf("active config changed during errors: %+v", got)
+	}
+	if pruner.MaxBytes() != int64(20)<<30 || d.Snapshot().CacheMaxBytes != int64(20)<<30 {
+		t.Fatalf("cache max changed during errors: pruner=%d snap=%d", pruner.MaxBytes(), d.Snapshot().CacheMaxBytes)
+	}
+	if len(dk.stopCalls) != 0 || len(dk.forceCalls) != 0 {
+		t.Fatalf("running pods unexpectedly stopped during invalid config: stop=%v force=%v", dk.stopCalls, dk.forceCalls)
+	}
+
+	// 4. V1 -> V_bad -> V1 -> V_bad must log the second V_bad failure too.
+	writeTestConfigAtomically(t, cfgPath, v1)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("restore V1 RunOnce: %v", err)
+	}
+	writeTestConfigAtomically(t, cfgPath, vBad)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("second V_bad RunOnce: %v", err)
+	}
+
+	failLogs := 0
+	vBadLogs := 0
+	for _, entry := range logs {
+		if strings.Contains(entry, "config reload failed") {
+			failLogs++
+		}
+		if strings.Contains(entry, "cache_max_gb must be >= 1") {
+			vBadLogs++
+		}
+	}
+	if failLogs != 4 {
+		t.Fatalf("expected 4 deduplicated reload failure logs (yaml, vBad1, missing, vBad2), got %d: %v", failLogs, logs)
+	}
+	if vBadLogs != 2 {
+		t.Fatalf("expected 2 V_bad validation logs across V1 -> V_bad -> V1 -> V_bad, got %d: %v", vBadLogs, logs)
+	}
+}
+
+func TestDaemonHotReloadConcurrentNextPollIntervalRace(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	writeTestConfigAtomically(t, cfgPath, "poll_interval_seconds: 15\nidle_poll_interval_seconds: 30\nrepos:\n  - org/app\n")
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	cfg.Paths.PauseFile = filepath.Join(dir, "paused")
+
+	d, err := NewDaemon(
+		cfg, newFakeForge(), &fakeDocker{}, fakeTokens{},
+		WithConfigReload(cfgPath),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if i%2 == 0 {
+				writeTestConfigAtomically(t, cfgPath, fmt.Sprintf("poll_interval_seconds: %d\nidle_poll_interval_seconds: %d\nrepos:\n  - org/app\n", 10+i, 20+i))
+			} else {
+				writeTestConfigAtomically(t, cfgPath, "repos: [bad\n")
+			}
+			_, _ = d.RunOnce(context.Background())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		now := time.Now().UTC()
+		for i := 0; i < 50; i++ {
+			_ = d.NextPollInterval(i%2, 0, now)
+			_ = d.Snapshot()
+			_ = d.Pause()
+			_ = d.Resume()
+		}
+	}()
+	wg.Wait()
+}

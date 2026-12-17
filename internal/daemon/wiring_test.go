@@ -713,6 +713,15 @@ func (f *fakeHostCachePruner) MaxBytes() int64 {
 	return f.maxBytes
 }
 
+func (f *fakeHostCachePruner) SetMaxBytes(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	f.mu.Lock()
+	f.maxBytes = maxBytes
+	f.mu.Unlock()
+}
+
 func (f *fakeHostCachePruner) counts() (triggers, waits int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
