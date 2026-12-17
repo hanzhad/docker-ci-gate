@@ -5,7 +5,6 @@ package podinit
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -186,96 +185,88 @@ func SetupEphemeralExt4(cfg PodConfig) error {
 	return nil
 }
 
-// MountSeedOverlays mounts /mnt/seed:ro subdirectories onto /opt/hostedtoolcache and
-// /opt/ms-playwright via overlayfs with writable upperdirs on /mnt/ephemeral.
-func MountSeedOverlays(cfg PodConfig) error {
-	return mountSeedOverlaysWith(cfg, syscall.Mount, func(name string, args ...string) ([]byte, error) {
-		return exec.Command(name, args...).CombinedOutput()
-	}, os.Chown)
+// SetupHostCache creates /mnt/cache/xdg and /mnt/cache/toolcache, sets runner
+// ownership on root cache directories, and links ~/.cache and /opt/hostedtoolcache.
+func SetupHostCache(cfg PodConfig) error {
+	return setupHostCacheWith(cfg, os.Chown)
 }
 
-func chownDirs(root string, uid, gid int, chownFn func(string, int, int) error) error {
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			return nil
-		}
-		if err := chownFn(path, uid, gid); err != nil {
-			return fmt.Errorf("chown %s: %w", path, err)
-		}
-		return nil
-	})
+func resolveHostCachePaths(cfg PodConfig) (cacheDir, toolcacheDir, runnerHome string) {
+	cacheDir = cfg.CacheDir
+	if cacheDir == "" {
+		cacheDir = DefaultCacheDir
+	}
+	toolcacheDir = cfg.ToolcacheDir
+	if toolcacheDir == "" {
+		toolcacheDir = DefaultToolcacheDir
+	}
+	runnerHome = cfg.RunnerHome
+	if runnerHome == "" {
+		runnerHome = DefaultRunnerHome
+	}
+	return cacheDir, toolcacheDir, runnerHome
 }
 
-func mountSeedOverlaysWith(
-	cfg PodConfig,
-	mountFn func(source, target, fstype string, flags uintptr, data string) error,
-	runCmd func(name string, args ...string) ([]byte, error),
-	chownFn func(string, int, int) error,
+func setupHostCacheWith(cfg PodConfig, chownFn func(string, int, int) error) error {
+	cacheDir, toolcacheDir, runnerHome := resolveHostCachePaths(cfg)
+
+	xdgTarget := filepath.Join(cacheDir, "xdg")
+	toolcacheTarget := filepath.Join(cacheDir, "toolcache")
+	for _, dir := range []string{xdgTarget, toolcacheTarget} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", dir, err)
+		}
+	}
+	for _, dir := range []string{cacheDir, xdgTarget, toolcacheTarget} {
+		if err := chownFn(dir, cfg.RunnerUID, cfg.RunnerGID); err != nil {
+			return fmt.Errorf("chown %s: %w", dir, err)
+		}
+	}
+
+	if err := ensureSymlink(xdgTarget, filepath.Join(runnerHome, ".cache"), cfg.RunnerUID, cfg.RunnerGID); err != nil {
+		return err
+	}
+	if err := ensureSymlink(toolcacheTarget, toolcacheDir, cfg.RunnerUID, cfg.RunnerGID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureSymlink(target, linkPath string, uid, gid int) error {
+	return ensureSymlinkWith(target, linkPath, uid, gid, os.Lstat, os.Readlink, os.RemoveAll, os.Symlink, os.Lchown)
+}
+
+func ensureSymlinkWith(
+	target, linkPath string,
+	uid, gid int,
+	lstatFn func(string) (os.FileInfo, error),
+	readlinkFn func(string) (string, error),
+	removeAllFn func(string) error,
+	symlinkFn func(string, string) error,
+	lchownFn func(string, int, int) error,
 ) error {
-	overlays := []struct {
-		name  string
-		lower string
-		mount string
-	}{
-		{"toolcache", filepath.Join(cfg.SeedDir, "toolcache"), cfg.ToolcacheDir},
-		{"playwright", filepath.Join(cfg.SeedDir, "ms-playwright"), cfg.PlaywrightDir},
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir parent %s: %w", filepath.Dir(linkPath), err)
 	}
-	for _, ov := range overlays {
-		if _, err := os.Stat(ov.lower); err != nil {
-			if err := os.MkdirAll(ov.mount, 0o755); err != nil {
-				return fmt.Errorf("mkdir %s: %w", ov.mount, err)
-			}
-			if err := chownDirs(ov.mount, cfg.RunnerUID, cfg.RunnerGID, chownFn); err != nil {
-				return err
-			}
-			continue
+	info, err := lstatFn(linkPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("lstat %s: %w", linkPath, err)
 		}
-		upper := filepath.Join(cfg.EphemeralDir, "overlay-"+ov.name+"-upper")
-		work := filepath.Join(cfg.EphemeralDir, "overlay-"+ov.name+"-work")
-		for _, dir := range []string{upper, work, ov.mount} {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return fmt.Errorf("mkdir %s: %w", dir, err)
+	} else {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if current, rerr := readlinkFn(linkPath); rerr == nil && current == target {
+				return nil
 			}
 		}
-		if err := chownFn(upper, cfg.RunnerUID, cfg.RunnerGID); err != nil {
-			return fmt.Errorf("chown %s: %w", upper, err)
-		}
-		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", ov.lower, upper, work)
-		err := mountFn("overlay", ov.mount, "overlay", 0, opts)
-		if err == nil {
-			if err := chownDirs(ov.mount, cfg.RunnerUID, cfg.RunnerGID, chownFn); err != nil {
-				return err
-			}
-			continue
-		}
-		if cfg.RuntimeProfile != "sysbox" {
-			return fmt.Errorf("mount overlay %s: %w", ov.mount, err)
-		}
-		if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EINVAL) {
-			return fmt.Errorf("mount overlay %s: %w", ov.mount, err)
-		}
-		retryErr := mountFn("overlay", ov.mount, "overlay", 0, "userxattr,"+opts)
-		if retryErr == nil {
-			if err := chownDirs(ov.mount, cfg.RunnerUID, cfg.RunnerGID, chownFn); err != nil {
-				return err
-			}
-			continue
-		}
-		if !errors.Is(retryErr, syscall.EPERM) {
-			return fmt.Errorf("mount overlay %s (userxattr): %w", ov.mount, retryErr)
-		}
-		src := strings.TrimRight(ov.lower, "/") + "/."
-		if out, cpErr := runCmd("cp", "-a", src, ov.mount); cpErr != nil {
-			return fmt.Errorf("copy seed %s to %s: %w (%s)", ov.lower, ov.mount, cpErr, strings.TrimSpace(string(out)))
-		}
-		owner := fmt.Sprintf("%d:%d", cfg.RunnerUID, cfg.RunnerGID)
-		if out, chownErr := runCmd("chown", "-R", owner, ov.mount); chownErr != nil {
-			return fmt.Errorf("chown seed %s: %w (%s)", ov.mount, chownErr, strings.TrimSpace(string(out)))
+		if err := removeAllFn(linkPath); err != nil {
+			return fmt.Errorf("remove %s: %w", linkPath, err)
 		}
 	}
+	if err := symlinkFn(target, linkPath); err != nil {
+		return fmt.Errorf("symlink %s -> %s: %w", linkPath, target, err)
+	}
+	_ = lchownFn(linkPath, uid, gid)
 	return nil
 }
 

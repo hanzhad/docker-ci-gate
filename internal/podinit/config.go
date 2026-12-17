@@ -3,6 +3,7 @@ package podinit
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,9 +23,8 @@ const (
 	DefaultRunnerGID         = 1001
 	DefaultScratchDir        = "/mnt/pod-scratch"
 	DefaultEphemeralDir      = "/mnt/ephemeral"
-	DefaultSeedDir           = "/mnt/seed"
+	DefaultCacheDir          = "/mnt/cache"
 	DefaultToolcacheDir      = "/opt/hostedtoolcache"
-	DefaultPlaywrightDir     = "/opt/ms-playwright"
 	DefaultDockerPublicSock  = "/var/run/docker.sock"
 	DefaultDockerInternalDir = "/run/docker-internal"
 	DefaultRunnerHome        = "/home/runner"
@@ -46,9 +46,8 @@ type PodConfig struct {
 	RunnerGID         int
 	ScratchDir        string
 	EphemeralDir      string
-	SeedDir           string
+	CacheDir          string
 	ToolcacheDir      string
-	PlaywrightDir     string
 	DockerPublicSock  string
 	DockerInternalDir string
 	RunnerHome        string
@@ -92,9 +91,8 @@ func ConfigFromEnv(getenv func(string) string) PodConfig {
 		RunnerGID:         DefaultRunnerGID,
 		ScratchDir:        DefaultScratchDir,
 		EphemeralDir:      DefaultEphemeralDir,
-		SeedDir:           DefaultSeedDir,
+		CacheDir:          DefaultCacheDir,
 		ToolcacheDir:      DefaultToolcacheDir,
-		PlaywrightDir:     DefaultPlaywrightDir,
 		DockerPublicSock:  DefaultDockerPublicSock,
 		DockerInternalDir: DefaultDockerInternalDir,
 		RunnerHome:        DefaultRunnerHome,
@@ -164,24 +162,40 @@ func isProxyEnvKey(key string) bool {
 }
 
 // RunnerEnv builds the environment slice for Runner.Listener.
-// It strips JITCONFIG, exports CI_RUNNERS_EGRESS_MODE, and omits all proxy variables in direct mode.
+// It strips JITCONFIG, exports CI_RUNNERS_EGRESS_MODE, sets AGENT_TOOLSDIRECTORY
+// and XDG_CACHE_HOME, and omits all proxy variables in direct mode.
 func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
-	env := make([]string, 0, len(baseEnv)+12)
+	runnerHome := cfg.RunnerHome
+	if runnerHome == "" {
+		runnerHome = DefaultRunnerHome
+	}
+	toolcacheDir := cfg.ToolcacheDir
+	if toolcacheDir == "" {
+		toolcacheDir = DefaultToolcacheDir
+	}
+
+	env := make([]string, 0, len(baseEnv)+14)
 	for _, kv := range baseEnv {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
-		if key == "JITCONFIG" || key == "CI_RUNNERS_EGRESS_MODE" || isProxyEnvKey(key) {
+		if key == "JITCONFIG" ||
+			key == "CI_RUNNERS_EGRESS_MODE" ||
+			key == "AGENT_TOOLSDIRECTORY" ||
+			key == "XDG_CACHE_HOME" ||
+			isProxyEnvKey(key) {
 			continue
 		}
 		env = append(env, kv)
 	}
 	env = append(env,
-		"HOME="+cfg.RunnerHome,
+		"HOME="+runnerHome,
 		"USER=runner",
 		"DOCKER_HOST=unix://"+cfg.DockerPublicSock,
 		"CI_RUNNERS_EGRESS_MODE="+cfg.effectiveEgressMode(),
+		"AGENT_TOOLSDIRECTORY="+toolcacheDir,
+		"XDG_CACHE_HOME="+path.Join(runnerHome, ".cache"),
 	)
 	env = append(env, ProxyEnv(cfg)...)
 	return env

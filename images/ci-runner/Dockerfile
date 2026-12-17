@@ -137,21 +137,20 @@ RUN arch="${TARGETARCH:-amd64}"; \
     esac; \
     curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" \
       | tar -xz -C /usr/local --strip-components=1 "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh"; \
-    mkdir -p /home/runner/actions-runner /opt/hostedtoolcache /opt/ms-playwright /mnt/seed /mnt/ephemeral /mnt/pod-scratch; \
+    mkdir -p /home/runner/actions-runner /opt/hostedtoolcache /mnt/cache /mnt/ephemeral /mnt/pod-scratch; \
     curl -fsSL "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-${runner_arch}-${RUNNER_VERSION}.tar.gz" \
       -o /tmp/runner.tar.gz; \
     tar -xzf /tmp/runner.tar.gz -C /home/runner/actions-runner; \
     rm -f /tmp/runner.tar.gz; \
-    chown -R runner:runner /home/runner /opt/hostedtoolcache /opt/ms-playwright; \
+    chown -R runner:runner /home/runner /opt/hostedtoolcache; \
     chown runner:runner /usr/local/bin
 
 ENV RUNNER_MANUALLY_TRAP_SIG=1 \
     AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache \
-    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    XDG_CACHE_HOME=/home/runner/.cache \
     ImageOS=ubuntu24
 
 COPY --from=podinit-builder /out/ci-pod-init /usr/local/bin/ci-pod-init
-COPY images/ci-runner/seed.sh /usr/local/bin/seed-v2.sh
-RUN chmod 0755 /usr/local/bin/ci-pod-init /usr/local/bin/seed-v2.sh
+RUN chmod 0755 /usr/local/bin/ci-pod-init
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ci-pod-init"]
