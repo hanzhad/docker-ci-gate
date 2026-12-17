@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 )
@@ -334,459 +332,240 @@ func TestEvacuateCgroupsForProfile(t *testing.T) {
 	})
 }
 
-func TestMountSeedOverlaysProfileScoping(t *testing.T) {
-	setupSeedConfig := func(t *testing.T, profile string) PodConfig {
+func TestSetupHostCache(t *testing.T) {
+	assertSymlinkTarget := func(t *testing.T, linkPath, wantTarget string) {
 		t.Helper()
+		info, err := os.Lstat(linkPath)
+		if err != nil {
+			t.Fatalf("Lstat(%q) error = %v", linkPath, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("%q is not a symlink (mode=%v)", linkPath, info.Mode())
+		}
+		got, err := os.Readlink(linkPath)
+		if err != nil {
+			t.Fatalf("Readlink(%q) error = %v", linkPath, err)
+		}
+		if got != wantTarget {
+			t.Fatalf("Readlink(%q) = %q, want %q", linkPath, got, wantTarget)
+		}
+	}
+
+	t.Run("creates-dirs-and-symlinks-for-all-profiles", func(t *testing.T) {
+		for _, profile := range []string{"", "kata-dragonball", "kata-vz", "sysbox"} {
+			t.Run("profile-"+profile, func(t *testing.T) {
+				tmp := t.TempDir()
+				cfg := PodConfig{
+					RuntimeProfile: profile,
+					CacheDir:       filepath.Join(tmp, "mnt", "cache"),
+					ToolcacheDir:   filepath.Join(tmp, "opt", "hostedtoolcache"),
+					RunnerHome:     filepath.Join(tmp, "home", "runner"),
+					RunnerUID:      os.Getuid(),
+					RunnerGID:      os.Getgid(),
+				}
+				if err := SetupHostCache(cfg); err != nil {
+					t.Fatalf("SetupHostCache(%q) error = %v", profile, err)
+				}
+				xdgTarget := filepath.Join(cfg.CacheDir, "xdg")
+				toolTarget := filepath.Join(cfg.CacheDir, "toolcache")
+				for _, dir := range []string{xdgTarget, toolTarget} {
+					info, err := os.Stat(dir)
+					if err != nil || !info.IsDir() {
+						t.Fatalf("expected dir %q to exist, err=%v", dir, err)
+					}
+				}
+				assertSymlinkTarget(t, filepath.Join(cfg.RunnerHome, ".cache"), xdgTarget)
+				assertSymlinkTarget(t, cfg.ToolcacheDir, toolTarget)
+			})
+		}
+	})
+
+	t.Run("chowns-root-cache-dirs-only-non-recursively", func(t *testing.T) {
 		tmp := t.TempDir()
-		seedDir := filepath.Join(tmp, "seed")
-		nodeBin := filepath.Join(seedDir, "toolcache", "node", "bin")
-		npmLib := filepath.Join(seedDir, "toolcache", "node", "lib", "node_modules", "npm", "bin")
-		pwDir := filepath.Join(seedDir, "ms-playwright", "chromium")
-		for _, dir := range []string{nodeBin, npmLib, pwDir} {
+		cfg := PodConfig{
+			RuntimeProfile: "kata-dragonball",
+			CacheDir:       filepath.Join(tmp, "mnt", "cache"),
+			ToolcacheDir:   filepath.Join(tmp, "opt", "hostedtoolcache"),
+			RunnerHome:     filepath.Join(tmp, "home", "runner"),
+			RunnerUID:      1001,
+			RunnerGID:      1001,
+		}
+		nestedXDG := filepath.Join(cfg.CacheDir, "xdg", "pip")
+		nestedTool := filepath.Join(cfg.CacheDir, "toolcache", "node", "22.0.0")
+		for _, dir := range []string{nestedXDG, nestedTool} {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := os.WriteFile(filepath.Join(nodeBin, "node"), []byte("node-bin"), 0o755); err != nil {
+		nestedFile := filepath.Join(nestedXDG, "wheel.whl")
+		if err := os.WriteFile(nestedFile, []byte("wheel"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(npmLib, "npm-cli.js"), []byte("npm-cli"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(npmLib, "npx-cli.js"), []byte("npx-cli"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("../lib/node_modules/npm/bin/npm-cli.js", filepath.Join(nodeBin, "npm")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("../lib/node_modules/npm/bin/npx-cli.js", filepath.Join(nodeBin, "npx")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(pwDir, "chrome"), []byte("chrome-bin"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		return PodConfig{
-			RuntimeProfile: profile,
-			SeedDir:        seedDir,
-			EphemeralDir:   filepath.Join(tmp, "ephemeral"),
-			ToolcacheDir:   filepath.Join(tmp, "opt", "hostedtoolcache"),
-			PlaywrightDir:  filepath.Join(tmp, "opt", "ms-playwright"),
-			RunnerUID:      os.Getuid(),
-			RunnerGID:      os.Getgid(),
-		}
-	}
 
-	realRunCmd := func(name string, args ...string) ([]byte, error) {
-		return exec.Command(name, args...).CombinedOutput()
-	}
-	noopChown := func(string, int, int) error { return nil }
-
-	for _, profile := range []string{"", "kata-dragonball", "kata-vz"} {
-		t.Run("kata-fails-fast-without-retry-"+profile, func(t *testing.T) {
-			for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EINVAL} {
-				cfg := setupSeedConfig(t, profile)
-				var mountOpts []string
-				var cmdCalls int
-				err := mountSeedOverlaysWith(
-					cfg,
-					func(_, _, _ string, _ uintptr, data string) error {
-						mountOpts = append(mountOpts, data)
-						return errno
-					},
-					func(name string, args ...string) ([]byte, error) {
-						cmdCalls++
-						return realRunCmd(name, args...)
-					},
-					noopChown,
-				)
-				if !errors.Is(err, errno) {
-					t.Fatalf("profile %q errno %v: got err=%v", profile, errno, err)
-				}
-				if len(mountOpts) != 1 {
-					t.Fatalf("profile %q expected 1 mount attempt (no retry), got %d (%v)", profile, len(mountOpts), mountOpts)
-				}
-				if strings.HasPrefix(mountOpts[0], "userxattr,") {
-					t.Fatalf("profile %q must not use userxattr,: %q", profile, mountOpts[0])
-				}
-				if cmdCalls != 0 {
-					t.Fatalf("profile %q must not invoke copy fallback, got %d command calls", profile, cmdCalls)
-				}
-			}
-		})
-	}
-
-	t.Run("sysbox-retries-with-userxattr-on-EPERM-or-EINVAL", func(t *testing.T) {
-		for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EINVAL} {
-			cfg := setupSeedConfig(t, "sysbox")
-			optsByTarget := map[string][]string{}
-			var cmdCalls int
-			err := mountSeedOverlaysWith(
-				cfg,
-				func(_, target, _ string, _ uintptr, data string) error {
-					optsByTarget[target] = append(optsByTarget[target], data)
-					if len(optsByTarget[target]) == 1 {
-						return errno
-					}
-					return nil
-				},
-				func(name string, args ...string) ([]byte, error) {
-					cmdCalls++
-					return realRunCmd(name, args...)
-				},
-				noopChown,
-			)
-			if err != nil {
-				t.Fatalf("sysbox %v retry error = %v", errno, err)
-			}
-			if cmdCalls != 0 {
-				t.Fatalf("expected 0 copy fallback calls when userxattr succeeds, got %d", cmdCalls)
-			}
-			for _, target := range []string{cfg.ToolcacheDir, cfg.PlaywrightDir} {
-				attempts := optsByTarget[target]
-				if len(attempts) != 2 {
-					t.Fatalf("target %q expected 2 mount attempts, got %v", target, attempts)
-				}
-				if strings.HasPrefix(attempts[0], "userxattr,") {
-					t.Fatalf("first attempt should not have userxattr,: %q", attempts[0])
-				}
-				if !strings.HasPrefix(attempts[1], "userxattr,") {
-					t.Fatalf("second attempt must prepend userxattr,: %q", attempts[1])
-				}
-			}
-		}
-	})
-
-	t.Run("sysbox-does-not-retry-non-EPERM-EINVAL", func(t *testing.T) {
-		cfg := setupSeedConfig(t, "sysbox")
-		var mountCalls int
-		err := mountSeedOverlaysWith(
-			cfg,
-			func(_, _, _ string, _ uintptr, _ string) error {
-				mountCalls++
-				return syscall.ENOENT
-			},
-			realRunCmd,
-			noopChown,
-		)
-		if !errors.Is(err, syscall.ENOENT) {
-			t.Fatalf("expected ENOENT, got %v", err)
-		}
-		if mountCalls != 1 {
-			t.Fatalf("expected 1 mount call on ENOENT, got %d", mountCalls)
-		}
-	})
-
-	t.Run("sysbox-does-not-copy-when-userxattr-returns-EINVAL", func(t *testing.T) {
-		cfg := setupSeedConfig(t, "sysbox")
-		var mountCalls int
-		var cmdCalls int
-		err := mountSeedOverlaysWith(
-			cfg,
-			func(_, _, _ string, _ uintptr, data string) error {
-				mountCalls++
-				if strings.HasPrefix(data, "userxattr,") {
-					return syscall.EINVAL
-				}
-				return syscall.EPERM
-			},
-			func(name string, args ...string) ([]byte, error) {
-				cmdCalls++
-				return realRunCmd(name, args...)
-			},
-			noopChown,
-		)
-		if !errors.Is(err, syscall.EINVAL) {
-			t.Fatalf("expected EINVAL, got %v", err)
-		}
-		if mountCalls != 2 {
-			t.Fatalf("expected 2 mount calls, got %d", mountCalls)
-		}
-		if cmdCalls != 0 {
-			t.Fatalf("expected 0 copy fallback calls on EINVAL, got %d", cmdCalls)
-		}
-	})
-
-	t.Run("sysbox-copy-fallback-preserves-symlinks-on-persistent-EPERM", func(t *testing.T) {
-		cfg := setupSeedConfig(t, "sysbox")
-		var mountOpts []string
-		var cmds []string
-		err := mountSeedOverlaysWith(
-			cfg,
-			func(_, _, _ string, _ uintptr, data string) error {
-				mountOpts = append(mountOpts, data)
-				return syscall.EPERM
-			},
-			func(name string, args ...string) ([]byte, error) {
-				cmds = append(cmds, name+" "+strings.Join(args, " "))
-				return realRunCmd(name, args...)
-			},
-			noopChown,
-		)
-		if err != nil {
-			t.Fatalf("sysbox fallback error = %v", err)
-		}
-		if len(mountOpts) != 4 {
-			t.Fatalf("expected 4 mount attempts (2 per overlay dir), got %d: %v", len(mountOpts), mountOpts)
-		}
-		hasCP := false
-		hasChown := false
-		for _, c := range cmds {
-			if strings.HasPrefix(c, "cp -a ") {
-				hasCP = true
-			}
-			if strings.HasPrefix(c, "chown -R ") {
-				hasChown = true
-			}
-		}
-		if !hasCP || !hasChown {
-			t.Fatalf("expected cp -a and chown -R commands, got %v", cmds)
-		}
-
-		nodeData, err := os.ReadFile(filepath.Join(cfg.ToolcacheDir, "node", "bin", "node"))
-		if err != nil || string(nodeData) != "node-bin" {
-			t.Fatalf("copied node binary = %q, err=%v", string(nodeData), err)
-		}
-		chromeData, err := os.ReadFile(filepath.Join(cfg.PlaywrightDir, "chromium", "chrome"))
-		if err != nil || string(chromeData) != "chrome-bin" {
-			t.Fatalf("copied chrome binary = %q, err=%v", string(chromeData), err)
-		}
-		for _, linkCase := range []struct {
-			name string
-			want string
-		}{
-			{"npm", "../lib/node_modules/npm/bin/npm-cli.js"},
-			{"npx", "../lib/node_modules/npm/bin/npx-cli.js"},
-		} {
-			dst := filepath.Join(cfg.ToolcacheDir, "node", "bin", linkCase.name)
-			info, err := os.Lstat(dst)
-			if err != nil {
-				t.Fatalf("Lstat(%q) error = %v", dst, err)
-			}
-			if info.Mode()&os.ModeSymlink == 0 {
-				t.Fatalf("%q was dereferenced instead of preserved as symlink", dst)
-			}
-			target, err := os.Readlink(dst)
-			if err != nil || target != linkCase.want {
-				t.Fatalf("Readlink(%q) = (%q, %v), want %q", dst, target, err, linkCase.want)
-			}
-		}
-	})
-
-	t.Run("sysbox-propagates-copy-fallback-error", func(t *testing.T) {
-		cfg := setupSeedConfig(t, "sysbox")
-		err := mountSeedOverlaysWith(
-			cfg,
-			func(_, _, _ string, _ uintptr, _ string) error {
-				return syscall.EPERM
-			},
-			func(string, ...string) ([]byte, error) {
-				return []byte("cp failed"), errors.New("exit status 1")
-			},
-			noopChown,
-		)
-		if err == nil {
-			t.Fatalf("expected error when copy fallback fails")
-		}
-	})
-}
-
-func TestMountSeedOverlaysChownsUpperAndMountedDirsOnly(t *testing.T) {
-	cases := []struct {
-		name           string
-		profile        string
-		requireUserXat bool
-	}{
-		{name: "standard-overlayfs", profile: "kata-dragonball", requireUserXat: false},
-		{name: "sysbox-userxattr-overlayfs", profile: "sysbox", requireUserXat: true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tmp := t.TempDir()
-			seedDir := filepath.Join(tmp, "seed")
-			for _, sub := range []string{"toolcache", "ms-playwright"} {
-				if err := os.MkdirAll(filepath.Join(seedDir, sub), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			cfg := PodConfig{
-				RuntimeProfile: tc.profile,
-				SeedDir:        seedDir,
-				EphemeralDir:   filepath.Join(tmp, "ephemeral"),
-				ToolcacheDir:   filepath.Join(tmp, "opt", "hostedtoolcache"),
-				PlaywrightDir:  filepath.Join(tmp, "opt", "ms-playwright"),
-				RunnerUID:      1001,
-				RunnerGID:      1001,
-			}
-
-			populateMounted := func(target string) error {
-				switch target {
-				case cfg.PlaywrightDir:
-					for _, dir := range []string{
-						filepath.Join(target, ".links"),
-						filepath.Join(target, "chromium"),
-					} {
-						if err := os.MkdirAll(dir, 0o755); err != nil {
-							return err
-						}
-					}
-					if err := os.WriteFile(filepath.Join(target, "chromium", "chrome"), []byte("chrome"), 0o755); err != nil {
-						return err
-					}
-					if err := os.Symlink("../chromium", filepath.Join(target, ".links", "chromium-link")); err != nil {
-						return err
-					}
-				case cfg.ToolcacheDir:
-					for _, dir := range []string{
-						filepath.Join(target, "node", "bin"),
-						filepath.Join(target, "node", "lib", "node_modules", "npm", "bin"),
-					} {
-						if err := os.MkdirAll(dir, 0o755); err != nil {
-							return err
-						}
-					}
-					if err := os.WriteFile(filepath.Join(target, "node", "bin", "node"), []byte("node"), 0o755); err != nil {
-						return err
-					}
-					if err := os.WriteFile(filepath.Join(target, "node", "lib", "node_modules", "npm", "bin", "npm-cli.js"), []byte("npm"), 0o755); err != nil {
-						return err
-					}
-					if err := os.Symlink("../lib/node_modules/npm/bin/npm-cli.js", filepath.Join(target, "node", "bin", "npm")); err != nil {
-						return err
-					}
-				}
-				return nil
-			}
-
-			chowned := map[string][2]int{}
-			err := mountSeedOverlaysWith(
-				cfg,
-				func(_, target, _ string, _ uintptr, data string) error {
-					if tc.requireUserXat && !strings.HasPrefix(data, "userxattr,") {
-						return syscall.EPERM
-					}
-					return populateMounted(target)
-				},
-				func(name string, args ...string) ([]byte, error) {
-					t.Fatalf("unexpected runCmd call: %s %v", name, args)
-					return nil, nil
-				},
-				func(path string, uid, gid int) error {
-					chowned[path] = [2]int{uid, gid}
-					return nil
-				},
-			)
-			if err != nil {
-				t.Fatalf("mountSeedOverlaysWith() error = %v", err)
-			}
-
-			wantDirs := []string{
-				filepath.Join(cfg.EphemeralDir, "overlay-toolcache-upper"),
-				filepath.Join(cfg.EphemeralDir, "overlay-playwright-upper"),
-				cfg.PlaywrightDir,
-				filepath.Join(cfg.PlaywrightDir, ".links"),
-				filepath.Join(cfg.PlaywrightDir, "chromium"),
-				cfg.ToolcacheDir,
-				filepath.Join(cfg.ToolcacheDir, "node"),
-				filepath.Join(cfg.ToolcacheDir, "node", "bin"),
-				filepath.Join(cfg.ToolcacheDir, "node", "lib"),
-				filepath.Join(cfg.ToolcacheDir, "node", "lib", "node_modules"),
-				filepath.Join(cfg.ToolcacheDir, "node", "lib", "node_modules", "npm"),
-				filepath.Join(cfg.ToolcacheDir, "node", "lib", "node_modules", "npm", "bin"),
-			}
-			for _, dir := range wantDirs {
-				got, ok := chowned[dir]
-				if !ok {
-					t.Errorf("expected directory %q to be chowned, got chowned=%v", dir, chowned)
-					continue
-				}
-				if got != [2]int{cfg.RunnerUID, cfg.RunnerGID} {
-					t.Errorf("chown(%q) = %v, want [%d %d]", dir, got, cfg.RunnerUID, cfg.RunnerGID)
-				}
-			}
-
-			forbidden := []string{
-				filepath.Join(cfg.PlaywrightDir, "chromium", "chrome"),
-				filepath.Join(cfg.PlaywrightDir, ".links", "chromium-link"),
-				filepath.Join(cfg.ToolcacheDir, "node", "bin", "node"),
-				filepath.Join(cfg.ToolcacheDir, "node", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
-				filepath.Join(cfg.ToolcacheDir, "node", "bin", "npm"),
-			}
-			for _, p := range forbidden {
-				if _, ok := chowned[p]; ok {
-					t.Errorf("regular file or symlink %q must not be chowned", p)
-				}
-			}
-		})
-	}
-}
-
-func TestMountSeedOverlaysWithoutSeedEnsuresAndChownsMountDirs(t *testing.T) {
-	tmp := t.TempDir()
-	cfg := PodConfig{
-		RuntimeProfile: "kata-dragonball",
-		SeedDir:        filepath.Join(tmp, "absent-seed"),
-		EphemeralDir:   filepath.Join(tmp, "ephemeral"),
-		ToolcacheDir:   filepath.Join(tmp, "opt", "hostedtoolcache"),
-		PlaywrightDir:  filepath.Join(tmp, "opt", "ms-playwright"),
-		RunnerUID:      1001,
-		RunnerGID:      1001,
-	}
-
-	// Pre-populate PlaywrightDir with an existing subdirectory, regular file, and symlink;
-	// leave ToolcacheDir absent so MkdirAll must create it.
-	existingSubdir := filepath.Join(cfg.PlaywrightDir, "chromium")
-	if err := os.MkdirAll(existingSubdir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	existingFile := filepath.Join(existingSubdir, "chrome")
-	if err := os.WriteFile(existingFile, []byte("chrome"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	existingLink := filepath.Join(cfg.PlaywrightDir, "latest")
-	if err := os.Symlink("chromium", existingLink); err != nil {
-		t.Fatal(err)
-	}
-
-	chowned := map[string][2]int{}
-	err := mountSeedOverlaysWith(
-		cfg,
-		func(source, target, fstype string, _ uintptr, data string) error {
-			t.Fatalf("unexpected mount call when seed is absent: %s -> %s (%s %s)", source, target, fstype, data)
-			return nil
-		},
-		func(name string, args ...string) ([]byte, error) {
-			t.Fatalf("unexpected runCmd call when seed is absent: %s %v", name, args)
-			return nil, nil
-		},
-		func(path string, uid, gid int) error {
+		chowned := map[string][2]int{}
+		err := setupHostCacheWith(cfg, func(path string, uid, gid int) error {
 			chowned[path] = [2]int{uid, gid}
 			return nil
+		})
+		if err != nil {
+			t.Fatalf("setupHostCacheWith() error = %v", err)
+		}
+
+		wantChown := map[string][2]int{
+			cfg.CacheDir:                          {1001, 1001},
+			filepath.Join(cfg.CacheDir, "xdg"):       {1001, 1001},
+			filepath.Join(cfg.CacheDir, "toolcache"): {1001, 1001},
+		}
+		if len(chowned) != len(wantChown) {
+			t.Fatalf("chowned paths = %v, want exactly %v", chowned, wantChown)
+		}
+		for path, wantIDs := range wantChown {
+			if gotIDs, ok := chowned[path]; !ok || gotIDs != wantIDs {
+				t.Fatalf("chown(%q) = %v (ok=%v), want %v", path, gotIDs, ok, wantIDs)
+			}
+		}
+		for _, untouched := range []string{nestedXDG, nestedTool, nestedFile} {
+			if _, ok := chowned[untouched]; ok {
+				t.Fatalf("existing cache entry %q must not be chowned recursively", untouched)
+			}
+		}
+	})
+
+	t.Run("idempotent-and-preserves-cached-files", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfg := PodConfig{
+			CacheDir:     filepath.Join(tmp, "mnt", "cache"),
+			ToolcacheDir: filepath.Join(tmp, "opt", "hostedtoolcache"),
+			RunnerHome:   filepath.Join(tmp, "home", "runner"),
+			RunnerUID:    os.Getuid(),
+			RunnerGID:    os.Getgid(),
+		}
+		if err := SetupHostCache(cfg); err != nil {
+			t.Fatalf("first SetupHostCache() error = %v", err)
+		}
+		cachedFile := filepath.Join(cfg.CacheDir, "xdg", "keep.txt")
+		if err := os.WriteFile(cachedFile, []byte("cached"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := SetupHostCache(cfg); err != nil {
+			t.Fatalf("second SetupHostCache() error = %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(cfg.RunnerHome, ".cache", "keep.txt"))
+		if err != nil || string(raw) != "cached" {
+			t.Fatalf("expected cached file via symlink, got %q, err=%v", string(raw), err)
+		}
+	})
+
+	t.Run("replaces-preexisting-dir-file-and-wrong-symlink", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfg := PodConfig{
+			CacheDir:     filepath.Join(tmp, "mnt", "cache"),
+			ToolcacheDir: filepath.Join(tmp, "opt", "hostedtoolcache"),
+			RunnerHome:   filepath.Join(tmp, "home", "runner"),
+			RunnerUID:    os.Getuid(),
+			RunnerGID:    os.Getgid(),
+		}
+
+		// Pre-populate ~/.cache as a non-empty directory and toolcache as a wrong symlink.
+		dotCache := filepath.Join(cfg.RunnerHome, ".cache")
+		if err := os.MkdirAll(filepath.Join(dotCache, "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dotCache, "nested", "old.txt"), []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(cfg.ToolcacheDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/wrong/target", cfg.ToolcacheDir); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := SetupHostCache(cfg); err != nil {
+			t.Fatalf("SetupHostCache() error = %v", err)
+		}
+		assertSymlinkTarget(t, dotCache, filepath.Join(cfg.CacheDir, "xdg"))
+		assertSymlinkTarget(t, cfg.ToolcacheDir, filepath.Join(cfg.CacheDir, "toolcache"))
+
+		// Replace a regular file at toolcacheDir as well.
+		if err := os.Remove(cfg.ToolcacheDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg.ToolcacheDir, []byte("stray-file"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := SetupHostCache(cfg); err != nil {
+			t.Fatalf("SetupHostCache() replacing file error = %v", err)
+		}
+		assertSymlinkTarget(t, cfg.ToolcacheDir, filepath.Join(cfg.CacheDir, "toolcache"))
+	})
+
+	t.Run("zero-value-fallbacks", func(t *testing.T) {
+		cacheDir, toolcacheDir, runnerHome := resolveHostCachePaths(PodConfig{})
+		if cacheDir != DefaultCacheDir || toolcacheDir != DefaultToolcacheDir || runnerHome != DefaultRunnerHome {
+			t.Fatalf("resolveHostCachePaths(PodConfig{}) = (%q, %q, %q), want (%q, %q, %q)",
+				cacheDir, toolcacheDir, runnerHome, DefaultCacheDir, DefaultToolcacheDir, DefaultRunnerHome)
+		}
+	})
+
+	t.Run("propagates-mkdir-and-chown-errors", func(t *testing.T) {
+		tmp := t.TempDir()
+		fileAsCache := filepath.Join(tmp, "cache-file")
+		if err := os.WriteFile(fileAsCache, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := SetupHostCache(PodConfig{
+			CacheDir:     fileAsCache,
+			ToolcacheDir: filepath.Join(tmp, "opt", "hostedtoolcache"),
+			RunnerHome:   filepath.Join(tmp, "home", "runner"),
+		}); err == nil {
+			t.Fatalf("expected SetupHostCache to fail when CacheDir is a regular file")
+		}
+
+		cfg := PodConfig{
+			CacheDir:     filepath.Join(tmp, "mnt", "cache"),
+			ToolcacheDir: filepath.Join(tmp, "opt", "hostedtoolcache"),
+			RunnerHome:   filepath.Join(tmp, "home", "runner"),
+			RunnerUID:    1001,
+			RunnerGID:    1001,
+		}
+		err := setupHostCacheWith(cfg, func(string, int, int) error {
+			return syscall.EPERM
+		})
+		if !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("expected EPERM from chown, got %v", err)
+		}
+	})
+}
+
+func TestEnsureSymlinkLstatErrorDoesNotRemoveExistingPath(t *testing.T) {
+	tmp := t.TempDir()
+	linkPath := filepath.Join(tmp, "home", "runner", ".cache")
+	removed := false
+	symlinked := false
+
+	err := ensureSymlinkWith(
+		"/mnt/cache/xdg",
+		linkPath,
+		1001, 1001,
+		func(string) (os.FileInfo, error) {
+			return nil, syscall.EACCES
 		},
+		os.Readlink,
+		func(string) error {
+			removed = true
+			return nil
+		},
+		func(string, string) error {
+			symlinked = true
+			return nil
+		},
+		os.Lchown,
 	)
-	if err != nil {
-		t.Fatalf("mountSeedOverlaysWith() error = %v", err)
+	if !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("expected EACCES error, got %v", err)
 	}
-
-	for _, dir := range []string{cfg.ToolcacheDir, cfg.PlaywrightDir, existingSubdir} {
-		info, statErr := os.Stat(dir)
-		if statErr != nil || !info.IsDir() {
-			t.Fatalf("expected directory %q to exist, statErr=%v", dir, statErr)
-		}
-		got, ok := chowned[dir]
-		if !ok {
-			t.Errorf("expected directory %q to be chowned, got chowned=%v", dir, chowned)
-			continue
-		}
-		if got != [2]int{cfg.RunnerUID, cfg.RunnerGID} {
-			t.Errorf("chown(%q) = %v, want [%d %d]", dir, got, cfg.RunnerUID, cfg.RunnerGID)
-		}
-	}
-
-	for _, p := range []string{existingFile, existingLink} {
-		if _, ok := chowned[p]; ok {
-			t.Errorf("regular file or symlink %q must not be chowned", p)
-		}
+	if removed || symlinked {
+		t.Fatalf("must not remove or symlink when Lstat fails with non-ErrNotExist (removed=%v symlinked=%v)", removed, symlinked)
 	}
 }
