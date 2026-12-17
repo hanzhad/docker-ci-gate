@@ -282,11 +282,11 @@ func (a *GitHubAdapter) ListQueuedRuns(ctx context.Context, repo string) ([]Work
 			if page > a.maxPages {
 				return nil, fmt.Errorf("%w: runs exceeded %d pages", ErrPaginationLimit, a.maxPages)
 			}
-			res, err := a.doCachedGet(ctx, ownerKey, pageURL, false)
+			res, err := a.doCachedGet(ctx, ownerKey, pageURL, true)
 			if err != nil {
 				return nil, err
 			}
-			if res.statusCode != http.StatusOK {
+			if res.statusCode != http.StatusOK && res.statusCode != http.StatusNotModified {
 				return nil, fmt.Errorf("%w: GET runs returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
 			}
 
@@ -294,6 +294,7 @@ func (a *GitHubAdapter) ListQueuedRuns(ctx context.Context, repo string) ([]Work
 				WorkflowRuns []wireWorkflowRun `json:"workflow_runs"`
 			}
 			if err := json.Unmarshal(res.body, &payload); err != nil {
+				a.dropETag(ownerKey, pageURL)
 				return nil, fmt.Errorf("decode workflow runs: %w", err)
 			}
 			for _, wr := range payload.WorkflowRuns {
@@ -456,11 +457,11 @@ func (a *GitHubAdapter) ListRunners(ctx context.Context, repo string) ([]Runner,
 		if page > a.maxPages {
 			return nil, fmt.Errorf("%w: runners exceeded %d pages", ErrPaginationLimit, a.maxPages)
 		}
-		res, err := a.doCachedGet(ctx, ownerKey, pageURL, false)
+		res, err := a.doCachedGet(ctx, ownerKey, pageURL, true)
 		if err != nil {
 			return nil, err
 		}
-		if res.statusCode != http.StatusOK {
+		if res.statusCode != http.StatusOK && res.statusCode != http.StatusNotModified {
 			return nil, fmt.Errorf("%w: GET runners returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
 		}
 
@@ -468,6 +469,7 @@ func (a *GitHubAdapter) ListRunners(ctx context.Context, repo string) ([]Runner,
 			Runners []wireRunner `json:"runners"`
 		}
 		if err := json.Unmarshal(res.body, &payload); err != nil {
+			a.dropETag(ownerKey, pageURL)
 			return nil, fmt.Errorf("decode runners: %w", err)
 		}
 		for _, wr := range payload.Runners {

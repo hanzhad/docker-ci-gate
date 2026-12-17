@@ -440,6 +440,13 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		d.logf("docker cleanup exited pods warning: %v", cleanErr)
 	}
 
+	activePodRepos := make(map[string]bool, len(activePods))
+	for _, pod := range activePods {
+		if pod.Repo != "" {
+			activePodRepos[pod.Repo] = true
+		}
+	}
+
 	repoSnapshots := make(map[string]scheduler.RepoSnapshot, len(cfg.Repos))
 	repoStatuses := make([]RepoStatus, 0, len(cfg.Repos))
 	runMeta := make(map[int64]forge.WorkflowRun)
@@ -478,12 +485,15 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			continue
 		}
 
-		runners, err := d.forge.ListRunners(ctx, repo)
-		if err != nil {
-			d.logf("%s: list runners failed: %v", repo, err)
-			repoSnapshots[repo] = scheduler.RepoSnapshot{PollOK: false}
-			repoStatuses = append(repoStatuses, RepoStatus{Repo: repo, Private: true, PollOK: false})
-			continue
+		var runners []forge.Runner
+		if activePodRepos[repo] || len(runs) > 0 {
+			runners, err = d.forge.ListRunners(ctx, repo)
+			if err != nil {
+				d.logf("%s: list runners failed: %v", repo, err)
+				repoSnapshots[repo] = scheduler.RepoSnapshot{PollOK: false}
+				repoStatuses = append(repoStatuses, RepoStatus{Repo: repo, Private: true, PollOK: false})
+				continue
+			}
 		}
 
 		repoSnapshots[repo] = scheduler.RepoSnapshot{
