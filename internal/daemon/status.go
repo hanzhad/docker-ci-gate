@@ -79,6 +79,8 @@ type StatusSnapshot struct {
 	MemoryFloorMB     int                             `json:"memory_floor_mb"`
 	Load              *float64                        `json:"load"`
 	LoadCeiling       float64                         `json:"load_ceiling"`
+	CacheBytes        int64                           `json:"cache_bytes"`
+	CacheMaxBytes     int64                           `json:"cache_max_bytes"`
 	Waiting           *string                         `json:"waiting"`
 	Repos             []RepoStatus                    `json:"repos"`
 }
@@ -99,6 +101,8 @@ func newEmptyStatusSnapshot(cfg config.Config, now time.Time, paused bool, versi
 		RateLimit:      make(map[string]forge.RateLimitState),
 		MemoryFloorMB:  cfg.MemoryFloorMiB,
 		LoadCeiling:    cfg.MaxLoadAvg,
+		CacheBytes:     0,
+		CacheMaxBytes:  cfg.CacheMaxBytes(),
 		Repos:          make([]RepoStatus, 0),
 	}
 }

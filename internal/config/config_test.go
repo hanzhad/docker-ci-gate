@@ -1,11 +1,13 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +53,12 @@ func TestDefaultConfigValues(t *testing.T) {
 	}
 	if cfg.ControlAddr != "127.0.0.1:47291" || cfg.ControlSocket != "/run/ci-runners/api.sock" {
 		t.Fatalf("control endpoints = (%q, %q)", cfg.ControlAddr, cfg.ControlSocket)
+	}
+	if cfg.CacheMaxGB != DefaultCacheMaxGB || DefaultCacheMaxGB != 20 {
+		t.Fatalf("CacheMaxGB = %d (DefaultCacheMaxGB = %d), want 20", cfg.CacheMaxGB, DefaultCacheMaxGB)
+	}
+	if got := cfg.CacheMaxBytes(); got != int64(20)<<30 {
+		t.Fatalf("CacheMaxBytes() = %d, want %d", got, int64(20)<<30)
 	}
 	if DefaultConfig().ControlSocket != "/run/ci-runners/api.sock" {
 		t.Fatalf("DefaultConfig().ControlSocket = %q, want /run/ci-runners/api.sock", DefaultConfig().ControlSocket)
@@ -934,5 +942,56 @@ repo_egress_modes:
 				t.Errorf("Parse() accepted invalid repo_egress_modes value %q", badVal)
 			}
 		})
+	}
+}
+
+func TestCacheMaxGBParseValidateAndBytes(t *testing.T) {
+	omitted, err := Parse([]byte("host_tag: devbox\n"))
+	if err != nil {
+		t.Fatalf("Parse(omitted) error = %v", err)
+	}
+	if omitted.CacheMaxGB != DefaultCacheMaxGB || omitted.CacheMaxBytes() != int64(20)<<30 {
+		t.Fatalf("omitted CacheMaxGB=%d CacheMaxBytes=%d, want 20 / %d", omitted.CacheMaxGB, omitted.CacheMaxBytes(), int64(20)<<30)
+	}
+
+	maxAllowed := int(math.MaxInt64 >> 30)
+	for _, gb := range []int{1, 50, maxAllowed} {
+		parsed, err := Parse([]byte("cache_max_gb: " + strconv.Itoa(gb) + "\n"))
+		if err != nil {
+			t.Fatalf("Parse(cache_max_gb: %d) error = %v", gb, err)
+		}
+		if parsed.CacheMaxGB != gb {
+			t.Fatalf("CacheMaxGB = %d, want %d", parsed.CacheMaxGB, gb)
+		}
+		if got, want := parsed.CacheMaxBytes(), int64(gb)<<30; got != want {
+			t.Fatalf("CacheMaxBytes() = %d, want %d", got, want)
+		}
+	}
+
+	for _, zeroOrNeg := range []int{0, -1, -42} {
+		cfg := Config{CacheMaxGB: zeroOrNeg}
+		if got := cfg.CacheMaxBytes(); got != 0 {
+			t.Fatalf("Config{CacheMaxGB:%d}.CacheMaxBytes() = %d, want 0", zeroOrNeg, got)
+		}
+	}
+
+	for _, bad := range []int{0, -1, maxAllowed + 1} {
+		cfg := DefaultConfig()
+		cfg.CacheMaxGB = bad
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate(CacheMaxGB=%d) = nil, want error", bad)
+		}
+		if _, err := Parse([]byte("cache_max_gb: " + strconv.Itoa(bad) + "\n")); err == nil {
+			t.Fatalf("Parse(cache_max_gb: %d) = nil, want error", bad)
+		}
+	}
+
+	for _, unknownYAML := range []string{
+		"cache_mode: shared\n",
+		"repo_cache_modes:\n  hanzhad/self-hosted-ci-runners: isolated\n",
+	} {
+		if _, err := Parse([]byte(unknownYAML)); err == nil {
+			t.Fatalf("Parse(%q) succeeded, want unknown-field error", unknownYAML)
+		}
 	}
 }

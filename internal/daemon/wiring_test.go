@@ -517,6 +517,10 @@ func TestDockerComposeWiring(t *testing.T) {
 	if orch.Environment["CI_RUNNER_IMAGE"] != wantRunnerImage {
 		t.Fatalf("orchestrator CI_RUNNER_IMAGE = %q, want %q", orch.Environment["CI_RUNNER_IMAGE"], wantRunnerImage)
 	}
+	wantOrchEnvImage := "${CI_ORCHESTRATOR_IMAGE:-ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:${CI_RUNNERS_VERSION:-latest}}"
+	if orch.Environment["CI_ORCHESTRATOR_IMAGE"] != wantOrchEnvImage {
+		t.Fatalf("orchestrator CI_ORCHESTRATOR_IMAGE = %q, want %q", orch.Environment["CI_ORCHESTRATOR_IMAGE"], wantOrchEnvImage)
+	}
 	egress, ok := doc.Services["egress"]
 	if !ok {
 		t.Fatalf("missing egress service")
@@ -578,6 +582,9 @@ func TestDockerComposeWiring(t *testing.T) {
 	foundStateBind := false
 	foundRegMount := false
 	for _, v := range orch.Volumes {
+		if strings.Contains(v, "ci-runner-cache") || strings.Contains(v, "/mnt/cache") {
+			t.Fatalf("orchestrator must NOT mount ci-runner-cache directly, got %q", v)
+		}
 		if v == "${CI_RUNNERS_CONFIG_DIR:-./config}:/etc/ci-runners:ro" {
 			foundConfigBind = true
 		}
@@ -671,5 +678,182 @@ func TestLocalGitSeedManagerPrepareFallbackOnMirrorFailure(t *testing.T) {
 	}
 	if _, statErr := os.Stat(podScratchDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected pod scratch dir to be removed by Cleanup, stat err = %v", statErr)
+	}
+}
+
+type fakeHostCachePruner struct {
+	mu           sync.Mutex
+	triggerCalls int
+	waitCalls    int
+	cachedBytes  int64
+	maxBytes     int64
+}
+
+func (f *fakeHostCachePruner) TriggerAsync(_ context.Context) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.triggerCalls++
+}
+
+func (f *fakeHostCachePruner) WaitAsync() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.waitCalls++
+}
+
+func (f *fakeHostCachePruner) CachedBytes() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cachedBytes
+}
+
+func (f *fakeHostCachePruner) MaxBytes() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxBytes
+}
+
+func (f *fakeHostCachePruner) counts() (triggers, waits int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.triggerCalls, f.waitCalls
+}
+
+func TestDaemonWiringHostCachePrunerTriggersAndStatus(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	cfg := daemonTestConfig(t)
+	cfg.CacheMaxGB = 15
+	cfg.Slots.Little.MaxBusySeconds = 3600
+	fg := newFakeForge()
+	fg.runners["org/app"] = []forge.Runner{
+		{ID: 1, Name: "box-org-app-11111111", Busy: true},
+	}
+	dk := &fakeDocker{
+		pods: []scheduler.PodState{
+			{
+				Name:       "box-org-app-11111111",
+				RunnerName: "box-org-app-11111111",
+				Repo:       "org/app",
+				JobID:      101,
+				SlotClass:  config.SlotLittle,
+				JobClass:   config.SlotLittle,
+				CreatedAt:  now,
+			},
+		},
+	}
+	pruner := &fakeHostCachePruner{
+		cachedBytes: 3 << 30,
+		maxBytes:    cfg.CacheMaxBytes(),
+	}
+
+	d, err := NewDaemon(
+		cfg,
+		fg,
+		dk,
+		fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+		WithClock(func() time.Time { return now }),
+		WithHostCachePruner(pruner, 0),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	if d.hostCachePruneInterval != DefaultHostCachePruneInterval {
+		t.Fatalf("hostCachePruneInterval = %v, want %v when <= 0 passed", d.hostCachePruneInterval, DefaultHostCachePruneInterval)
+	}
+
+	// 1. Startup tick triggers prune and populates CacheBytes / CacheMaxBytes in StatusSnapshot.
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 1 RunOnce() error = %v", err)
+	}
+	if triggers, _ := pruner.counts(); triggers != 1 {
+		t.Fatalf("expected 1 startup trigger, got %d", triggers)
+	}
+	snap := d.Snapshot()
+	if snap.CacheBytes != 3<<30 || snap.CacheMaxBytes != int64(15)<<30 {
+		t.Fatalf("snapshot cache metrics = (%d, %d), want (%d, %d)", snap.CacheBytes, snap.CacheMaxBytes, int64(3)<<30, int64(15)<<30)
+	}
+
+	// 2. Advancing 5m (< 10m) with same pod active does not trigger prune.
+	now = now.Add(5 * time.Minute)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 2 RunOnce() error = %v", err)
+	}
+	if triggers, _ := pruner.counts(); triggers != 1 {
+		t.Fatalf("expected triggers to remain 1 after 5m with active pod, got %d", triggers)
+	}
+
+	// 3. Advancing past 10m interval triggers prune.
+	now = now.Add(6 * time.Minute)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 3 RunOnce() error = %v", err)
+	}
+	if triggers, _ := pruner.counts(); triggers != 2 {
+		t.Fatalf("expected 2 triggers after 11m, got %d", triggers)
+	}
+
+	// 4. ListPods failure preserves prevActivePods and still populates CacheBytes / CacheMaxBytes.
+	now = now.Add(1 * time.Minute)
+	dk.listErr = errors.New("docker unavailable")
+	if _, err := d.RunOnce(context.Background()); err == nil {
+		t.Fatalf("expected ListPods error on tick 4")
+	}
+	if triggers, _ := pruner.counts(); triggers != 2 {
+		t.Fatalf("expected triggers to remain 2 on ListPods failure, got %d", triggers)
+	}
+	errSnap := d.Snapshot()
+	if errSnap.CacheBytes != 3<<30 || errSnap.CacheMaxBytes != int64(15)<<30 {
+		t.Fatalf("error snapshot cache metrics = (%d, %d), want (%d, %d)", errSnap.CacheBytes, errSnap.CacheMaxBytes, int64(3)<<30, int64(15)<<30)
+	}
+
+	// 5. ListPods recovers with pod exited (absent from finalPods): triggers prune despite < 10m since last prune.
+	dk.listErr = nil
+	dk.pods = nil
+	now = now.Add(1 * time.Minute)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 5 RunOnce() error = %v", err)
+	}
+	if triggers, _ := pruner.counts(); triggers != 3 {
+		t.Fatalf("expected 3 triggers after pod exit, got %d", triggers)
+	}
+
+	// 6. Pod reap (cold_quiet) also removes pod from finalPods and triggers prune.
+	now = now.Add(1 * time.Minute)
+	dk.pods = []scheduler.PodState{
+		{
+			Name:       "box-org-app-22222222",
+			RunnerName: "box-org-app-22222222",
+			Repo:       "org/app",
+			JobID:      102,
+			SlotClass:  config.SlotLittle,
+			JobClass:   config.SlotLittle,
+			CreatedAt:  now.Add(-5 * time.Minute),
+		},
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 6 RunOnce() error = %v", err)
+	}
+	// Pod 22222222 was spawned/observed; no prior exit -> still 3.
+	if triggers, _ := pruner.counts(); triggers != 3 {
+		t.Fatalf("expected triggers to remain 3 when new pod appears, got %d", triggers)
+	}
+	// Now reap 22222222 via cold_quiet on next tick (1 minute later).
+	cfg.ColdQuietTicks = 1
+	cfg.BootGraceSeconds = 10
+	d.cfg = cfg
+	fg.runners["org/app"] = []forge.Runner{{ID: 22, Name: "box-org-app-22222222", Busy: false}}
+	now = now.Add(1 * time.Minute)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("tick 7 RunOnce() error = %v", err)
+	}
+	if triggers, _ := pruner.counts(); triggers != 4 {
+		t.Fatalf("expected 4 triggers after pod reap, got %d", triggers)
+	}
+
+	// 7. Daemon.Run() waits for async host cache prune on exit.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = d.Run(ctx)
+	if _, waits := pruner.counts(); waits != 1 {
+		t.Fatalf("expected WaitAsync() called once on Daemon.Run exit, got %d", waits)
 	}
 }

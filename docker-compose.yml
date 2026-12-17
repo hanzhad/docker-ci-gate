@@ -18,6 +18,7 @@ services:
       XDG_CONFIG_HOME: /etc
       XDG_STATE_HOME: /var/lib
       CI_RUNNER_IMAGE: ${CI_RUNNER_IMAGE:-ghcr.io/hanzhad/self-hosted-ci-runners/runner:${CI_RUNNERS_VERSION:-latest}}
+      CI_ORCHESTRATOR_IMAGE: ${CI_ORCHESTRATOR_IMAGE:-ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:${CI_RUNNERS_VERSION:-latest}}
       CI_EGRESS_CONTAINER: ci-egress
       CI_RUNNERS_STATE_DIR: ${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}
       CI_REGISTRY_CACHE_DIR: /var/lib/registry
