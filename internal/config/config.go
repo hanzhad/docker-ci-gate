@@ -123,6 +123,7 @@ type Config struct {
 	ControlAddr             string                `yaml:"control_addr"`
 	ControlSocket           string                `yaml:"control_socket"`
 	Paths                   Paths                 `yaml:"paths"`
+	Forge                   map[string]yaml.Node  `yaml:"forge,omitempty"`
 }
 
 var (
@@ -523,6 +524,40 @@ func (c Config) MaxBusyFor(class SlotClass) time.Duration {
 	return 0
 }
 
+// DecodeForgeConfig decodes provider-specific configuration from c.Forge into target
+// using strict unknown-field checking. It returns (false, nil) when no section exists.
+func (c Config) DecodeForgeConfig(provider string, target any) (bool, error) {
+	if target == nil {
+		return false, errors.New("decode forge config: nil target")
+	}
+	key := strings.ToLower(strings.TrimSpace(provider))
+	if key == "" || len(c.Forge) == 0 {
+		return false, nil
+	}
+	node, found := c.Forge[key]
+	if !found {
+		for k, v := range c.Forge {
+			if strings.ToLower(strings.TrimSpace(k)) == key {
+				node, found = v, true
+				break
+			}
+		}
+	}
+	if !found || node.Kind == 0 || (node.Kind == yaml.ScalarNode && node.Tag == "!!null") {
+		return false, nil
+	}
+	raw, err := yaml.Marshal(&node)
+	if err != nil {
+		return true, fmt.Errorf("marshal forge.%s config: %w", key, err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(target); err != nil && !errors.Is(err, io.EOF) {
+		return true, fmt.Errorf("decode forge.%s config: %w", key, err)
+	}
+	return true, nil
+}
+
 // Validate checks slot counts, resource limits, repository names, and alias targets.
 func (c Config) Validate() error {
 	var errs []error
@@ -649,6 +684,23 @@ func (c Config) Validate() error {
 		}
 		if !isValidSlotClass(target) {
 			errs = append(errs, fmt.Errorf("label_aliases[%q] targets unknown slot class %q", alias, target))
+		}
+	}
+
+	if len(c.Forge) > 0 {
+		seenForge := make(map[string]string, len(c.Forge))
+		for k := range c.Forge {
+			trimmed := strings.TrimSpace(k)
+			if trimmed == "" {
+				errs = append(errs, errors.New("forge contains an empty provider key"))
+				continue
+			}
+			lower := strings.ToLower(trimmed)
+			if prev, exists := seenForge[lower]; exists {
+				errs = append(errs, fmt.Errorf("forge[%q] duplicates %q case-insensitively", k, prev))
+			} else {
+				seenForge[lower] = k
+			}
 		}
 	}
 
