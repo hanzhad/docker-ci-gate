@@ -24,6 +24,7 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/control"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	forgegithub "github.com/hanzhad/self-hosted-ci-runners/internal/forge/github"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/setup"
 )
 
@@ -1349,7 +1350,7 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 			}
 
 			patStore := auth.NewPATStore(cfg.Paths.PATDir, auth.WithTmpfsChecker(func(string) error { return nil }))
-			forgeClient := forge.NewGitHubAdapter(patStore)
+			forgeClient := forgegithub.NewGitHubAdapter(patStore)
 			opts := newDaemonOptions(cfg, "ghcr.io/hanzhad/self-hosted-ci-runners/runner:latest", nil, nil, nil)
 			opts = append(opts, daemon.WithConfigReload(filepath.Join(cfg.Paths.StateDir, "missing-config.yaml")))
 			d, err := daemon.NewDaemon(cfg, forgeClient, dockerClient, patStore, opts...)
@@ -1567,7 +1568,7 @@ func TestCLIVMDaemonClientAndOptionsWiring(t *testing.T) {
 			}
 
 			patStore := auth.NewPATStore(cfg.Paths.PATDir, auth.WithTmpfsChecker(func(string) error { return nil }))
-			d, err := daemon.NewDaemon(cfg, forge.NewGitHubAdapter(patStore), client, patStore, opts...)
+			d, err := daemon.NewDaemon(cfg, forgegithub.NewGitHubAdapter(patStore), client, patStore, opts...)
 			if err != nil {
 				t.Fatalf("NewDaemon(%s): %v", prof, err)
 			}
@@ -1575,5 +1576,27 @@ func TestCLIVMDaemonClientAndOptionsWiring(t *testing.T) {
 				t.Fatalf("NewDaemon(%s) returned nil", prof)
 			}
 		})
+	}
+}
+
+func TestNewDaemonForgeClientResolvesGitHubProvider(t *testing.T) {
+	reg, err := newForgeRegistry()
+	if err != nil {
+		t.Fatalf("newForgeRegistry(): %v", err)
+	}
+	p, err := reg.Get(forgegithub.ProviderName)
+	if err != nil {
+		t.Fatalf("Get(github): %v", err)
+	}
+	if p.Name() != forgegithub.ProviderName {
+		t.Fatalf("provider Name() = %q, want %q", p.Name(), forgegithub.ProviderName)
+	}
+	patStore := auth.NewPATStore(t.TempDir(), auth.WithTmpfsChecker(func(string) error { return nil }))
+	client, err := newDaemonForgeClient(patStore)
+	if err != nil {
+		t.Fatalf("newDaemonForgeClient(): %v", err)
+	}
+	if client == nil {
+		t.Fatal("newDaemonForgeClient() returned nil client")
 	}
 }
