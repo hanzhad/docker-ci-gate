@@ -274,46 +274,56 @@ func (a *GitHubAdapter) ListQueuedRuns(ctx context.Context, repo string) ([]Work
 	}
 
 	expectedPath := a.expectedAPIPath(fmt.Sprintf("/repos/%s/%s/actions/runs", owner, repoName))
+	pageURL := a.endpointURL(fmt.Sprintf("/repos/%s/%s/actions/runs?per_page=30", owner, repoName))
 	seen := make(map[int64]WorkflowRun)
 
-	for _, status := range []string{"queued", "in_progress"} {
-		pageURL := a.endpointURL(fmt.Sprintf("/repos/%s/%s/actions/runs?status=%s&per_page=100", owner, repoName, status))
-		for page := 1; ; page++ {
-			if page > a.maxPages {
-				return nil, fmt.Errorf("%w: runs exceeded %d pages", ErrPaginationLimit, a.maxPages)
-			}
-			res, err := a.doCachedGet(ctx, ownerKey, pageURL, true)
-			if err != nil {
-				return nil, err
-			}
-			if res.statusCode != http.StatusOK && res.statusCode != http.StatusNotModified {
-				return nil, fmt.Errorf("%w: GET runs returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
-			}
-
-			var payload struct {
-				WorkflowRuns []wireWorkflowRun `json:"workflow_runs"`
-			}
-			if err := json.Unmarshal(res.body, &payload); err != nil {
-				a.dropETag(ownerKey, pageURL)
-				return nil, fmt.Errorf("decode workflow runs: %w", err)
-			}
-			for _, wr := range payload.WorkflowRuns {
-				run := wr.toDomain()
-				seen[run.ID] = run
-			}
-
-			nextURL, err := a.nextPageURL(res.linkHeader, expectedPath)
-			if err != nil {
-				return nil, err
-			}
-			if nextURL == "" {
-				break
-			}
-			if page >= a.maxPages {
-				return nil, fmt.Errorf("%w: runs exceeded %d pages", ErrPaginationLimit, a.maxPages)
-			}
-			pageURL = nextURL
+	for page := 1; ; page++ {
+		if page > a.maxPages {
+			return nil, fmt.Errorf("%w: runs exceeded %d pages", ErrPaginationLimit, a.maxPages)
 		}
+		res, err := a.doCachedGet(ctx, ownerKey, pageURL, true)
+		if err != nil {
+			return nil, err
+		}
+		if res.statusCode != http.StatusOK && res.statusCode != http.StatusNotModified {
+			return nil, fmt.Errorf("%w: GET runs returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
+		}
+
+		var payload struct {
+			WorkflowRuns []wireWorkflowRun `json:"workflow_runs"`
+		}
+		if err := json.Unmarshal(res.body, &payload); err != nil {
+			a.dropETag(ownerKey, pageURL)
+			return nil, fmt.Errorf("decode workflow runs: %w", err)
+		}
+		if len(payload.WorkflowRuns) == 0 {
+			break
+		}
+
+		allActive := true
+		for _, wr := range payload.WorkflowRuns {
+			if wr.Status != "queued" && wr.Status != "in_progress" {
+				allActive = false
+				continue
+			}
+			run := wr.toDomain()
+			seen[run.ID] = run
+		}
+		if !allActive {
+			break
+		}
+
+		nextURL, err := a.nextPageURL(res.linkHeader, expectedPath)
+		if err != nil {
+			return nil, err
+		}
+		if nextURL == "" {
+			break
+		}
+		if page >= a.maxPages {
+			return nil, fmt.Errorf("%w: runs exceeded %d pages", ErrPaginationLimit, a.maxPages)
+		}
+		pageURL = nextURL
 	}
 
 	runs := make([]WorkflowRun, 0, len(seen))
