@@ -1,4 +1,4 @@
-# Unified v2 Kata micro-VM runner image (tini PID 1 + ci-pod-init + inner dockerd).
+# Unified Kata micro-VM runner image (tini PID 1 + ci-pod-init + inner dockerd).
 FROM --platform=$BUILDPLATFORM golang:1.25 AS podinit-builder
 
 ARG TARGETARCH

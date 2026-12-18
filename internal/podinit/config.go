@@ -54,7 +54,7 @@ type PodConfig struct {
 	RunnerBin         string
 }
 
-// ConfigFromEnv builds PodConfig from environment variables with v2 defaults.
+// ConfigFromEnv builds PodConfig from environment variables with defaults.
 func ConfigFromEnv(getenv func(string) string) PodConfig {
 	ephemeralGB := DefaultEphemeralSizeGB
 	if raw := strings.TrimSpace(getenv("EPHEMERAL_SIZE_GB")); raw != "" {

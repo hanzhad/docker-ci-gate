@@ -21,7 +21,7 @@ type CanaryConfig struct {
 	DialTimeout           time.Duration
 }
 
-// DefaultCanaryConfig returns the standard v2 negative-probe set.
+// DefaultCanaryConfig returns the standard negative-probe set.
 func DefaultCanaryConfig(proxyURL, registryMirrorURL string) CanaryConfig {
 	return CanaryConfig{
 		ProxyURL:          proxyURL,

@@ -81,7 +81,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 	case "initialize":
 		ver := s.Version
 		if ver == "" {
-			ver = "v2.0.0-dev"
+			ver = "dev"
 		}
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -106,7 +106,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 				"tools": []map[string]any{
 					{
 						"name":        "ci_status",
-						"description": "Return the current ci-runners v2 status snapshot from the Control API.",
+						"description": "Return the current ci-runners status snapshot from the Control API.",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
 					{

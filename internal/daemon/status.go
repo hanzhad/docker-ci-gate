@@ -11,8 +11,8 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
 )
 
-// StatusSchemaVersion is the JSON schema version for v2 status responses.
-const StatusSchemaVersion = 2
+// StatusSchemaVersion is the JSON schema version for status responses.
+const StatusSchemaVersion = 1
 
 // SlotStatus describes capacity, usage, and limits for one runner slot class.
 type SlotStatus struct {
@@ -60,7 +60,7 @@ type RepoStatus struct {
 	PollOK  bool   `json:"poll_ok"`
 }
 
-// StatusSnapshot is the v2 daemon status payload served by internal/control.
+// StatusSnapshot is the daemon status payload served by internal/control.
 type StatusSnapshot struct {
 	Schema            int                             `json:"schema"`
 	TS                time.Time                       `json:"ts"`
