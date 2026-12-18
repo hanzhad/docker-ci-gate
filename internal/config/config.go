@@ -531,31 +531,28 @@ func (c Config) DecodeForgeConfig(provider string, target any) (bool, error) {
 		return false, errors.New("decode forge config: nil target")
 	}
 	key := strings.ToLower(strings.TrimSpace(provider))
-	if key == "" || len(c.Forge) == 0 {
+	if key == "" {
 		return false, nil
 	}
-	node, found := c.Forge[key]
-	if !found {
-		for k, v := range c.Forge {
-			if strings.ToLower(strings.TrimSpace(k)) == key {
-				node, found = v, true
-				break
-			}
+	for k, node := range c.Forge {
+		if strings.ToLower(strings.TrimSpace(k)) != key {
+			continue
 		}
+		if node.Kind == 0 || (node.Kind == yaml.ScalarNode && node.Tag == "!!null") {
+			return false, nil
+		}
+		raw, err := yaml.Marshal(&node)
+		if err != nil {
+			return true, fmt.Errorf("marshal forge.%s config: %w", key, err)
+		}
+		dec := yaml.NewDecoder(bytes.NewReader(raw))
+		dec.KnownFields(true)
+		if err := dec.Decode(target); err != nil && !errors.Is(err, io.EOF) {
+			return true, fmt.Errorf("decode forge.%s config: %w", key, err)
+		}
+		return true, nil
 	}
-	if !found || node.Kind == 0 || (node.Kind == yaml.ScalarNode && node.Tag == "!!null") {
-		return false, nil
-	}
-	raw, err := yaml.Marshal(&node)
-	if err != nil {
-		return true, fmt.Errorf("marshal forge.%s config: %w", key, err)
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(target); err != nil && !errors.Is(err, io.EOF) {
-		return true, fmt.Errorf("decode forge.%s config: %w", key, err)
-	}
-	return true, nil
+	return false, nil
 }
 
 // Validate checks slot counts, resource limits, repository names, and alias targets.

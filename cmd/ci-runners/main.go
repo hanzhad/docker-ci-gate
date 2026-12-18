@@ -249,7 +249,14 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	forgeClient, err := provider.NewClient(forge.ClientConfig{Tokens: patStore})
+	var tokenProvider auth.TokenProvider = patStore
+	if ghProvider, ok := provider.(*forgegithub.Provider); ok {
+		secrets := auth.NewSecretStore(filepath.Join(cfg.Paths.RunDir, "secrets.d"))
+		if tokenProvider, err = ghProvider.NewTokenProvider(cfg, secrets, patStore); err != nil {
+			return fmt.Errorf("configure forge token provider (%s): %w", provider.Name(), err)
+		}
+	}
+	forgeClient, err := provider.NewClient(forge.ClientConfig{Tokens: tokenProvider})
 	if err != nil {
 		return fmt.Errorf("create forge client (%s): %w", provider.Name(), err)
 	}
@@ -258,7 +265,7 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		if vmErr != nil {
 			return vmErr
 		}
-		return serveDaemon(cfg, allowNonLoopback, apiToken, forgeClient, vmClient, patStore, vmOpts, logf)
+		return serveDaemon(cfg, allowNonLoopback, apiToken, forgeClient, vmClient, tokenProvider, vmOpts, logf)
 	}
 	dockerClient := newDaemonDockerClient(cfg, runnerImage)
 
@@ -299,7 +306,7 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		opts = append(opts, daemon.WithRegistryCacheCap(regCapper, daemon.DefaultRegistryCapInterval))
 	}
 
-	return serveDaemon(cfg, allowNonLoopback, apiToken, forgeClient, dockerClient, patStore, opts, logf)
+	return serveDaemon(cfg, allowNonLoopback, apiToken, forgeClient, dockerClient, tokenProvider, opts, logf)
 }
 
 func newForgeRegistry() (*forge.Registry, error) {
@@ -467,6 +474,10 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 	fs.StringVar(&timeoutRaw, "timeout", auth.DefaultUnlockTimeout.String(), "Timeout for --wait retries")
 	fs.StringVar(&patDir, "pat-dir", deps.defaultPATDir, "PAT directory")
 	fs.StringVar(&githubURL, "github-url", deps.defaultGitHubURL, "GitHub REST API base URL")
+	appUnlock := fs.Bool("app", false, "Unlock GitHub App PEM private key into RAM secret store")
+	appID := fs.Int64("app-id", 0, "GitHub App ID (defaults to forge.github.app_id from config)")
+	secretsDir := fs.String("secrets-dir", auth.DefaultSecretsDir, "RAM secrets directory for --app")
+	configPath := fs.String("config", "", "Path to config.yaml")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -486,6 +497,9 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 	provider, err := defaultForgeProvider()
 	if err != nil {
 		return err
+	}
+	if *appUnlock {
+		return runAppUnlock(context.Background(), provider, *configPath, *secretsDir, githubURL, *appID, stdin, stdout, deps)
 	}
 
 	client := &auth.UnlockClient{
@@ -515,6 +529,37 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 	}
 
 	if err := client.Unlock(ctx, opts); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(stdout, "unlocked")
+	return nil
+}
+
+func runAppUnlock(ctx context.Context, provider forge.Provider, configPath, secretsDir, githubURL string, appID int64, stdin io.Reader, stdout io.Writer, deps cliDeps) error {
+	ghProvider, ok := provider.(*forgegithub.Provider)
+	if !ok {
+		return fmt.Errorf("provider %q does not support GitHub App unlock", provider.Name())
+	}
+	if appID <= 0 {
+		cfg, err := config.Load(configPath)
+		if err != nil {
+			return fmt.Errorf("load config for --app: %w", err)
+		}
+		var appCfg forgegithub.AppConfig
+		if _, err := cfg.DecodeForgeConfig(forgegithub.ProviderName, &appCfg); err != nil {
+			return err
+		}
+		appID = appCfg.AppID
+	}
+	pemBytes, err := io.ReadAll(io.LimitReader(stdin, 64*1024+1))
+	if err != nil {
+		return fmt.Errorf("read PEM private key from stdin: %w", err)
+	}
+	defer clear(pemBytes)
+	if _, _, err := ghProvider.NewAppValidator(appID, githubURL).Validate(ctx, pemBytes); err != nil {
+		return err
+	}
+	if err := auth.NewSecretStore(secretsDir, auth.WithSecretTmpfsChecker(deps.tmpfsChecker)).Set(forgegithub.AppSecretNamespace, forgegithub.AppPrivateKeySecret, pemBytes); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintln(stdout, "unlocked")
