@@ -390,7 +390,7 @@ func TestManagerSingleFlightAndHelperInvocation(t *testing.T) {
 	mgr := New(Config{
 		VolumeName:  DefaultVolumeName,
 		MaxBytes:    20 << 30,
-		HelperImage: "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v2",
+		HelperImage: "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:latest",
 		Runner:      runner,
 		Logf: func(format string, args ...any) {
 			logMu.Lock()
@@ -428,7 +428,7 @@ func TestManagerSingleFlightAndHelperInvocation(t *testing.T) {
 	wantRun := []string{
 		"run", "--rm", "--network", "none", "--user", "0:0",
 		"-v", "ci-runner-cache:/mnt/cache:rw",
-		"ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v2",
+		"ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:latest",
 		"cache-prune-helper",
 		"--dir", "/mnt/cache",
 		"--max-bytes", fmt.Sprintf("%d", int64(20)<<30),

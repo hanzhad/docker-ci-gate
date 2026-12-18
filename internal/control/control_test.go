@@ -258,15 +258,15 @@ func TestTCPServerSecurityAndRouting(t *testing.T) {
 
 	// Unauthenticated healthz succeeds with valid loopback Host (ephemeral :0 port and localhost).
 	for _, host := range []string{"127.0.0.1:" + port, "localhost:" + port, "127.0.0.1"} {
-		resp, body := doTCPRequest(t, tcpAddr, http.MethodGet, "/v2/healthz", host, "", nil)
+		resp, body := doTCPRequest(t, tcpAddr, http.MethodGet, "/healthz", host, "", nil)
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET /v2/healthz host=%q status=%d body=%s", host, resp.StatusCode, body)
+			t.Fatalf("GET /healthz host=%q status=%d body=%s", host, resp.StatusCode, body)
 		}
 	}
 
 	// Invalid Host headers (wrong port, external host) are rejected with 403 even on healthz.
 	for _, badHost := range []string{"127.0.0.1:9999", "localhost:1", "evil.example.com:" + port, "127.0.0.1.evil.com:" + port} {
-		resp, _ := doTCPRequest(t, tcpAddr, http.MethodGet, "/v2/healthz", badHost, "", nil)
+		resp, _ := doTCPRequest(t, tcpAddr, http.MethodGet, "/healthz", badHost, "", nil)
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for bad Host %q, got %d", badHost, resp.StatusCode)
 		}
@@ -280,11 +280,11 @@ func TestTCPServerSecurityAndRouting(t *testing.T) {
 		{"Sec-Fetch-Dest": "empty"},
 	}
 	for _, hdrs := range forbiddenHeaders {
-		resp, _ := doTCPRequest(t, tcpAddr, http.MethodGet, "/v2/healthz", tcpAddr, "", hdrs)
+		resp, _ := doTCPRequest(t, tcpAddr, http.MethodGet, "/healthz", tcpAddr, "", hdrs)
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for browser header %v on healthz, got %d", hdrs, resp.StatusCode)
 		}
-		resp, _ = doTCPRequest(t, tcpAddr, http.MethodGet, "/v2/status", tcpAddr, tok.Value(), hdrs)
+		resp, _ = doTCPRequest(t, tcpAddr, http.MethodGet, "/status", tcpAddr, tok.Value(), hdrs)
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for browser header %v on status, got %d", hdrs, resp.StatusCode)
 		}
@@ -299,9 +299,9 @@ func TestTCPServerSecurityAndRouting(t *testing.T) {
 		method string
 		path   string
 	}{
-		{http.MethodGet, "/v2/status"},
-		{http.MethodPost, "/v2/pause"},
-		{http.MethodPost, "/v2/resume"},
+		{http.MethodGet, "/status"},
+		{http.MethodPost, "/pause"},
+		{http.MethodPost, "/resume"},
 	} {
 		resp, _ := doTCPRequest(t, tcpAddr, tc.method, tc.path, tcpAddr, "", nil)
 		if resp.StatusCode != http.StatusUnauthorized {
@@ -316,29 +316,29 @@ func TestTCPServerSecurityAndRouting(t *testing.T) {
 		}
 	}
 
-	// Authenticated GET /v2/status succeeds and exposes zero PAT secrets.
-	resp, body := doTCPRequest(t, tcpAddr, http.MethodGet, "/v2/status", tcpAddr, tok.Value(), nil)
+	// Authenticated GET /status succeeds and exposes zero PAT secrets.
+	resp, body := doTCPRequest(t, tcpAddr, http.MethodGet, "/status", tcpAddr, tok.Value(), nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /v2/status status=%d body=%s", resp.StatusCode, body)
+		t.Fatalf("GET /status status=%d body=%s", resp.StatusCode, body)
 	}
 	if strings.Contains(string(body), tok.Value()) {
-		t.Fatalf("/v2/status leaked api.token")
+		t.Fatalf("/status leaked api.token")
 	}
 
-	// Authenticated POST /v2/pause and POST /v2/resume update daemon pause state.
-	resp, _ = doTCPRequest(t, tcpAddr, http.MethodPost, "/v2/pause", tcpAddr, tok.Value(), nil)
+	// Authenticated POST /pause and POST /resume update daemon pause state.
+	resp, _ = doTCPRequest(t, tcpAddr, http.MethodPost, "/pause", tcpAddr, tok.Value(), nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v2/pause status=%d", resp.StatusCode)
+		t.Fatalf("POST /pause status=%d", resp.StatusCode)
 	}
 	if !ctrl.Snapshot().Paused {
-		t.Fatalf("expected Paused=true after POST /v2/pause")
+		t.Fatalf("expected Paused=true after POST /pause")
 	}
-	resp, _ = doTCPRequest(t, tcpAddr, http.MethodPost, "/v2/resume", tcpAddr, tok.Value(), nil)
+	resp, _ = doTCPRequest(t, tcpAddr, http.MethodPost, "/resume", tcpAddr, tok.Value(), nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v2/resume status=%d", resp.StatusCode)
+		t.Fatalf("POST /resume status=%d", resp.StatusCode)
 	}
 	if ctrl.Snapshot().Paused {
-		t.Fatalf("expected Paused=false after POST /v2/resume")
+		t.Fatalf("expected Paused=false after POST /resume")
 	}
 
 	// Wrong HTTP methods return 405 with Allow header.
@@ -347,10 +347,10 @@ func TestTCPServerSecurityAndRouting(t *testing.T) {
 		path   string
 		allow  string
 	}{
-		{http.MethodPost, "/v2/healthz", http.MethodGet},
-		{http.MethodPost, "/v2/status", http.MethodGet},
-		{http.MethodGet, "/v2/pause", http.MethodPost},
-		{http.MethodGet, "/v2/resume", http.MethodPost},
+		{http.MethodPost, "/healthz", http.MethodGet},
+		{http.MethodPost, "/status", http.MethodGet},
+		{http.MethodGet, "/pause", http.MethodPost},
+		{http.MethodGet, "/resume", http.MethodPost},
 	}
 	for _, mc := range methodChecks {
 		resp, _ := doTCPRequest(t, tcpAddr, mc.method, mc.path, tcpAddr, tok.Value(), nil)
@@ -363,7 +363,7 @@ func TestTCPServerSecurityAndRouting(t *testing.T) {
 	}
 
 	// Unsupported legacy route returns 404.
-	legacyRemovedPath := "/v2/" + "bud" + "get"
+	legacyRemovedPath := "/" + "bud" + "get"
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		resp, _ := doTCPRequest(t, tcpAddr, method, legacyRemovedPath, tcpAddr, tok.Value(), nil)
 		if resp.StatusCode != http.StatusNotFound {
@@ -401,25 +401,25 @@ func TestUnixSocketControlAPIAndPermissions(t *testing.T) {
 	}
 
 	// Unix socket serves healthz, status, pause, resume without Bearer auth.
-	resp, err := unixClient.Get("http://localhost/v2/status")
+	resp, err := unixClient.Get("http://localhost/status")
 	if err != nil {
-		t.Fatalf("unix GET /v2/status: %v", err)
+		t.Fatalf("unix GET /status: %v", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("unix GET /v2/status status=%d", resp.StatusCode)
+		t.Fatalf("unix GET /status status=%d", resp.StatusCode)
 	}
 
-	resp, err = unixClient.Post("http://localhost/v2/pause", "application/json", nil)
+	resp, err = unixClient.Post("http://localhost/pause", "application/json", nil)
 	if err != nil {
-		t.Fatalf("unix POST /v2/pause: %v", err)
+		t.Fatalf("unix POST /pause: %v", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !ctrl.Snapshot().Paused {
-		t.Fatalf("unix POST /v2/pause failed: status=%d paused=%t", resp.StatusCode, ctrl.Snapshot().Paused)
+		t.Fatalf("unix POST /pause failed: status=%d paused=%t", resp.StatusCode, ctrl.Snapshot().Paused)
 	}
 
-	legacyRemovedPath := "/v2/" + "bud" + "get"
+	legacyRemovedPath := "/" + "bud" + "get"
 	resp, err = unixClient.Post("http://localhost"+legacyRemovedPath, "application/json", nil)
 	if err != nil {
 		t.Fatalf("unix POST %s: %v", legacyRemovedPath, err)
@@ -456,8 +456,8 @@ func TestServerRejectsNonLoopbackTCPAddr(t *testing.T) {
 	}
 }
 
-func TestStatusSnapshotMatchesStatusV2Schema(t *testing.T) {
-	schemaPath := filepath.Join("..", "..", "status.v2.schema.json")
+func TestStatusSnapshotMatchesStatusSchema(t *testing.T) {
+	schemaPath := filepath.Join("..", "..", "status.schema.json")
 	rawSchema, err := os.ReadFile(schemaPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", schemaPath, err)
@@ -469,10 +469,10 @@ func TestStatusSnapshotMatchesStatusV2Schema(t *testing.T) {
 	if got, _ := schema["$schema"].(string); got != "https://json-schema.org/draft/2020-12/schema" {
 		t.Fatalf("unexpected $schema %q", got)
 	}
-	if got, _ := schema["$id"].(string); got != "https://github.com/hanzhad/self-hosted-ci-runners/blob/main/status.v2.schema.json" {
+	if got, _ := schema["$id"].(string); got != "https://github.com/hanzhad/self-hosted-ci-runners/blob/main/status.schema.json" {
 		t.Fatalf("unexpected $id %q", got)
 	}
-	if got, _ := schema["title"].(string); got != "ci-runners status --json (v2)" {
+	if got, _ := schema["title"].(string); got != "ci-runners status --json" {
 		t.Fatalf("unexpected title %q", got)
 	}
 
@@ -491,14 +491,14 @@ func TestStatusSnapshotMatchesStatusV2Schema(t *testing.T) {
 			tok := loadTestAPIToken(t)
 			srv, _ := startTestServer(t, ctrl, tok, false)
 
-			resp, body := doTCPRequest(t, srv.TCPAddr(), http.MethodGet, "/v2/status", srv.TCPAddr(), tok.Value(), nil)
+			resp, body := doTCPRequest(t, srv.TCPAddr(), http.MethodGet, "/status", srv.TCPAddr(), tok.Value(), nil)
 			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("GET /v2/status status=%d body=%s", resp.StatusCode, body)
+				t.Fatalf("GET /status status=%d body=%s", resp.StatusCode, body)
 			}
 
 			var doc any
 			if err := json.Unmarshal(body, &doc); err != nil {
-				t.Fatalf("unmarshal /v2/status JSON: %v", err)
+				t.Fatalf("unmarshal /status JSON: %v", err)
 			}
 
 			// Verify empty collections serialize as [] / {}, never null.
@@ -517,7 +517,7 @@ func TestStatusSnapshotMatchesStatusV2Schema(t *testing.T) {
 			}
 
 			if err := validateAgainstJSONSchema(schema, schema, doc, "$"); err != nil {
-				t.Fatalf("StatusSnapshot failed status.v2.schema.json validation: %v\npayload: %s", err, body)
+				t.Fatalf("StatusSnapshot failed status.schema.json validation: %v\npayload: %s", err, body)
 			}
 		})
 	}
@@ -536,9 +536,9 @@ func TestStatusSnapshotMatchesStatusV2Schema(t *testing.T) {
 
 	var badVersion map[string]any
 	_ = json.Unmarshal(validBytes, &badVersion)
-	badVersion["schema"] = float64(1)
+	badVersion["schema"] = float64(2)
 	if err := validateAgainstJSONSchema(schema, schema, badVersion, "$"); err == nil {
-		t.Fatalf("expected schema validation to reject schema != 2")
+		t.Fatalf("expected schema validation to reject schema != 1")
 	}
 
 	var badNullArray map[string]any
@@ -770,7 +770,7 @@ func TestControlAndSchemaHaveNoExcludedTermsOrPATLeak(t *testing.T) {
 	paths := []string{
 		"server.go",
 		"control_test.go",
-		filepath.Join("..", "..", "status.v2.schema.json"),
+		filepath.Join("..", "..", "status.schema.json"),
 	}
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
@@ -830,15 +830,15 @@ func TestUnixSocketRejectsLiveServerAndCleansStaleSocket(t *testing.T) {
 			},
 		},
 	}
-	resp, err := unixClient.Get("http://unix/v2/healthz")
+	resp, err := unixClient.Get("http://unix/healthz")
 	if err != nil {
 		_ = srvA.Shutdown(context.Background())
-		t.Fatalf("srvA GET /v2/healthz failed: %v", err)
+		t.Fatalf("srvA GET /healthz failed: %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = srvA.Shutdown(context.Background())
-		t.Fatalf("srvA GET /v2/healthz status = %d, want 200", resp.StatusCode)
+		t.Fatalf("srvA GET /healthz status = %d, want 200", resp.StatusCode)
 	}
 
 	if err := srvA.Shutdown(context.Background()); err != nil {
@@ -865,15 +865,15 @@ func TestUnixSocketRejectsLiveServerAndCleansStaleSocket(t *testing.T) {
 	if err := srvC.Start(); err != nil {
 		t.Fatalf("srvC.Start() over stale socket failed: %v", err)
 	}
-	resp, err = unixClient.Get("http://unix/v2/healthz")
+	resp, err = unixClient.Get("http://unix/healthz")
 	if err != nil {
 		_ = srvC.Shutdown(context.Background())
-		t.Fatalf("srvC GET /v2/healthz failed: %v", err)
+		t.Fatalf("srvC GET /healthz failed: %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = srvC.Shutdown(context.Background())
-		t.Fatalf("srvC GET /v2/healthz status = %d, want 200", resp.StatusCode)
+		t.Fatalf("srvC GET /healthz status = %d, want 200", resp.StatusCode)
 	}
 	if err := srvC.Shutdown(context.Background()); err != nil {
 		t.Fatalf("srvC.Shutdown(): %v", err)
@@ -929,15 +929,15 @@ func TestUnixSocketShutdownDoesNotRemoveReplacedSocket(t *testing.T) {
 			},
 		},
 	}
-	resp, err := unixClient.Get("http://unix/v2/healthz")
+	resp, err := unixClient.Get("http://unix/healthz")
 	if err != nil {
 		_ = srvB.Shutdown(context.Background())
-		t.Fatalf("srvB GET /v2/healthz failed after srvA.Shutdown: %v", err)
+		t.Fatalf("srvB GET /healthz failed after srvA.Shutdown: %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = srvB.Shutdown(context.Background())
-		t.Fatalf("srvB GET /v2/healthz status = %d, want 200", resp.StatusCode)
+		t.Fatalf("srvB GET /healthz status = %d, want 200", resp.StatusCode)
 	}
 
 	if err := srvB.Shutdown(context.Background()); err != nil {
@@ -945,5 +945,42 @@ func TestUnixSocketShutdownDoesNotRemoveReplacedSocket(t *testing.T) {
 	}
 	if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected socket %q removed after srvB.Shutdown, got err=%v", sockPath, err)
+	}
+}
+
+func TestLegacyV2RoutesReturnNotFound(t *testing.T) {
+	now := time.Date(2026, 12, 12, 19, 0, 0, 0, time.UTC)
+	ctrl := &stubController{snapshot: newEmptyTestSnapshot(now)}
+	tok := loadTestAPIToken(t)
+	srv, _ := startTestServer(t, ctrl, tok, false)
+	tcpAddr := srv.TCPAddr()
+
+	legacyRoutes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v2/health"},
+		{http.MethodGet, "/v2/healthz"},
+		{http.MethodGet, "/v2/status"},
+		{http.MethodPost, "/v2/pause"},
+		{http.MethodPost, "/v2/resume"},
+	}
+	for _, tc := range legacyRoutes {
+		resp, body := doTCPRequest(t, tcpAddr, tc.method, tc.path, tcpAddr, tok.Value(), nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s %s: expected 404, got %d body=%s", tc.method, tc.path, resp.StatusCode, body)
+		}
+	}
+
+	resp, body := doTCPRequest(t, tcpAddr, http.MethodGet, "/status", tcpAddr, tok.Value(), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /status: expected 200, got %d body=%s", resp.StatusCode, body)
+	}
+	var got daemon.StatusSnapshot
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal /status JSON: %v", err)
+	}
+	if got.Schema != 1 {
+		t.Fatalf("GET /status: expected Schema == 1, got %d", got.Schema)
 	}
 }

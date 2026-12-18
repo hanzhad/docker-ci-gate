@@ -1,4 +1,4 @@
-# Operations Runbook (v2)
+# Operations Runbook
 
 This runbook covers multi-host setup, configuration, RAM-only PAT unlock, troubleshooting, and `delivery-gate` integration for `self-hosted-ci-runners`. Every host runs standalone without Kubernetes, inbound webhooks, or a central coordinator, and polls GitHub outbound with a unique `host_tag`.
 
@@ -239,8 +239,8 @@ On macOS (`darwin`), `ci-runners unlock --stdin` forwards stdin via `limactl she
 Run these commands to verify readiness, control reachability, and active pods:
 
 - `ci-runners setup [--profile <profile>] [--config <path>]`: checks host prerequisites for the selected profile.
-- `ci-runners doctor [--profile <profile>] [--config <path>]`: checks host readiness, validates `config.yaml`, and probes `/v2/health`.
-- `ci-runners status [--json]`: prints lock state, pause state, `little`/`big`/`mega` usage, pods, queue, `cache_bytes`, `cache_max_bytes`, and rate limits (`status.v2.schema.json`).
+- `ci-runners doctor [--profile <profile>] [--config <path>]`: checks host readiness, validates `config.yaml`, and probes `/health`.
+- `ci-runners status [--json]`: prints lock state, pause state, `little`/`big`/`mega` usage, pods, queue, `cache_bytes`, `cache_max_bytes`, and rate limits (`status.schema.json`).
 - `ci-runners pause` / `ci-runners resume`: pauses or resumes new pod launches without killing active jobs.
 - `docker compose logs -f orchestrator`: streams polling, scheduling, and pod lifecycle logs.
 

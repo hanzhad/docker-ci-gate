@@ -118,4 +118,4 @@ This architecture leaves the following repository contracts and documents unchan
 - `host_tag` configuration validation and matching rules in `internal/config/config.go` and `internal/scheduler/planner.go`.
 - `X64` and `ARM64` architecture mapping (`hostArchLabel`) and matching rules.
 - `docs/optimizing-jobs.md` (must remain unmodified).
-- `status.v2.schema.json` and `StatusSnapshot` JSON schema fields (`additionalProperties: false`).
+- `status.schema.json` and `StatusSnapshot` JSON schema fields (`additionalProperties: false`).

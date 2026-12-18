@@ -369,7 +369,7 @@ func TestSockProxyHalfCloseAndControlRelay(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	rawHTTP := "GET /v2/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	rawHTTP := "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 	code = runCLI([]string{"_sock-proxy", "--socket", apiSock}, strings.NewReader(rawHTTP), &stdout, &stderr, defaultCLIDeps())
 	if code != 0 {
 		t.Fatalf("_sock-proxy HTTP relay failed: code=%d stderr=%s", code, stderr.String())
@@ -803,7 +803,7 @@ func TestCLISetupAndDoctorCommands(t *testing.T) {
 		t.Fatalf("expected remediation in setup stdout, got %q", stdout.String())
 	}
 
-	// 3. ci-runners doctor --json with healthy Control API /v2/health and valid --config -> exit 0
+	// 3. ci-runners doctor --json with healthy Control API /health and valid --config -> exit 0
 	cfgPath := filepath.Join(dir, "config.yaml")
 	cfgYAML := "host_tag: test-host\nrepos:\n  - acme/demo\ncontrol_socket: " + sockPath + "\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
