@@ -59,7 +59,7 @@ func defaultCLIDeps() cliDeps {
 		defaultTCPAddr:    control.DefaultTCPAddr,
 		defaultTokenFile:  paths.APITokenFile,
 		defaultPATDir:     auth.DefaultPATDir,
-		defaultGitHubURL:  auth.DefaultGitHubAPIURL,
+		defaultGitHubURL:  forgegithub.DefaultGitHubAPIURL,
 		httpTimeout:       15 * time.Second,
 	}
 }
@@ -236,9 +236,13 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	}
 
 	patStore := auth.NewPATStore(cfg.Paths.PATDir)
-	forgeClient, err := newDaemonForgeClient(patStore)
+	provider, err := defaultForgeProvider()
 	if err != nil {
 		return err
+	}
+	forgeClient, err := provider.NewClient(forge.ClientConfig{Tokens: patStore})
+	if err != nil {
+		return fmt.Errorf("create forge client (%s): %w", provider.Name(), err)
 	}
 	if cfg.EffectiveRuntimeProfile().IsVM() {
 		vmClient, vmOpts, vmErr := buildVMDaemonClientAndOptions(cfg, runnerImage, logf)
@@ -256,7 +260,7 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	gitSeedMgr := daemon.NewLocalGitSeedManager(
 		filepath.Join(cfg.Paths.StateDir, "mirrors"),
 		filepath.Join(cfg.Paths.StateDir, "scratch"),
-	).WithLogger(logf)
+	).WithRemoteURL(provider.GitRemoteURL).WithLogger(logf)
 	if hostStateDir := strings.TrimSpace(os.Getenv("CI_RUNNERS_STATE_DIR")); hostStateDir != "" {
 		gitSeedMgr.WithHostScratchRoot(filepath.Join(hostStateDir, "scratch"))
 	}
@@ -297,7 +301,7 @@ func newForgeRegistry() (*forge.Registry, error) {
 	return reg, nil
 }
 
-func newDaemonForgeClient(tokens forge.TokenSource) (forge.Client, error) {
+func defaultForgeProvider() (forge.Provider, error) {
 	reg, err := newForgeRegistry()
 	if err != nil {
 		return nil, fmt.Errorf("register forge providers: %w", err)
@@ -305,6 +309,14 @@ func newDaemonForgeClient(tokens forge.TokenSource) (forge.Client, error) {
 	provider, err := reg.Default()
 	if err != nil {
 		return nil, fmt.Errorf("resolve forge provider: %w", err)
+	}
+	return provider, nil
+}
+
+func newDaemonForgeClient(tokens forge.TokenSource) (forge.Client, error) {
+	provider, err := defaultForgeProvider()
+	if err != nil {
+		return nil, err
 	}
 	client, err := provider.NewClient(forge.ClientConfig{Tokens: tokens})
 	if err != nil {
@@ -462,9 +474,15 @@ func runUnlockCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps
 		return fmt.Errorf("invalid --timeout %q: %w", timeoutRaw, err)
 	}
 
+	provider, err := defaultForgeProvider()
+	if err != nil {
+		return err
+	}
+
 	client := &auth.UnlockClient{
 		PATDir:        patDir,
 		GitHubBaseURL: githubURL,
+		Validator:     provider.NewValidator(githubURL),
 		TmpfsChecker:  deps.tmpfsChecker,
 		WrapCommand:   strings.TrimSpace(wrapCmd),
 		LogWriter:     stderr,
@@ -1088,9 +1106,15 @@ func runMCPCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cl
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 
+	provider, err := defaultForgeProvider()
+	if err != nil {
+		return err
+	}
+
 	srv := &mcp.Server{
 		Version: version,
 		Handlers: mcp.Handlers{
+			AllowedLogDomains: provider.AllowedLogDomains(),
 			FetchStatus: func(ctx context.Context) (json.RawMessage, error) {
 				client, err := resolveControlClient(tFlags, deps)
 				if err != nil {

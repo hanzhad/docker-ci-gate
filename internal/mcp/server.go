@@ -12,9 +12,10 @@ import (
 
 // Handlers supplies the backend operations exposed by the MCP stdio server.
 type Handlers struct {
-	FetchStatus  func(ctx context.Context) (json.RawMessage, error)
-	RunDoctor    func(ctx context.Context) (json.RawMessage, error)
-	LogTransport http.RoundTripper
+	FetchStatus       func(ctx context.Context) (json.RawMessage, error)
+	RunDoctor         func(ctx context.Context) (json.RawMessage, error)
+	LogTransport      http.RoundTripper
+	AllowedLogDomains []string
 }
 
 // Server implements a newline-delimited JSON-RPC 2.0 MCP server over stdio.
@@ -116,7 +117,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 					},
 					{
 						"name":        "ci_job_logs",
-						"description": "Fetch GitHub Actions job logs from a pre-signed HTTPS SAS URL without leaking credentials.",
+						"description": "Fetch forge job logs from a pre-signed HTTPS SAS URL without leaking credentials.",
 						"inputSchema": map[string]any{
 							"type":     "object",
 							"required": []string{"sas_url"},
@@ -195,7 +196,7 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 		if err := json.Unmarshal(params.Arguments, &args); err != nil {
 			return toolText("invalid ci_job_logs arguments", true)
 		}
-		logs, err := FetchJobLogs(ctx, args.SASURL, args.MaxBytes, s.Handlers.LogTransport)
+		logs, err := FetchJobLogs(ctx, args.SASURL, args.MaxBytes, s.Handlers.LogTransport, s.Handlers.AllowedLogDomains)
 		if err != nil {
 			return toolText(err.Error(), true)
 		}

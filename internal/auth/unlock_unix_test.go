@@ -197,9 +197,11 @@ func TestUnlockWaitWorkerHelperProcess(t *testing.T) {
 		timeout = 5 * time.Second
 	}
 
+	ghURL := os.Getenv("CI_RUNNERS_TEST_GITHUB_URL")
 	client := &UnlockClient{
 		PATDir:        os.Getenv("CI_RUNNERS_TEST_PAT_DIR"),
-		GitHubBaseURL: os.Getenv("CI_RUNNERS_TEST_GITHUB_URL"),
+		GitHubBaseURL: ghURL,
+		Validator:     testHTTPValidator(ghURL),
 		TmpfsChecker:  okTmpfs,
 		RetryInterval: 25 * time.Millisecond,
 	}
@@ -537,6 +539,7 @@ func TestUnlockUnixUnwrapFalseIgnoresPinVaultWrapEnv(t *testing.T) {
 	client := &UnlockClient{
 		PATDir:        patDir,
 		GitHubBaseURL: srv.URL,
+		Validator:     testHTTPValidator(srv.URL),
 		TmpfsChecker:  okTmpfs,
 	}
 
@@ -594,6 +597,7 @@ func TestUnlockUnixUnwrapTrueRealSubprocessAndPathLookup(t *testing.T) {
 	client := &UnlockClient{
 		PATDir:        patDir,
 		GitHubBaseURL: srv.URL,
+		Validator:     testHTTPValidator(srv.URL),
 		TmpfsChecker:  okTmpfs,
 		LogWriter:     &logBuf,
 	}

@@ -3,24 +3,22 @@ package auth
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
 )
 
 const (
 	// DefaultUnlockTimeout bounds --wait readiness and validation retries.
 	DefaultUnlockTimeout = 300 * time.Second
-	// DefaultGitHubAPIURL is the default GitHub REST API base URL.
-	DefaultGitHubAPIURL = "https://api.github.com"
 	// DefaultPATDir is the default tmpfs directory for owner PAT files.
 	DefaultPATDir = "/run/ci-runners/pat.d"
 
@@ -35,11 +33,11 @@ const (
 
 var errPermanentUnlock = errors.New("permanent unlock error")
 
-// UnlockClient validates GitHub PATs via stdin and stores them in PATStore.
+// UnlockClient validates forge credentials via stdin and stores them in PATStore.
 type UnlockClient struct {
 	PATDir        string
 	GitHubBaseURL string
-	HTTPClient    *http.Client
+	Validator     forge.CredentialValidator
 	TmpfsChecker  TmpfsChecker
 	WorkerExe     string
 	WorkerArgs    []string
@@ -63,12 +61,8 @@ type UnlockOptions struct {
 	Stdin   io.Reader
 }
 
-type githubUserResponse struct {
-	Login string `json:"login"`
-}
-
-// Unlock reads a PAT strictly from stdin, optionally unwraps it via PIN_VAULT_WRAP,
-// validates it against GitHub GET /user, and stores it in PATStore.
+// Unlock reads a credential strictly from stdin, optionally unwraps it via PIN_VAULT_WRAP,
+// validates it with the configured forge.CredentialValidator, and stores it in PATStore.
 func (c *UnlockClient) Unlock(ctx context.Context, opts UnlockOptions) error {
 	var normOwner string
 	if opts.Owner != "" {
@@ -206,7 +200,7 @@ func runWrapCommand(ctx context.Context, exe string, args []string, stdin []byte
 	return out, nil
 }
 
-// ValidateAndStore validates tokenBytes against GET /user and writes the token
+// ValidateAndStore validates tokenBytes via c.Validator and writes the token
 // and expiry metadata into PATStore.
 func (c *UnlockClient) ValidateAndStore(ctx context.Context, tokenBytes []byte, explicitOwner string) error {
 	trimmed := bytes.TrimSpace(tokenBytes)
@@ -228,7 +222,11 @@ func (c *UnlockClient) ValidateAndStore(ctx context.Context, tokenBytes []byte, 
 		}
 	}
 
-	login, expiry, err := c.validateTokenWithGitHub(ctx, trimmed)
+	if c.Validator == nil {
+		return fmt.Errorf("%w: credential validator is not configured", errPermanentUnlock)
+	}
+
+	login, rawExpiry, err := c.Validator.Validate(ctx, trimmed)
 	if err != nil {
 		return err
 	}
@@ -236,12 +234,12 @@ func (c *UnlockClient) ValidateAndStore(ctx context.Context, tokenBytes []byte, 
 	targetOwner := normExplicit
 	if targetOwner == "" {
 		if login == "" {
-			return fmt.Errorf("%w: github /user response missing login", errPermanentUnlock)
+			return fmt.Errorf("%w: forge validator response missing login", errPermanentUnlock)
 		}
 		var normErr error
 		targetOwner, normErr = NormalizeOwner(login)
 		if normErr != nil {
-			return fmt.Errorf("%w: github login %q: %v", errPermanentUnlock, login, normErr)
+			return fmt.Errorf("%w: forge login %q: %v", errPermanentUnlock, login, normErr)
 		}
 	}
 
@@ -250,74 +248,7 @@ func (c *UnlockClient) ValidateAndStore(ctx context.Context, tokenBytes []byte, 
 		storeOpts = append(storeOpts, WithTmpfsChecker(c.TmpfsChecker))
 	}
 	store := NewPATStore(c.patDir(), storeOpts...)
-	return store.Set(targetOwner, string(trimmed), expiry)
-}
-
-func (c *UnlockClient) validateTokenWithGitHub(ctx context.Context, tokenBytes []byte) (string, string, error) {
-	baseURL := strings.TrimRight(c.GitHubBaseURL, "/")
-	if baseURL == "" {
-		baseURL = DefaultGitHubAPIURL
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/user", nil)
-	if err != nil {
-		return "", "", fmt.Errorf("build github /user request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+string(tokenBytes))
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "self-hosted-ci-runners")
-
-	client := c.httpClient()
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", fmt.Errorf("request github /user: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		return "", "", fmt.Errorf("%w: github /user returned HTTP %d", errPermanentUnlock, resp.StatusCode)
-	}
-	if resp.StatusCode == http.StatusForbidden {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		if isRateLimitForbidden(resp.Header) {
-			return "", "", fmt.Errorf("github /user rate limited (HTTP 403)")
-		}
-		return "", "", fmt.Errorf("%w: github /user returned HTTP %d", errPermanentUnlock, resp.StatusCode)
-	}
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		return "", "", fmt.Errorf("%w: github /user redirect blocked (HTTP %d)", errPermanentUnlock, resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		return "", "", fmt.Errorf("github /user returned HTTP %d", resp.StatusCode)
-	}
-
-	var user githubUserResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&user); err != nil {
-		return "", "", fmt.Errorf("decode github /user response: %w", err)
-	}
-
-	expiry := parseTokenExpiration(resp.Header.Get("GitHub-Authentication-Token-Expiration"))
-	return user.Login, expiry, nil
-}
-
-func (c *UnlockClient) httpClient() *http.Client {
-	if c.HTTPClient != nil {
-		clone := *c.HTTPClient
-		clone.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-		return &clone
-	}
-	return &http.Client{
-		Timeout: 15 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	return store.Set(targetOwner, string(trimmed), parseTokenExpiration(rawExpiry))
 }
 
 func (c *UnlockClient) patDir() string {
@@ -339,13 +270,6 @@ func (c *UnlockClient) retryInterval() time.Duration {
 		return c.RetryInterval
 	}
 	return defaultRetryInterval
-}
-
-func isRateLimitForbidden(h http.Header) bool {
-	if strings.TrimSpace(h.Get("Retry-After")) != "" {
-		return true
-	}
-	return strings.TrimSpace(h.Get("X-RateLimit-Remaining")) == "0"
 }
 
 func (c *UnlockClient) logRedactedError(err error) {
@@ -423,5 +347,5 @@ func parseTokenExpiration(raw string) string {
 }
 
 func isPermanentUnlockError(err error) bool {
-	return errors.Is(err, errPermanentUnlock)
+	return errors.Is(err, errPermanentUnlock) || errors.Is(err, forge.ErrPermanentAuth)
 }

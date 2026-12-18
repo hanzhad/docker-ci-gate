@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,20 +22,37 @@ var slugPartRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 // Mirror maintains host-side bare git mirrors updated under a per-repo WLock
 // and exported one-way under RLock into per-pod scratch directories.
 type Mirror struct {
-	BaseDir string
-	GitBin  string
+	BaseDir     string
+	GitBin      string
+	RemoteURLFn func(owner, repo string) string
 
 	locksMu sync.Mutex
 	locks   map[string]*sync.RWMutex
 }
 
+// Option configures a Mirror.
+type Option func(*Mirror)
+
+// WithRemoteURL injects a provider-specific HTTPS remote URL builder.
+func WithRemoteURL(fn func(owner, repo string) string) Option {
+	return func(m *Mirror) {
+		m.RemoteURLFn = fn
+	}
+}
+
 // New constructs a Mirror rooted at baseDir.
-func New(baseDir string) *Mirror {
-	return &Mirror{
+func New(baseDir string, opts ...Option) *Mirror {
+	m := &Mirror{
 		BaseDir: baseDir,
 		GitBin:  "git",
 		locks:   make(map[string]*sync.RWMutex),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m
 }
 
 func (m *Mirror) gitBin() string {
@@ -95,13 +113,10 @@ func HardenedGitEnv(baseEnv []string, remoteHost, token string, allowFileProtoco
 		{"core.hooksPath", "/dev/null"},
 		{"core.fsmonitor", "false"},
 	}
-	if tok := strings.TrimSpace(token); tok != "" {
-		if remoteHost == "" {
-			remoteHost = "https://github.com/"
-		}
+	if tok, host := strings.TrimSpace(token), strings.TrimSpace(remoteHost); tok != "" && host != "" {
 		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
 		pairs = append(pairs, kv{
-			k: fmt.Sprintf("http.%s.extraheader", remoteHost),
+			k: fmt.Sprintf("http.%s.extraheader", host),
 			v: "Authorization: Basic " + basic,
 		})
 	}
@@ -126,13 +141,24 @@ func HardenedGitEnv(baseEnv []string, remoteHost, token string, allowFileProtoco
 	return env
 }
 
-// Sync updates the host bare mirror for owner/repo from GitHub HTTPS under WLock.
+// Sync updates the host bare mirror for owner/repo from the configured remote HTTPS URL under WLock.
 func (m *Mirror) Sync(ctx context.Context, owner, repo, token string) error {
 	if err := ValidateRepoSlug(owner, repo); err != nil {
 		return err
 	}
-	remoteURL := fmt.Sprintf("https://github.com/%s/%s.git", owner, repo)
-	return m.syncFromURL(ctx, owner, repo, remoteURL, "https://github.com/", token, false)
+	if m.RemoteURLFn == nil {
+		return errors.New("mirror remote URL builder is not configured")
+	}
+	remoteURL := strings.TrimSpace(m.RemoteURLFn(owner, repo))
+	if remoteURL == "" {
+		return errors.New("mirror remote URL must not be empty")
+	}
+	u, err := url.Parse(remoteURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("invalid mirror remote URL %q", remoteURL)
+	}
+	remoteHost := u.Scheme + "://" + u.Host + "/"
+	return m.syncFromURL(ctx, owner, repo, remoteURL, remoteHost, token, false)
 }
 
 func (m *Mirror) syncFromURL(ctx context.Context, owner, repo, remoteURL, remoteHost, token string, allowFile bool) error {
