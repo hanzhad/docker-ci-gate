@@ -26,6 +26,7 @@ const (
 
 var (
 	_ forge.Provider            = (*Provider)(nil)
+	_ forge.InteractiveSetup    = (*Provider)(nil)
 	_ forge.CredentialValidator = (*TokenValidator)(nil)
 
 	defaultLogDomains = []string{
@@ -46,18 +47,31 @@ var (
 		{
 			Name:          "app",
 			Description:   "GitHub App private key (PEM) with automatic 1-hour installation access tokens",
-			SetupHint:     "Configure forge.github.app_id in config.yaml and pipe the PEM private key to ci-runners unlock --app --stdin.",
+			Interactive:   true,
+			SetupHint:     "Run ci-runners auth setup --provider github --method app for 1-click setup, or configure forge.github.app_id in config.yaml and pipe the PEM private key to ci-runners unlock --app --stdin.",
 			UnlockCommand: "ci-runners unlock --app --stdin",
 		},
 	}
 )
 
-// Provider implements forge.Provider for GitHub Actions.
-type Provider struct{}
+// Provider implements forge.Provider and forge.InteractiveSetup for GitHub Actions.
+type Provider struct {
+	manifestWebURL     string
+	manifestAPIURL     string
+	manifestListenAddr string
+	manifestHTTPClient *http.Client
+	manifestSecrets    *auth.SecretStore
+	manifestOnReady    func(startURL string)
+}
 
 // NewProvider returns a GitHub forge.Provider.
 func NewProvider() *Provider {
 	return &Provider{}
+}
+
+// SetupPrompt runs the interactive 1-click GitHub App Manifest Flow.
+func (p *Provider) SetupPrompt(ctx context.Context, in io.Reader, out io.Writer) error {
+	return p.runManifestFlow(ctx, in, out)
 }
 
 // Name returns the unique provider identifier.
