@@ -242,42 +242,46 @@ func TestListQueuedRunsDedupAndOrdering(t *testing.T) {
 	t1 := t0.Add(10 * time.Second)
 	t2 := t0.Add(20 * time.Second)
 
+	var srvURL string
+	var reqCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
 		if r.URL.Path != "/repos/acme/app/actions/runs" {
 			http.NotFound(w, r)
 			return
 		}
-		if r.URL.Query().Get("per_page") != "100" {
-			t.Fatalf("expected per_page=100, got %q", r.URL.RawQuery)
+		if r.URL.Query().Get("per_page") != "30" {
+			http.Error(w, fmt.Sprintf("expected per_page=30, got %q", r.URL.RawQuery), http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("status") != "" {
+			http.Error(w, fmt.Sprintf("expected no status query, got %q", r.URL.RawQuery), http.StatusBadRequest)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Query().Get("status") {
-		case "queued":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"workflow_runs": []map[string]any{
-					{"id": 30, "run_attempt": 1, "name": "ci", "head_branch": "main", "status": "queued", "created_at": t2},
-					{"id": 20, "run_attempt": 2, "name": "ci", "head_branch": "feat", "status": "queued", "created_at": t1},
-				},
-			})
-		case "in_progress":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"workflow_runs": []map[string]any{
-					// Duplicate ID 20, plus tie on CreatedAt t1 with lower ID 15, and earliest t0 ID 5.
-					{"id": 20, "run_attempt": 2, "name": "ci", "head_branch": "feat", "status": "in_progress", "created_at": t1},
-					{"id": 15, "run_attempt": 1, "name": "ci", "head_branch": "fix", "status": "in_progress", "created_at": t1, "run_started_at": t2},
-					{"id": 5, "run_attempt": 1, "name": "ci", "head_branch": "init", "status": "in_progress", "created_at": t0},
-				},
-			})
-		default:
-			http.Error(w, "unexpected status query", http.StatusBadRequest)
-		}
+		w.Header().Set("Link", fmt.Sprintf(`<%s/repos/acme/app/actions/runs?per_page=30&page=2>; rel="next"`, srvURL))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"workflow_runs": []map[string]any{
+				{"id": 30, "run_attempt": 1, "name": "ci", "head_branch": "main", "status": "queued", "created_at": t2},
+				{"id": 20, "run_attempt": 2, "name": "ci", "head_branch": "feat", "status": "queued", "created_at": t1},
+				// Duplicate ID 20, plus tie on CreatedAt t1 with lower ID 15, earliest t0 ID 5, and completed run 1.
+				{"id": 20, "run_attempt": 2, "name": "ci", "head_branch": "feat", "status": "in_progress", "created_at": t1},
+				{"id": 15, "run_attempt": 1, "name": "ci", "head_branch": "fix", "status": "in_progress", "created_at": t1, "run_started_at": t2},
+				{"id": 5, "run_attempt": 1, "name": "ci", "head_branch": "init", "status": "in_progress", "created_at": t0},
+				{"id": 1, "run_attempt": 1, "name": "ci", "head_branch": "old", "status": "completed", "created_at": t0.Add(-time.Minute)},
+			},
+		})
 	}))
 	defer srv.Close()
+	srvURL = srv.URL
 
 	adapter := NewGitHubAdapter(newStubTokens(map[string]string{"acme": "tok-acme"}), WithBaseURL(srv.URL))
 	runs, err := adapter.ListQueuedRuns(context.Background(), "acme/app")
 	if err != nil {
 		t.Fatalf("ListQueuedRuns failed: %v", err)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("request count = %d, want 1", reqCount.Load())
 	}
 
 	gotIDs := make([]int64, len(runs))
@@ -293,22 +297,120 @@ func TestListQueuedRunsDedupAndOrdering(t *testing.T) {
 	}
 }
 
+func TestListQueuedRunsPaginationStopsOnNonActiveOrEmptyPage(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+	t2 := t0.Add(20 * time.Second)
+
+	t.Run("follows next link while all runs are active then stops on completed run", func(t *testing.T) {
+		var srvURL string
+		var p1Reqs, p2Reqs, p3Reqs atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/repos/acme/app/actions/runs" {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Query().Get("status") != "" {
+				http.Error(w, fmt.Sprintf("unexpected status query %q", r.URL.RawQuery), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Query().Get("page") {
+			case "", "1":
+				p1Reqs.Add(1)
+				if r.URL.Query().Get("per_page") != "30" {
+					http.Error(w, fmt.Sprintf("expected per_page=30, got %q", r.URL.RawQuery), http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/acme/app/actions/runs?per_page=30&page=2>; rel="next"`, srvURL))
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"workflow_runs": []map[string]any{
+						{"id": 30, "run_attempt": 1, "name": "ci", "head_branch": "main", "status": "queued", "created_at": t2},
+						{"id": 20, "run_attempt": 1, "name": "ci", "head_branch": "feat", "status": "in_progress", "created_at": t1},
+					},
+				})
+			case "2":
+				p2Reqs.Add(1)
+				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/acme/app/actions/runs?per_page=30&page=3>; rel="next"`, srvURL))
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"workflow_runs": []map[string]any{
+						{"id": 10, "run_attempt": 1, "name": "ci", "head_branch": "fix", "status": "in_progress", "created_at": t0},
+						{"id": 5, "run_attempt": 1, "name": "ci", "head_branch": "old", "status": "completed", "created_at": t0.Add(-time.Minute)},
+					},
+				})
+			default:
+				p3Reqs.Add(1)
+				http.Error(w, "should not request page 3", http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		adapter := NewGitHubAdapter(newStubTokens(map[string]string{"acme": "tok-acme"}), WithBaseURL(srv.URL))
+		runs, err := adapter.ListQueuedRuns(context.Background(), "acme/app")
+		if err != nil {
+			t.Fatalf("ListQueuedRuns failed: %v", err)
+		}
+		if p1Reqs.Load() != 1 || p2Reqs.Load() != 1 || p3Reqs.Load() != 0 {
+			t.Fatalf("page request counts = (%d, %d, %d), want (1, 1, 0)", p1Reqs.Load(), p2Reqs.Load(), p3Reqs.Load())
+		}
+		gotIDs := make([]int64, len(runs))
+		for i, run := range runs {
+			gotIDs[i] = run.ID
+		}
+		wantIDs := []int64{10, 20, 30}
+		if !slices.Equal(gotIDs, wantIDs) {
+			t.Fatalf("run IDs = %v, want %v", gotIDs, wantIDs)
+		}
+	})
+
+	t.Run("stops immediately on empty page even with next link", func(t *testing.T) {
+		var srvURL string
+		var reqCount atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/acme/app/actions/runs?per_page=30&page=2>; rel="next"`, srvURL))
+			_, _ = w.Write([]byte(`{"workflow_runs":[]}`))
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		adapter := NewGitHubAdapter(newStubTokens(map[string]string{"acme": "tok-acme"}), WithBaseURL(srv.URL))
+		runs, err := adapter.ListQueuedRuns(context.Background(), "acme/app")
+		if err != nil {
+			t.Fatalf("ListQueuedRuns failed: %v", err)
+		}
+		if len(runs) != 0 {
+			t.Fatalf("expected 0 runs, got %d", len(runs))
+		}
+		if reqCount.Load() != 1 {
+			t.Fatalf("request count = %d, want 1", reqCount.Load())
+		}
+	})
+}
+
 func TestListQueuedRunsETag304AndDropOnDecodeError(t *testing.T) {
 	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
 	var mode atomic.Int32 // 0=normal with ETag, 1=malformed JSON with ETag
 	var notModifiedCount atomic.Int32
 	var mu sync.Mutex
-	seenINM := map[string][]string{}
+	seenINM := make([]string, 0)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/repos/acme/app/actions/runs" {
 			http.NotFound(w, r)
 			return
 		}
-		status := r.URL.Query().Get("status")
+		if r.URL.Query().Get("per_page") != "30" || r.URL.Query().Get("status") != "" {
+			http.Error(w, fmt.Sprintf("unexpected query %q", r.URL.RawQuery), http.StatusBadRequest)
+			return
+		}
 		inm := r.Header.Get("If-None-Match")
 		mu.Lock()
-		seenINM[status] = append(seenINM[status], inm)
+		seenINM = append(seenINM, inm)
 		mu.Unlock()
 
 		if mode.Load() == 1 {
@@ -318,36 +420,20 @@ func TestListQueuedRunsETag304AndDropOnDecodeError(t *testing.T) {
 			return
 		}
 
-		switch status {
-		case "queued":
-			if inm == `"runs-queued-1"` {
-				notModifiedCount.Add(1)
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("ETag", `"runs-queued-1"`)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"workflow_runs": []map[string]any{
-					{"id": 10, "run_attempt": 1, "name": "ci", "head_branch": "main", "status": "queued", "created_at": t0},
-				},
-			})
-		case "in_progress":
-			if inm == `"runs-inprog-1"` {
-				notModifiedCount.Add(1)
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("ETag", `"runs-inprog-1"`)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"workflow_runs": []map[string]any{
-					{"id": 20, "run_attempt": 1, "name": "ci", "head_branch": "feat", "status": "in_progress", "created_at": t0.Add(time.Second)},
-				},
-			})
-		default:
-			http.Error(w, "unexpected status", http.StatusBadRequest)
+		if inm == `"runs-1"` {
+			notModifiedCount.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
 		}
+		w.Header().Set("ETag", `"runs-1"`)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"workflow_runs": []map[string]any{
+				{"id": 10, "run_attempt": 1, "name": "ci", "head_branch": "main", "status": "queued", "created_at": t0},
+				{"id": 20, "run_attempt": 1, "name": "ci", "head_branch": "feat", "status": "in_progress", "created_at": t0.Add(time.Second)},
+				{"id": 30, "run_attempt": 1, "name": "ci", "head_branch": "old", "status": "completed", "created_at": t0.Add(-time.Second)},
+			},
+		})
 	}))
 	defer srv.Close()
 
@@ -362,7 +448,7 @@ func TestListQueuedRunsETag304AndDropOnDecodeError(t *testing.T) {
 		t.Fatalf("call 1 runs = %+v, want IDs [10 20]", runs1)
 	}
 
-	// Second call must send If-None-Match and reuse cached bodies on 304.
+	// Second call must send If-None-Match and reuse cached body on 304.
 	runs2, err := adapter.ListQueuedRuns(ctx, "acme/app")
 	if err != nil {
 		t.Fatalf("ListQueuedRuns call 2 (304) failed: %v", err)
@@ -370,8 +456,8 @@ func TestListQueuedRunsETag304AndDropOnDecodeError(t *testing.T) {
 	if len(runs2) != 2 || runs2[0].ID != 10 || runs2[1].ID != 20 {
 		t.Fatalf("call 2 (304) runs = %+v, want IDs [10 20]", runs2)
 	}
-	if notModifiedCount.Load() != 2 {
-		t.Fatalf("304 count = %d, want 2", notModifiedCount.Load())
+	if notModifiedCount.Load() != 1 {
+		t.Fatalf("304 count = %d, want 1", notModifiedCount.Load())
 	}
 
 	// Malformed JSON response must drop the cached ETag so the next call does not send it.
@@ -387,11 +473,9 @@ func TestListQueuedRunsETag304AndDropOnDecodeError(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seenINM["queued"]) != 4 || seenINM["queued"][1] != `"runs-queued-1"` || seenINM["queued"][3] != "" {
-		t.Fatalf("queued If-None-Match history = %q, want [\"\" \"\\\"runs-queued-1\\\"\" \"\\\"runs-queued-1\\\"\" \"\"]", seenINM["queued"])
-	}
-	if len(seenINM["in_progress"]) < 2 || seenINM["in_progress"][1] != `"runs-inprog-1"` {
-		t.Fatalf("in_progress If-None-Match history = %q, want second entry \"\\\"runs-inprog-1\\\"\"", seenINM["in_progress"])
+	wantINM := []string{"", `"runs-1"`, `"runs-1"`, ""}
+	if !slices.Equal(seenINM, wantINM) {
+		t.Fatalf("If-None-Match history = %q, want %q", seenINM, wantINM)
 	}
 }
 
