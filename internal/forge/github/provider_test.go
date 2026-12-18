@@ -24,6 +24,9 @@ func (m mapTokenSource) GetToken(owner string) (string, error) {
 
 func TestProviderMetadataAndContracts(t *testing.T) {
 	var p forge.Provider = github.NewProvider()
+	if _, ok := p.(forge.InteractiveSetup); !ok {
+		t.Fatal("github.Provider must implement forge.InteractiveSetup")
+	}
 
 	if p.Name() != "github" {
 		t.Fatalf("Name() = %q, want %q", p.Name(), "github")
@@ -37,16 +40,29 @@ func TestProviderMetadataAndContracts(t *testing.T) {
 		t.Fatal("AuthMethods() must declare at least one auth method")
 	}
 	foundPAT := false
+	foundApp := false
 	for _, m := range methods {
 		if m.Name == "pat" {
 			foundPAT = true
 			if m.Description == "" {
 				t.Fatal("pat AuthMethodSpec.Description must not be empty")
 			}
+			if m.Interactive {
+				t.Fatal("pat AuthMethodSpec.Interactive = true, want false")
+			}
+		}
+		if m.Name == "app" {
+			foundApp = true
+			if !m.Interactive {
+				t.Fatal("app AuthMethodSpec.Interactive = false, want true")
+			}
 		}
 	}
 	if !foundPAT {
 		t.Fatalf("AuthMethods() = %+v, missing pat method", methods)
+	}
+	if !foundApp {
+		t.Fatalf("AuthMethods() = %+v, missing app method", methods)
 	}
 
 	gotRemote := p.GitRemoteURL("acme", "widget")

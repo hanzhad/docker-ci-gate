@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	forgegithub "github.com/hanzhad/self-hosted-ci-runners/internal/forge/github"
 )
 
 type fakeAuthProvider struct {
@@ -292,6 +293,75 @@ func TestCLIAuthSetupInteractiveAndGuided(t *testing.T) {
 		stderr.Reset()
 		if code := runCLI([]string{"auth", "bogus"}, strings.NewReader(""), &stdout, &stderr, deps); code == 0 {
 			t.Fatal("expected non-zero exit for unknown auth subcommand")
+		}
+	})
+}
+
+func TestCLIAuthSetupGitHubProviderDispatch(t *testing.T) {
+	reg := forge.NewRegistry()
+	if err := reg.Register(forgegithub.NewProvider()); err != nil {
+		t.Fatalf("register github provider: %v", err)
+	}
+	deps := defaultCLIDeps()
+	deps.forgeRegistry = reg
+
+	t.Run("auth providers reports github app interactive and pat non-interactive", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"auth", "providers", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr = %s", code, stderr.String())
+		}
+		var got []struct {
+			Name             string `json:"name"`
+			InteractiveSetup bool   `json:"interactive_setup"`
+			AuthMethods      []struct {
+				Name        string `json:"name"`
+				Interactive bool   `json:"interactive"`
+			} `json:"auth_methods"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if len(got) != 1 || got[0].Name != "github" || !got[0].InteractiveSetup {
+			t.Fatalf("providers = %+v, want github with interactive_setup=true", got)
+		}
+		seen := make(map[string]bool)
+		for _, m := range got[0].AuthMethods {
+			seen[m.Name] = m.Interactive
+		}
+		if !seen["app"] || seen["pat"] {
+			t.Fatalf("github auth_methods interactive flags = %+v, want app=true pat=false", seen)
+		}
+	})
+
+	t.Run("auth setup --provider github --method pat prints guided PAT instructions", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"auth", "setup", "--provider", "github", "--method", "pat"}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr = %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "GITHUB_TOKEN") {
+			t.Fatalf("stdout missing guided PAT instructions:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("auth setup --provider github --method app dispatches to GitHub Manifest Flow", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(
+			[]string{"auth", "setup", "--provider", "github", "--method", "app"},
+			strings.NewReader("my-app\nprivate\n\n0.0.0.0:8080\n"),
+			&stdout,
+			&stderr,
+			deps,
+		)
+		if code == 0 {
+			t.Fatal("expected non-zero exit for non-loopback listen address")
+		}
+		if !strings.Contains(stdout.String(), "GitHub App Manifest") {
+			t.Fatalf("stdout missing GitHub App Manifest Flow banner:\n%s", stdout.String())
+		}
+		if !strings.Contains(strings.ToLower(stderr.String()), "loopback") {
+			t.Fatalf("stderr = %q, want loopback validation error", stderr.String())
 		}
 	})
 }
