@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
 )
 
@@ -40,6 +42,12 @@ var (
 			Recommended:   true,
 			SetupHint:     "Create a fine-grained PAT with Administration (Read & Write) and pipe it to ci-runners unlock on stdin.",
 			UnlockCommand: "ci-runners unlock --owner <OWNER> --stdin",
+		},
+		{
+			Name:          "app",
+			Description:   "GitHub App private key (PEM) with automatic 1-hour installation access tokens",
+			SetupHint:     "Configure forge.github.app_id in config.yaml and pipe the PEM private key to ci-runners unlock --app --stdin.",
+			UnlockCommand: "ci-runners unlock --app --stdin",
 		},
 	}
 )
@@ -82,6 +90,36 @@ func (p *Provider) NewValidator(baseURL string) forge.CredentialValidator {
 			},
 		},
 	}
+}
+
+// NewAppValidator returns a CredentialValidator that validates GitHub App PEM keys against GET /app.
+func (p *Provider) NewAppValidator(appID int64, baseURL string, opts ...AppValidatorOption) forge.CredentialValidator {
+	return NewAppValidator(appID, baseURL, opts...)
+}
+
+// NewTokenProvider resolves the active TokenProvider from forge.github config (auto, app, or pat).
+func (p *Provider) NewTokenProvider(cfg config.Config, secrets *auth.SecretStore, patFallback auth.TokenProvider, opts ...AppTokenProviderOption) (auth.TokenProvider, error) {
+	var appCfg AppConfig
+	found, err := cfg.DecodeForgeConfig(ProviderName, &appCfg)
+	if err != nil || !found {
+		return patFallback, err
+	}
+	if err := appCfg.Validate(); err != nil {
+		return nil, err
+	}
+	mode := appCfg.EffectiveAuthMode()
+	if mode == AuthModePAT || (mode == AuthModeAuto && (appCfg.AppID <= 0 || secrets == nil)) {
+		return patFallback, nil
+	}
+	if secrets == nil {
+		return nil, errors.New("github app auth requires non-nil SecretStore")
+	}
+	loader := func() ([]byte, error) { return secrets.Get(AppSecretNamespace, AppPrivateKeySecret) }
+	appProvider, err := NewAppTokenProvider(appCfg.AppID, loader, append([]AppTokenProviderOption{WithAppInstallations(appCfg.Installations)}, opts...)...)
+	if err != nil || mode == AuthModeApp || patFallback == nil {
+		return appProvider, err
+	}
+	return auth.NewCompositeTokenProvider(appProvider, patFallback), nil
 }
 
 // NewClient constructs a GitHubAdapter from provider-agnostic configuration.
