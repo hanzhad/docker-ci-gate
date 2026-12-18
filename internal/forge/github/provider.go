@@ -33,10 +33,13 @@ var (
 
 	defaultAuthMethods = []forge.AuthMethodSpec{
 		{
-			Name:        "pat",
-			Description: "GitHub Personal Access Token (classic or fine-grained with Administration: Read & Write)",
-			EnvVar:      "GITHUB_TOKEN",
-			Required:    true,
+			Name:          "pat",
+			Description:   "GitHub Personal Access Token (classic or fine-grained with Administration: Read & Write)",
+			EnvVar:        "GITHUB_TOKEN",
+			Required:      true,
+			Recommended:   true,
+			SetupHint:     "Create a fine-grained PAT with Administration (Read & Write) and pipe it to ci-runners unlock on stdin.",
+			UnlockCommand: "ci-runners unlock --owner <OWNER> --stdin",
 		},
 	}
 )

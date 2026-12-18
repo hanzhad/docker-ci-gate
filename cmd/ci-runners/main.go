@@ -47,6 +47,7 @@ type cliDeps struct {
 	defaultGitHubURL     string
 	httpTimeout          time.Duration
 	tmpfsChecker         auth.TmpfsChecker
+	forgeRegistry        *forge.Registry
 	setupChecker         func(context.Context) setup.Report
 	setupCheckerWithOpts func(context.Context, setup.Options) setup.Report
 	firewallInstaller    func(context.Context, setup.FirewallInstallOptions) error
@@ -101,6 +102,13 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 	case "unlock":
 		if err := runUnlockCmd(rest, stdin, stdout, stderr, deps); err != nil {
 			fmt.Fprintf(stderr, "ci-runners unlock: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "auth":
+		if err := runAuthCmd(rest, stdin, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-runners auth: %v\n", err)
 			return 1
 		}
 		return 0
@@ -174,6 +182,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Commands:")
 	_, _ = fmt.Fprintln(w, "  daemon        Run the ci-runners scheduler daemon and Control API")
 	_, _ = fmt.Fprintln(w, "  unlock        Read a GitHub PAT from stdin and unlock the gate")
+	_, _ = fmt.Fprintln(w, "  auth          Inspect forge auth providers and run guided auth setup")
 	_, _ = fmt.Fprintln(w, "  status        Show current gate status")
 	_, _ = fmt.Fprintln(w, "  pause         Pause spawning new runner containers")
 	_, _ = fmt.Fprintln(w, "  resume        Resume spawning runner containers")

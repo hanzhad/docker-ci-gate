@@ -41,3 +41,16 @@ func readFileNoFollow(path string) ([]byte, error) {
 	}
 	return io.ReadAll(io.LimitReader(f, 64*1024))
 }
+
+func scrubFileNoFollow(path string) error {
+	fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return ErrSymlink
+		}
+		return err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	return scrubOpenFile(f)
+}
