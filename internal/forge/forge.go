@@ -23,6 +23,9 @@ var (
 	ErrUnexpectedStatus = errors.New("unexpected forge API status")
 )
 
+// DefaultMaxBreakerPause caps the circuit-breaker pause duration for forge rate limits.
+const DefaultMaxBreakerPause = 300 * time.Second
+
 // DeleteResult describes the outcome of deleting a self-hosted runner.
 type DeleteResult string
 

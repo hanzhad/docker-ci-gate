@@ -25,6 +25,7 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/control"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	forgegithub "github.com/hanzhad/self-hosted-ci-runners/internal/forge/github"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/mcp"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/registry"
@@ -235,7 +236,10 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	}
 
 	patStore := auth.NewPATStore(cfg.Paths.PATDir)
-	forgeClient := forge.NewGitHubAdapter(patStore)
+	forgeClient, err := newDaemonForgeClient(patStore)
+	if err != nil {
+		return err
+	}
 	if cfg.EffectiveRuntimeProfile().IsVM() {
 		vmClient, vmOpts, vmErr := buildVMDaemonClientAndOptions(cfg, runnerImage, logf)
 		if vmErr != nil {
@@ -283,6 +287,30 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	}
 
 	return serveDaemon(cfg, allowNonLoopback, apiToken, forgeClient, dockerClient, patStore, opts, logf)
+}
+
+func newForgeRegistry() (*forge.Registry, error) {
+	reg := forge.NewRegistry()
+	if err := reg.Register(forgegithub.NewProvider()); err != nil {
+		return nil, err
+	}
+	return reg, nil
+}
+
+func newDaemonForgeClient(tokens forge.TokenSource) (forge.Client, error) {
+	reg, err := newForgeRegistry()
+	if err != nil {
+		return nil, fmt.Errorf("register forge providers: %w", err)
+	}
+	provider, err := reg.Default()
+	if err != nil {
+		return nil, fmt.Errorf("resolve forge provider: %w", err)
+	}
+	client, err := provider.NewClient(forge.ClientConfig{Tokens: tokens})
+	if err != nil {
+		return nil, fmt.Errorf("create forge client (%s): %w", provider.Name(), err)
+	}
+	return client, nil
 }
 
 func serveDaemon(cfg config.Config, allowNonLoopback bool, apiToken auth.APIToken, forgeClient forge.Client, dockerClient daemon.DockerClient, patStore auth.TokenProvider, opts []daemon.Option, logf func(string, ...any)) error {

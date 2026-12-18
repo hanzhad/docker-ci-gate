@@ -1,4 +1,4 @@
-package forge
+package github
 
 import (
 	"context"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
 )
 
 type stubTokenProvider struct {
@@ -132,20 +133,20 @@ func TestCheckPrivateFailClosedAndETag304(t *testing.T) {
 
 	// 3. private: false -> fail closed
 	mode.Store(1)
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRepoNotPrivate) {
-		t.Fatalf("private=false error = %v, want ErrRepoNotPrivate", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRepoNotPrivate) {
+		t.Fatalf("private=false error = %v, want forge.ErrRepoNotPrivate", err)
 	}
 
 	// 4. missing private field -> fail closed
 	mode.Store(2)
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRepoNotPrivate) {
-		t.Fatalf("missing private error = %v, want ErrRepoNotPrivate", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRepoNotPrivate) {
+		t.Fatalf("missing private error = %v, want forge.ErrRepoNotPrivate", err)
 	}
 
 	// 5. malformed JSON -> fail closed
 	mode.Store(3)
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRepoNotPrivate) {
-		t.Fatalf("malformed JSON error = %v, want ErrRepoNotPrivate", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRepoNotPrivate) {
+		t.Fatalf("malformed JSON error = %v, want forge.ErrRepoNotPrivate", err)
 	}
 
 	// 6. 404 -> fail closed
@@ -154,9 +155,9 @@ func TestCheckPrivateFailClosedAndETag304(t *testing.T) {
 		t.Fatal("expected 404 to fail closed")
 	}
 
-	// 7. Invalid repo format -> ErrInvalidRepo
-	if err := adapter.CheckPrivate(ctx, "invalid-repo"); !errors.Is(err, ErrInvalidRepo) {
-		t.Fatalf("invalid repo error = %v, want ErrInvalidRepo", err)
+	// 7. Invalid repo format -> forge.ErrInvalidRepo
+	if err := adapter.CheckPrivate(ctx, "invalid-repo"); !errors.Is(err, forge.ErrInvalidRepo) {
+		t.Fatalf("invalid repo error = %v, want forge.ErrInvalidRepo", err)
 	}
 }
 
@@ -703,32 +704,32 @@ func TestLinkNextValidationAndPaginationLimit(t *testing.T) {
 		{
 			name: "scheme mismatch",
 			link: `<https://127.0.0.1/repos/acme/app/actions/runs/10/jobs?page=2>; rel="next"`,
-			want: ErrInvalidNextLink,
+			want: forge.ErrInvalidNextLink,
 		},
 		{
 			name: "host mismatch",
 			link: `<http://evil.example.com/repos/acme/app/actions/runs/10/jobs?page=2>; rel="next"`,
-			want: ErrInvalidNextLink,
+			want: forge.ErrInvalidNextLink,
 		},
 		{
 			name: "userinfo smuggling",
 			link: fmt.Sprintf(`<%s/repos/acme/app/actions/runs/10/jobs?page=2>; rel="next"`, "http://user@"+srv.Listener.Addr().String()),
-			want: ErrInvalidNextLink,
+			want: forge.ErrInvalidNextLink,
 		},
 		{
 			name: "wrong repo path",
 			link: fmt.Sprintf(`<%s/repos/other/app/actions/runs/10/jobs?page=2>; rel="next"`, srv.URL),
-			want: ErrInvalidNextLink,
+			want: forge.ErrInvalidNextLink,
 		},
 		{
 			name: "wrong runID path",
 			link: fmt.Sprintf(`<%s/repos/acme/app/actions/runs/999/jobs?page=2>; rel="next"`, srv.URL),
-			want: ErrInvalidNextLink,
+			want: forge.ErrInvalidNextLink,
 		},
 		{
 			name: "relative path rejected",
 			link: `</repos/acme/app/actions/runs/10/jobs?page=2>; rel="next"`,
-			want: ErrInvalidNextLink,
+			want: forge.ErrInvalidNextLink,
 		},
 	}
 
@@ -742,11 +743,11 @@ func TestLinkNextValidationAndPaginationLimit(t *testing.T) {
 		})
 	}
 
-	// Infinite next link hitting MaxPages=3 -> ErrPaginationLimit.
+	// Infinite next link hitting MaxPages=3 -> forge.ErrPaginationLimit.
 	linkValue.Store(fmt.Sprintf(`<%s/repos/acme/app/actions/runs/10/jobs?page=2>; rel="next"`, srv.URL))
 	_, err := adapter.ListRunJobs(ctx, "acme/app", 10)
-	if !errors.Is(err, ErrPaginationLimit) {
-		t.Fatalf("got err=%v, want ErrPaginationLimit", err)
+	if !errors.Is(err, forge.ErrPaginationLimit) {
+		t.Fatalf("got err=%v, want forge.ErrPaginationLimit", err)
 	}
 }
 
@@ -910,8 +911,8 @@ func TestLinkNextRepositoriesIDPagination(t *testing.T) {
 					WithBaseURL(tc.baseURL),
 				)
 				_, err := adapter.nextPageURL(tc.link, tc.expectedPath)
-				if !errors.Is(err, ErrInvalidNextLink) {
-					t.Fatalf("got err=%v, want %v", err, ErrInvalidNextLink)
+				if !errors.Is(err, forge.ErrInvalidNextLink) {
+					t.Fatalf("got err=%v, want %v", err, forge.ErrInvalidNextLink)
 				}
 			})
 		}
@@ -936,8 +937,8 @@ func TestRedirectBlocked(t *testing.T) {
 		WithBaseURL(redirectSrv.URL),
 	)
 	err := adapter.CheckPrivate(context.Background(), "acme/app")
-	if !errors.Is(err, ErrRedirectBlocked) {
-		t.Fatalf("got err=%v, want ErrRedirectBlocked", err)
+	if !errors.Is(err, forge.ErrRedirectBlocked) {
+		t.Fatalf("got err=%v, want forge.ErrRedirectBlocked", err)
 	}
 	if targetHits.Load() != 0 {
 		t.Fatalf("redirect target received %d hits, want 0", targetHits.Load())
@@ -984,8 +985,8 @@ func TestCircuitBreakerLifecycle(t *testing.T) {
 		w.Header().Set("X-RateLimit-Limit", "5000")
 		w.WriteHeader(http.StatusForbidden)
 	})
-	if err := adapter.CheckPrivate(ctx, "acme/app"); err == nil || errors.Is(err, ErrRateLimited) {
-		t.Fatalf("plain 403 should fail without ErrRateLimited, got: %v", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); err == nil || errors.Is(err, forge.ErrRateLimited) {
+		t.Fatalf("plain 403 should fail without forge.ErrRateLimited, got: %v", err)
 	}
 	if rl := adapter.RateLimits()["acme"]; rl.Throttled {
 		t.Fatalf("plain 403 should not throttle owner: %+v", rl)
@@ -999,15 +1000,15 @@ func TestCircuitBreakerLifecycle(t *testing.T) {
 		w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", resetTime.Unix()))
 		w.WriteHeader(http.StatusForbidden)
 	})
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("rate-limit 403 expected ErrRateLimited, got: %v", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
+		t.Fatalf("rate-limit 403 expected forge.ErrRateLimited, got: %v", err)
 	}
 
 	beforeShortCircuit := hitCount.Load()
 	// Short-circuit while now < pauseUntil.
 	clk.Advance(24 * time.Second)
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("expected short-circuit ErrRateLimited, got: %v", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
+		t.Fatalf("expected short-circuit forge.ErrRateLimited, got: %v", err)
 	}
 	if hitCount.Load() != beforeShortCircuit {
 		t.Fatalf("expected 0 HTTP hits while open, got %d", hitCount.Load()-beforeShortCircuit)
@@ -1028,13 +1029,13 @@ func TestCircuitBreakerLifecycle(t *testing.T) {
 		w.Header().Set("Retry-After", "40")
 		w.WriteHeader(http.StatusTooManyRequests)
 	})
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("half-open 429 expected ErrRateLimited, got: %v", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
+		t.Fatalf("half-open 429 expected forge.ErrRateLimited, got: %v", err)
 	}
 
 	beforeProbe2 := hitCount.Load()
 	clk.Advance(39 * time.Second)
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
 		t.Fatalf("expected open short-circuit during Retry-After, got: %v", err)
 	}
 	if hitCount.Load() != beforeProbe2 {
@@ -1070,7 +1071,7 @@ func TestCircuitBreakerLifecycle(t *testing.T) {
 	}
 	// Verify capped at 300s (so 299s still blocked, 300s allowed).
 	clk.Advance(299 * time.Second)
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
 		t.Fatalf("expected capped pause at 299s, got: %v", err)
 	}
 	clk.Advance(1 * time.Second)
@@ -1087,8 +1088,8 @@ func TestCircuitBreakerLifecycle(t *testing.T) {
 		w.Header().Set("Retry-After", clk.Now().Add(120*time.Second).UTC().Format(http.TimeFormat))
 		w.WriteHeader(http.StatusTooManyRequests)
 	})
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("expected 429 ErrRateLimited, got: %v", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
+		t.Fatalf("expected 429 forge.ErrRateLimited, got: %v", err)
 	}
 	tokens.SetToken("acme", "tok-acme-rotated")
 	setHandler(func(w http.ResponseWriter, r *http.Request) {
@@ -1164,17 +1165,17 @@ func TestCreateJITConfigListRunnersAndDeleteRunner(t *testing.T) {
 		t.Fatalf("unexpected runners: %+v", runners)
 	}
 
-	if res, err := adapter.DeleteRunner(ctx, "acme/app", 11); err != nil || res != Deleted {
-		t.Fatalf("DeleteRunner(11) = (%v, %v), want (%v, nil)", res, err, Deleted)
+	if res, err := adapter.DeleteRunner(ctx, "acme/app", 11); err != nil || res != forge.Deleted {
+		t.Fatalf("DeleteRunner(11) = (%v, %v), want (%v, nil)", res, err, forge.Deleted)
 	}
-	if res, err := adapter.DeleteRunner(ctx, "acme/app", 12); err != nil || res != NotFound {
-		t.Fatalf("DeleteRunner(12) = (%v, %v), want (%v, nil)", res, err, NotFound)
+	if res, err := adapter.DeleteRunner(ctx, "acme/app", 12); err != nil || res != forge.NotFound {
+		t.Fatalf("DeleteRunner(12) = (%v, %v), want (%v, nil)", res, err, forge.NotFound)
 	}
-	if res, err := adapter.DeleteRunner(ctx, "acme/app", 13); err != nil || res != BusyConflict {
-		t.Fatalf("DeleteRunner(13) = (%v, %v), want (%v, nil)", res, err, BusyConflict)
+	if res, err := adapter.DeleteRunner(ctx, "acme/app", 13); err != nil || res != forge.BusyConflict {
+		t.Fatalf("DeleteRunner(13) = (%v, %v), want (%v, nil)", res, err, forge.BusyConflict)
 	}
-	if _, err := adapter.DeleteRunner(ctx, "acme/app", 14); !errors.Is(err, ErrUnexpectedStatus) {
-		t.Fatalf("DeleteRunner(14) err = %v, want ErrUnexpectedStatus", err)
+	if _, err := adapter.DeleteRunner(ctx, "acme/app", 14); !errors.Is(err, forge.ErrUnexpectedStatus) {
+		t.Fatalf("DeleteRunner(14) err = %v, want forge.ErrUnexpectedStatus", err)
 	}
 }
 
@@ -1210,13 +1211,13 @@ func TestHalfOpenSingleProbeAndMinPauseClamp(t *testing.T) {
 	)
 	ctx := context.Background()
 
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("expected ErrRateLimited, got: %v", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
+		t.Fatalf("expected forge.ErrRateLimited, got: %v", err)
 	}
 
 	// Verify 1s minimum pause clamp: at +500ms still short-circuited.
 	clk.Advance(500 * time.Millisecond)
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
 		t.Fatalf("expected short-circuit within min 1s pause, got: %v", err)
 	}
 
@@ -1235,8 +1236,8 @@ func TestHalfOpenSingleProbeAndMinPauseClamp(t *testing.T) {
 	}()
 
 	<-probeStarted
-	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("expected concurrent call during HalfOpen probe to get ErrRateLimited, got: %v", err)
+	if err := adapter.CheckPrivate(ctx, "acme/app"); !errors.Is(err, forge.ErrRateLimited) {
+		t.Fatalf("expected concurrent call during HalfOpen probe to get forge.ErrRateLimited, got: %v", err)
 	}
 	close(releaseProbe)
 
@@ -1281,8 +1282,8 @@ func TestCrossPackageOwnerValidationAgreement(t *testing.T) {
 			if !errors.Is(authErr, auth.ErrInvalidOwner) {
 				t.Fatalf("auth.NormalizeOwner(%q) err = %v, want ErrInvalidOwner", tc.owner, authErr)
 			}
-			if !errors.Is(forgeErr, ErrInvalidRepo) {
-				t.Fatalf("parseRepo(%q) err = %v, want ErrInvalidRepo", tc.owner+"/r", forgeErr)
+			if !errors.Is(forgeErr, forge.ErrInvalidRepo) {
+				t.Fatalf("parseRepo(%q) err = %v, want forge.ErrInvalidRepo", tc.owner+"/r", forgeErr)
 			}
 		}
 	}
@@ -1320,8 +1321,8 @@ func TestCrossPackageOwnerRepoValidationAgreement(t *testing.T) {
 				t.Fatalf("parseRepo(%q) = (%q, %q, %q), want (%q, %q, %q)",
 					tc.full, owner, repo, key, tc.wantOwner, tc.wantRepo, tc.wantKey)
 			}
-		} else if !errors.Is(forgeErr, ErrInvalidRepo) {
-			t.Fatalf("parseRepo(%q) err = %v, want ErrInvalidRepo", tc.full, forgeErr)
+		} else if !errors.Is(forgeErr, forge.ErrInvalidRepo) {
+			t.Fatalf("parseRepo(%q) err = %v, want forge.ErrInvalidRepo", tc.full, forgeErr)
 		}
 	}
 }

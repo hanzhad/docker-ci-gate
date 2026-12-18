@@ -1,4 +1,4 @@
-package forge
+package github
 
 import (
 	"bytes"
@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
 )
 
 const (
@@ -43,7 +43,7 @@ const (
 )
 
 // Compile-time check that GitHubAdapter implements Client.
-var _ Client = (*GitHubAdapter)(nil)
+var _ forge.Client = (*GitHubAdapter)(nil)
 
 // GitHubOption configures a GitHubAdapter.
 type GitHubOption func(*GitHubAdapter)
@@ -109,7 +109,7 @@ type ownerState struct {
 	tokenHash [32]byte
 	cache     *etagCache
 	breaker   breakerState
-	rateLimit RateLimitState
+	rateLimit forge.RateLimitState
 }
 
 type etagEntry struct {
@@ -177,7 +177,7 @@ func (c *etagCache) clear() {
 
 // GitHubAdapter implements Client against the GitHub Actions REST API.
 type GitHubAdapter struct {
-	tokens         auth.TokenProvider
+	tokens         forge.TokenSource
 	rawBaseURL     string
 	baseURL        *url.URL
 	initErr        error
@@ -191,7 +191,7 @@ type GitHubAdapter struct {
 }
 
 // NewGitHubAdapter creates a GitHubAdapter backed by tokens.
-func NewGitHubAdapter(tokens auth.TokenProvider, opts ...GitHubOption) *GitHubAdapter {
+func NewGitHubAdapter(tokens forge.TokenSource, opts ...GitHubOption) *GitHubAdapter {
 	a := &GitHubAdapter{
 		tokens:     tokens,
 		rawBaseURL: DefaultGitHubAPIURL,
@@ -246,7 +246,7 @@ func (a *GitHubAdapter) CheckPrivate(ctx context.Context, repo string) error {
 		return err
 	}
 	if res.statusCode != http.StatusOK && res.statusCode != http.StatusNotModified {
-		return fmt.Errorf("%w: GET %s returned HTTP %d", ErrUnexpectedStatus, reqURL, res.statusCode)
+		return fmt.Errorf("%w: GET %s returned HTTP %d", forge.ErrUnexpectedStatus, reqURL, res.statusCode)
 	}
 
 	var payload struct {
@@ -254,17 +254,17 @@ func (a *GitHubAdapter) CheckPrivate(ctx context.Context, repo string) error {
 	}
 	if err := json.Unmarshal(res.body, &payload); err != nil {
 		a.dropETag(ownerKey, reqURL)
-		return fmt.Errorf("%w: decode repo response: %v", ErrRepoNotPrivate, err)
+		return fmt.Errorf("%w: decode repo response: %v", forge.ErrRepoNotPrivate, err)
 	}
 	if payload.Private == nil || !*payload.Private {
 		a.dropETag(ownerKey, reqURL)
-		return fmt.Errorf("%w: %s", ErrRepoNotPrivate, repo)
+		return fmt.Errorf("%w: %s", forge.ErrRepoNotPrivate, repo)
 	}
 	return nil
 }
 
 // ListQueuedRuns polls queued and in-progress runs, deduplicates by ID, and sorts CreatedAt ASC, ID ASC.
-func (a *GitHubAdapter) ListQueuedRuns(ctx context.Context, repo string) ([]WorkflowRun, error) {
+func (a *GitHubAdapter) ListQueuedRuns(ctx context.Context, repo string) ([]forge.WorkflowRun, error) {
 	owner, repoName, ownerKey, err := parseRepo(repo)
 	if err != nil {
 		return nil, err
@@ -275,18 +275,18 @@ func (a *GitHubAdapter) ListQueuedRuns(ctx context.Context, repo string) ([]Work
 
 	expectedPath := a.expectedAPIPath(fmt.Sprintf("/repos/%s/%s/actions/runs", owner, repoName))
 	pageURL := a.endpointURL(fmt.Sprintf("/repos/%s/%s/actions/runs?per_page=30", owner, repoName))
-	seen := make(map[int64]WorkflowRun)
+	seen := make(map[int64]forge.WorkflowRun)
 
 	for page := 1; ; page++ {
 		if page > a.maxPages {
-			return nil, fmt.Errorf("%w: runs exceeded %d pages", ErrPaginationLimit, a.maxPages)
+			return nil, fmt.Errorf("%w: runs exceeded %d pages", forge.ErrPaginationLimit, a.maxPages)
 		}
 		res, err := a.doCachedGet(ctx, ownerKey, pageURL, true)
 		if err != nil {
 			return nil, err
 		}
 		if res.statusCode != http.StatusOK && res.statusCode != http.StatusNotModified {
-			return nil, fmt.Errorf("%w: GET runs returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
+			return nil, fmt.Errorf("%w: GET runs returned HTTP %d", forge.ErrUnexpectedStatus, res.statusCode)
 		}
 
 		var payload struct {
@@ -321,12 +321,12 @@ func (a *GitHubAdapter) ListQueuedRuns(ctx context.Context, repo string) ([]Work
 			break
 		}
 		if page >= a.maxPages {
-			return nil, fmt.Errorf("%w: runs exceeded %d pages", ErrPaginationLimit, a.maxPages)
+			return nil, fmt.Errorf("%w: runs exceeded %d pages", forge.ErrPaginationLimit, a.maxPages)
 		}
 		pageURL = nextURL
 	}
 
-	runs := make([]WorkflowRun, 0, len(seen))
+	runs := make([]forge.WorkflowRun, 0, len(seen))
 	for _, run := range seen {
 		runs = append(runs, run)
 	}
@@ -340,7 +340,7 @@ func (a *GitHubAdapter) ListQueuedRuns(ctx context.Context, repo string) ([]Work
 }
 
 // ListRunJobs returns queued jobs for runID across validated paginated responses with per-owner ETag caching.
-func (a *GitHubAdapter) ListRunJobs(ctx context.Context, repo string, runID int64) ([]WorkflowJob, error) {
+func (a *GitHubAdapter) ListRunJobs(ctx context.Context, repo string, runID int64) ([]forge.WorkflowJob, error) {
 	owner, repoName, ownerKey, err := parseRepo(repo)
 	if err != nil {
 		return nil, err
@@ -355,17 +355,17 @@ func (a *GitHubAdapter) ListRunJobs(ctx context.Context, repo string, runID int6
 	expectedPath := a.expectedAPIPath(fmt.Sprintf("/repos/%s/%s/actions/runs/%d/jobs", owner, repoName, runID))
 	pageURL := a.endpointURL(fmt.Sprintf("/repos/%s/%s/actions/runs/%d/jobs?per_page=100", owner, repoName, runID))
 
-	queuedJobs := make([]WorkflowJob, 0)
+	queuedJobs := make([]forge.WorkflowJob, 0)
 	for page := 1; ; page++ {
 		if page > a.maxPages {
-			return nil, fmt.Errorf("%w: jobs exceeded %d pages", ErrPaginationLimit, a.maxPages)
+			return nil, fmt.Errorf("%w: jobs exceeded %d pages", forge.ErrPaginationLimit, a.maxPages)
 		}
 		res, err := a.doCachedGet(ctx, ownerKey, pageURL, true)
 		if err != nil {
 			return nil, err
 		}
 		if res.statusCode != http.StatusOK && res.statusCode != http.StatusNotModified {
-			return nil, fmt.Errorf("%w: GET run jobs returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
+			return nil, fmt.Errorf("%w: GET run jobs returned HTTP %d", forge.ErrUnexpectedStatus, res.statusCode)
 		}
 
 		var payload struct {
@@ -390,7 +390,7 @@ func (a *GitHubAdapter) ListRunJobs(ctx context.Context, repo string, runID int6
 			break
 		}
 		if page >= a.maxPages {
-			return nil, fmt.Errorf("%w: jobs exceeded %d pages", ErrPaginationLimit, a.maxPages)
+			return nil, fmt.Errorf("%w: jobs exceeded %d pages", forge.ErrPaginationLimit, a.maxPages)
 		}
 		pageURL = nextURL
 	}
@@ -434,7 +434,7 @@ func (a *GitHubAdapter) CreateJITConfig(ctx context.Context, repo, runnerName st
 		return "", err
 	}
 	if res.statusCode != http.StatusCreated && res.statusCode != http.StatusOK {
-		return "", fmt.Errorf("%w: POST generate-jitconfig returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
+		return "", fmt.Errorf("%w: POST generate-jitconfig returned HTTP %d", forge.ErrUnexpectedStatus, res.statusCode)
 	}
 
 	var payload struct {
@@ -450,7 +450,7 @@ func (a *GitHubAdapter) CreateJITConfig(ctx context.Context, repo, runnerName st
 }
 
 // ListRunners returns all repository self-hosted runners.
-func (a *GitHubAdapter) ListRunners(ctx context.Context, repo string) ([]Runner, error) {
+func (a *GitHubAdapter) ListRunners(ctx context.Context, repo string) ([]forge.Runner, error) {
 	owner, repoName, ownerKey, err := parseRepo(repo)
 	if err != nil {
 		return nil, err
@@ -462,17 +462,17 @@ func (a *GitHubAdapter) ListRunners(ctx context.Context, repo string) ([]Runner,
 	expectedPath := a.expectedAPIPath(fmt.Sprintf("/repos/%s/%s/actions/runners", owner, repoName))
 	pageURL := a.endpointURL(fmt.Sprintf("/repos/%s/%s/actions/runners?per_page=100", owner, repoName))
 
-	runners := make([]Runner, 0)
+	runners := make([]forge.Runner, 0)
 	for page := 1; ; page++ {
 		if page > a.maxPages {
-			return nil, fmt.Errorf("%w: runners exceeded %d pages", ErrPaginationLimit, a.maxPages)
+			return nil, fmt.Errorf("%w: runners exceeded %d pages", forge.ErrPaginationLimit, a.maxPages)
 		}
 		res, err := a.doCachedGet(ctx, ownerKey, pageURL, true)
 		if err != nil {
 			return nil, err
 		}
 		if res.statusCode != http.StatusOK && res.statusCode != http.StatusNotModified {
-			return nil, fmt.Errorf("%w: GET runners returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
+			return nil, fmt.Errorf("%w: GET runners returned HTTP %d", forge.ErrUnexpectedStatus, res.statusCode)
 		}
 
 		var payload struct {
@@ -494,7 +494,7 @@ func (a *GitHubAdapter) ListRunners(ctx context.Context, repo string) ([]Runner,
 			break
 		}
 		if page >= a.maxPages {
-			return nil, fmt.Errorf("%w: runners exceeded %d pages", ErrPaginationLimit, a.maxPages)
+			return nil, fmt.Errorf("%w: runners exceeded %d pages", forge.ErrPaginationLimit, a.maxPages)
 		}
 		pageURL = nextURL
 	}
@@ -502,7 +502,7 @@ func (a *GitHubAdapter) ListRunners(ctx context.Context, repo string) ([]Runner,
 }
 
 // DeleteRunner deletes a repository runner and maps 204, 404, and 422 outcomes.
-func (a *GitHubAdapter) DeleteRunner(ctx context.Context, repo string, runnerID int64) (DeleteResult, error) {
+func (a *GitHubAdapter) DeleteRunner(ctx context.Context, repo string, runnerID int64) (forge.DeleteResult, error) {
 	owner, repoName, ownerKey, err := parseRepo(repo)
 	if err != nil {
 		return "", err
@@ -522,30 +522,30 @@ func (a *GitHubAdapter) DeleteRunner(ctx context.Context, repo string, runnerID 
 
 	switch res.statusCode {
 	case http.StatusNoContent:
-		return Deleted, nil
+		return forge.Deleted, nil
 	case http.StatusNotFound:
-		return NotFound, nil
+		return forge.NotFound, nil
 	case http.StatusUnprocessableEntity:
-		return BusyConflict, nil
+		return forge.BusyConflict, nil
 	default:
-		return "", fmt.Errorf("%w: DELETE runner returned HTTP %d", ErrUnexpectedStatus, res.statusCode)
+		return "", fmt.Errorf("%w: DELETE runner returned HTTP %d", forge.ErrUnexpectedStatus, res.statusCode)
 	}
 }
 
 // RateLimits returns a snapshot of the last observed per-owner rate limit states.
-func (a *GitHubAdapter) RateLimits() map[string]RateLimitState {
+func (a *GitHubAdapter) RateLimits() map[string]forge.RateLimitState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	out := make(map[string]RateLimitState, len(a.owners))
+	out := make(map[string]forge.RateLimitState, len(a.owners))
 	for owner, st := range a.owners {
 		out[owner] = cloneRateLimitState(st.rateLimit)
 	}
 	return out
 }
 
-func cloneRateLimitState(in RateLimitState) RateLimitState {
-	out := RateLimitState{Throttled: in.Throttled}
+func cloneRateLimitState(in forge.RateLimitState) forge.RateLimitState {
+	out := forge.RateLimitState{Throttled: in.Throttled}
 	if in.Remaining != nil {
 		v := *in.Remaining
 		out.Remaining = &v
@@ -596,11 +596,11 @@ func (a *GitHubAdapter) doRequest(ctx context.Context, ownerKey, method, reqURL 
 		if now.Before(st.breaker.pauseUntil) {
 			until := st.breaker.pauseUntil
 			a.mu.Unlock()
-			return httpResponseData{}, fmt.Errorf("%w: owner %q paused until %s", ErrRateLimited, ownerKey, until.Format(time.RFC3339))
+			return httpResponseData{}, fmt.Errorf("%w: owner %q paused until %s", forge.ErrRateLimited, ownerKey, until.Format(time.RFC3339))
 		}
 		if st.breaker.probeInFlight {
 			a.mu.Unlock()
-			return httpResponseData{}, fmt.Errorf("%w: owner %q probe in flight", ErrRateLimited, ownerKey)
+			return httpResponseData{}, fmt.Errorf("%w: owner %q probe in flight", forge.ErrRateLimited, ownerKey)
 		}
 		st.breaker.mode = breakerHalfOpen
 		st.breaker.probeInFlight = true
@@ -608,7 +608,7 @@ func (a *GitHubAdapter) doRequest(ctx context.Context, ownerKey, method, reqURL 
 	case breakerHalfOpen:
 		if st.breaker.probeInFlight {
 			a.mu.Unlock()
-			return httpResponseData{}, fmt.Errorf("%w: owner %q probe in flight", ErrRateLimited, ownerKey)
+			return httpResponseData{}, fmt.Errorf("%w: owner %q probe in flight", forge.ErrRateLimited, ownerKey)
 		}
 		st.breaker.probeInFlight = true
 		isProbe = true
@@ -648,7 +648,7 @@ func (a *GitHubAdapter) doRequest(ctx context.Context, ownerKey, method, reqURL 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.StatusCode != http.StatusNotModified {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		a.abortProbe(ownerKey, fp, isProbe)
-		return httpResponseData{}, fmt.Errorf("%w: HTTP %d", ErrRedirectBlocked, resp.StatusCode)
+		return httpResponseData{}, fmt.Errorf("%w: HTTP %d", forge.ErrRedirectBlocked, resp.StatusCode)
 	}
 
 	respNow := a.now()
@@ -718,7 +718,7 @@ func (a *GitHubAdapter) doRequest(ctx context.Context, ownerKey, method, reqURL 
 	a.mu.Unlock()
 
 	if parsedRL.isRateLimitStatus(resp.StatusCode) {
-		return httpResponseData{}, fmt.Errorf("%w: HTTP %d from %s", ErrRateLimited, resp.StatusCode, reqURL)
+		return httpResponseData{}, fmt.Errorf("%w: HTTP %d from %s", forge.ErrRateLimited, resp.StatusCode, reqURL)
 	}
 
 	return httpResponseData{
@@ -742,7 +742,7 @@ func (a *GitHubAdapter) ensureOwnerLocked(ownerKey string, fp [32]byte) *ownerSt
 		st.tokenHash = fp
 		st.cache.clear()
 		st.breaker = breakerState{}
-		st.rateLimit = RateLimitState{}
+		st.rateLimit = forge.RateLimitState{}
 	}
 	return st
 }
@@ -898,7 +898,7 @@ func computePauseUntil(now time.Time, resetAt *time.Time, retryAfter time.Durati
 func parseRepo(repo string) (owner, name, ownerKey string, err error) {
 	owner, name, ownerKey, err = config.ParseOwnerRepo(repo)
 	if err != nil {
-		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidRepo, repo)
+		return "", "", "", fmt.Errorf("%w: %q", forge.ErrInvalidRepo, repo)
 	}
 	return owner, name, ownerKey, nil
 }
@@ -921,22 +921,22 @@ func (a *GitHubAdapter) nextPageURL(linkHeader, expectedPath string) (string, er
 	}
 	nextURL, err := url.Parse(rawNext)
 	if err != nil {
-		return "", fmt.Errorf("%w: parse next link: %v", ErrInvalidNextLink, err)
+		return "", fmt.Errorf("%w: parse next link: %v", forge.ErrInvalidNextLink, err)
 	}
 	if nextURL.Scheme != a.baseURL.Scheme {
-		return "", fmt.Errorf("%w: scheme mismatch (%q vs %q)", ErrInvalidNextLink, nextURL.Scheme, a.baseURL.Scheme)
+		return "", fmt.Errorf("%w: scheme mismatch (%q vs %q)", forge.ErrInvalidNextLink, nextURL.Scheme, a.baseURL.Scheme)
 	}
 	if nextURL.Host != a.baseURL.Host {
-		return "", fmt.Errorf("%w: host mismatch (%q vs %q)", ErrInvalidNextLink, nextURL.Host, a.baseURL.Host)
+		return "", fmt.Errorf("%w: host mismatch (%q vs %q)", forge.ErrInvalidNextLink, nextURL.Host, a.baseURL.Host)
 	}
 	if nextURL.User != nil {
-		return "", fmt.Errorf("%w: userinfo not allowed", ErrInvalidNextLink)
+		return "", fmt.Errorf("%w: userinfo not allowed", forge.ErrInvalidNextLink)
 	}
 	if nextURL.RawPath != "" && nextURL.RawPath != nextURL.Path {
-		return "", fmt.Errorf("%w: encoded path not allowed (%q)", ErrInvalidNextLink, nextURL.RawPath)
+		return "", fmt.Errorf("%w: encoded path not allowed (%q)", forge.ErrInvalidNextLink, nextURL.RawPath)
 	}
 	if !a.isValidNextPath(nextURL.Path, expectedPath) {
-		return "", fmt.Errorf("%w: path mismatch (%q vs %q)", ErrInvalidNextLink, nextURL.Path, expectedPath)
+		return "", fmt.Errorf("%w: path mismatch (%q vs %q)", forge.ErrInvalidNextLink, nextURL.Path, expectedPath)
 	}
 	return nextURL.String(), nil
 }
@@ -1102,7 +1102,7 @@ type wireWorkflowRun struct {
 	RunStartedAt *time.Time `json:"run_started_at"`
 }
 
-func (w wireWorkflowRun) toDomain() WorkflowRun {
+func (w wireWorkflowRun) toDomain() forge.WorkflowRun {
 	attempt := w.RunAttempt
 	if attempt == 0 {
 		attempt = w.Attempt
@@ -1111,7 +1111,7 @@ func (w wireWorkflowRun) toDomain() WorkflowRun {
 	if w.RunStartedAt != nil {
 		started = *w.RunStartedAt
 	}
-	return WorkflowRun{
+	return forge.WorkflowRun{
 		ID:           w.ID,
 		Attempt:      attempt,
 		Name:         w.Name,
@@ -1132,7 +1132,7 @@ type wireWorkflowJob struct {
 	StartedAt *time.Time `json:"started_at"`
 }
 
-func (w wireWorkflowJob) toDomain(repo string, fallbackRunID int64) WorkflowJob {
+func (w wireWorkflowJob) toDomain(repo string, fallbackRunID int64) forge.WorkflowJob {
 	runID := w.RunID
 	if runID == 0 {
 		runID = fallbackRunID
@@ -1143,7 +1143,7 @@ func (w wireWorkflowJob) toDomain(repo string, fallbackRunID int64) WorkflowJob 
 	}
 	labels := make([]string, len(w.Labels))
 	copy(labels, w.Labels)
-	return WorkflowJob{
+	return forge.WorkflowJob{
 		ID:        w.ID,
 		RunID:     runID,
 		Repo:      repo,
@@ -1185,12 +1185,12 @@ type wireRunner struct {
 	Labels []wireRunnerLabel `json:"labels"`
 }
 
-func (w wireRunner) toDomain() Runner {
+func (w wireRunner) toDomain() forge.Runner {
 	labels := make([]string, len(w.Labels))
 	for i, lbl := range w.Labels {
 		labels[i] = string(lbl)
 	}
-	return Runner{
+	return forge.Runner{
 		ID:     w.ID,
 		Name:   w.Name,
 		Status: w.Status,
