@@ -31,10 +31,14 @@ type TokenSource interface {
 
 // AuthMethodSpec describes an authentication mechanism supported by a forge provider.
 type AuthMethodSpec struct {
-	Name        string
-	Description string
-	EnvVar      string
-	Required    bool
+	Name          string `json:"name"`
+	Description   string `json:"description"`
+	EnvVar        string `json:"env_var,omitempty"`
+	Required      bool   `json:"required,omitempty"`
+	Recommended   bool   `json:"recommended,omitempty"`
+	Interactive   bool   `json:"interactive,omitempty"`
+	SetupHint     string `json:"setup_hint,omitempty"`
+	UnlockCommand string `json:"unlock_command,omitempty"`
 }
 
 // CredentialValidator verifies a raw credential against a forge API and returns
