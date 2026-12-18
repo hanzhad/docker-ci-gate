@@ -147,6 +147,10 @@ func (v *TokenValidator) Validate(ctx context.Context, token []byte) (string, st
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return "", "", fmt.Errorf("%w: github /user returned HTTP %d", forge.ErrPermanentAuth, resp.StatusCode)
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
+		return "", "", fmt.Errorf("%w: github /user returned HTTP %d", forge.ErrRateLimited, resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusForbidden {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		if isValidatorRateLimited(resp.Header) {

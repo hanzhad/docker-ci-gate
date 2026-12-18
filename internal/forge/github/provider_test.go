@@ -156,6 +156,20 @@ func TestProviderValidator(t *testing.T) {
 		}
 	})
 
+	t.Run("rate limited 429 returns ErrRateLimited", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		v := p.NewValidator(srv.URL)
+		_, _, err := v.Validate(context.Background(), []byte("rate-limited-tok"))
+		if !errors.Is(err, forge.ErrRateLimited) {
+			t.Fatalf("Validate(429) error = %v, want %v", err, forge.ErrRateLimited)
+		}
+	})
+
 	t.Run("redirect is blocked as permanent error", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "https://evil.invalid/user", http.StatusFound)
