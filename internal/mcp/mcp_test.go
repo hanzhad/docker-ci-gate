@@ -16,13 +16,14 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestValidateSASLogURL(t *testing.T) {
+	allowed := []string{".blob.core.windows.net", ".githubusercontent.com"}
 	good := []string{
 		"https://pipelines.actions.githubusercontent.com/abc/log?sig=tok",
 		"https://storageacct.blob.core.windows.net/logs/job1?sv=2024&sig=tok",
 		"https://storageacct.blob.core.windows.net:443/logs/job1?sig=tok",
 	}
 	for _, u := range good {
-		if _, err := ValidateSASLogURL(u); err != nil {
+		if _, err := ValidateSASLogURL(u, allowed); err != nil {
 			t.Fatalf("expected valid SAS URL %q, got %v", u, err)
 		}
 	}
@@ -37,13 +38,14 @@ func TestValidateSASLogURL(t *testing.T) {
 		"https://attacker.example.com/logs/1",
 	}
 	for _, u := range bad {
-		if _, err := ValidateSASLogURL(u); err == nil {
+		if _, err := ValidateSASLogURL(u, allowed); err == nil {
 			t.Fatalf("expected error for invalid SAS URL %q", u)
 		}
 	}
 }
 
 func TestFetchJobLogsScrubsErrorsLocationAndAzureXML(t *testing.T) {
+	allowed := []string{".blob.core.windows.net", ".githubusercontent.com"}
 	secret := "SUPER_SECRET_SAS_SIG_999"
 	sasURL := "https://pipelines.actions.githubusercontent.com/logs/42?sig=" + secret
 
@@ -57,7 +59,7 @@ func TestFetchJobLogsScrubsErrorsLocationAndAzureXML(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("line1\nline2\nline3")),
 		}, nil
 	})
-	got, err := FetchJobLogs(context.Background(), sasURL, 11, trOK)
+	got, err := FetchJobLogs(context.Background(), sasURL, 11, trOK, allowed)
 	if err != nil || got != "line1\nline2" {
 		t.Fatalf("FetchJobLogs limited = (%q, %v), want (line1\\nline2, nil)", got, err)
 	}
@@ -72,7 +74,7 @@ func TestFetchJobLogsScrubsErrorsLocationAndAzureXML(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("redirect")),
 		}, nil
 	})
-	_, err = FetchJobLogs(context.Background(), sasURL, 1024, trRedir)
+	_, err = FetchJobLogs(context.Background(), sasURL, 1024, trRedir, allowed)
 	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "leak.example.com") {
 		t.Fatalf("302 error leaked secret/Location or was nil: %v", err)
 	}
@@ -84,7 +86,7 @@ func TestFetchJobLogsScrubsErrorsLocationAndAzureXML(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("<Error><Message>Signature failed: " + secret + "</Message></Error>")),
 		}, nil
 	})
-	_, err = FetchJobLogs(context.Background(), sasURL, 1024, trXML)
+	_, err = FetchJobLogs(context.Background(), sasURL, 1024, trXML, allowed)
 	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "<Error>") {
 		t.Fatalf("403 error leaked Azure XML or secret: %v", err)
 	}
@@ -93,7 +95,7 @@ func TestFetchJobLogsScrubsErrorsLocationAndAzureXML(t *testing.T) {
 	trFail := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 		return nil, errors.New("dial tcp timeout")
 	})
-	_, err = FetchJobLogs(context.Background(), sasURL, 1024, trFail)
+	_, err = FetchJobLogs(context.Background(), sasURL, 1024, trFail, allowed)
 	if err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("transport error leaked SAS URL secret: %v", err)
 	}

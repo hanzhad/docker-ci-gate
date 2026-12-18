@@ -178,6 +178,12 @@ func (m *LocalGitSeedManager) WithHostScratchRoot(hostScratchRoot string) *Local
 	return m
 }
 
+// WithRemoteURL injects the forge provider's git remote URL builder into the underlying mirror.
+func (m *LocalGitSeedManager) WithRemoteURL(fn func(owner, repo string) string) *LocalGitSeedManager {
+	m.mirror.RemoteURLFn = fn
+	return m
+}
+
 // WithLogger sets an optional logger callback for best-effort git-seed warnings.
 func (m *LocalGitSeedManager) WithLogger(logf func(string, ...any)) *LocalGitSeedManager {
 	m.logf = logf

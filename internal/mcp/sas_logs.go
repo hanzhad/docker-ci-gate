@@ -18,14 +18,13 @@ const (
 	HardMaxLogBytes int64 = 16 << 20
 )
 
-var allowedSASHostSuffixes = []string{
-	".blob.core.windows.net",
-	".githubusercontent.com",
-}
-
 // ValidateSASLogURL enforces https, default port 443, no userinfo, and a
-// non-empty subdomain under .blob.core.windows.net or .githubusercontent.com.
-func ValidateSASLogURL(raw string) (*url.URL, error) {
+// non-empty subdomain under one of the injected allowedDomains suffixes.
+// Fails closed when allowedDomains is empty.
+func ValidateSASLogURL(raw string, allowedDomains []string) (*url.URL, error) {
+	if len(allowedDomains) == 0 {
+		return nil, errors.New("no allowed log domains configured")
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, errors.New("SAS log URL must not be empty")
@@ -48,7 +47,14 @@ func ValidateSASLogURL(raw string) (*url.URL, error) {
 		return nil, errors.New("SAS log URL host must not be empty")
 	}
 	matched := false
-	for _, suffix := range allowedSASHostSuffixes {
+	for _, rawSuffix := range allowedDomains {
+		suffix := strings.ToLower(strings.TrimSpace(rawSuffix))
+		if suffix == "" || suffix == "." {
+			continue
+		}
+		if !strings.HasPrefix(suffix, ".") {
+			suffix = "." + suffix
+		}
 		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
 			prefix := strings.TrimSuffix(host, suffix)
 			if prefix != "" && !strings.HasSuffix(prefix, ".") && !strings.HasPrefix(prefix, ".") {
@@ -58,7 +64,7 @@ func ValidateSASLogURL(raw string) (*url.URL, error) {
 		}
 	}
 	if !matched {
-		return nil, errors.New("SAS log URL host is not an allowed GitHub Actions log domain")
+		return nil, errors.New("SAS log URL host is not an allowed log domain")
 	}
 	return u, nil
 }
@@ -75,11 +81,12 @@ func ScrubURLError(err error) error {
 	return err
 }
 
-// FetchJobLogs downloads a GitHub Actions job log from a pre-signed SAS URL using
+// FetchJobLogs downloads a forge job log from a pre-signed SAS URL using
 // a dedicated unauthenticated http.Client (ErrUseLastResponse, io.LimitReader).
-// It never leaks the SAS URL, Location headers, or Azure XML error bodies.
-func FetchJobLogs(ctx context.Context, sasURL string, maxBytes int64, transport http.RoundTripper) (string, error) {
-	u, err := ValidateSASLogURL(sasURL)
+// It fails closed when allowedDomains is empty and never leaks the SAS URL,
+// Location headers, or storage error bodies.
+func FetchJobLogs(ctx context.Context, sasURL string, maxBytes int64, transport http.RoundTripper, allowedDomains []string) (string, error) {
+	u, err := ValidateSASLogURL(sasURL, allowedDomains)
 	if err != nil {
 		return "", err
 	}

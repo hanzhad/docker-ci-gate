@@ -17,10 +17,59 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
 )
 
 func okTmpfs(_ string) error {
 	return nil
+}
+
+func testHTTPValidator(baseURL string) forge.CredentialValidator {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	return stubCredentialValidator{
+		validateFn: func(ctx context.Context, token []byte) (string, string, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmed+"/user", nil)
+			if err != nil {
+				return "", "", err
+			}
+			req.Header.Set("Authorization", "Bearer "+string(token))
+			req.Header.Set("User-Agent", "self-hosted-ci-runners")
+			hc := &http.Client{
+				Timeout: 5 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+			resp, err := hc.Do(req)
+			if err != nil {
+				return "", "", err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized {
+				return "", "", fmt.Errorf("%w: HTTP 401", forge.ErrPermanentAuth)
+			}
+			if resp.StatusCode == http.StatusForbidden {
+				if strings.TrimSpace(resp.Header.Get("Retry-After")) != "" || strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" {
+					return "", "", fmt.Errorf("%w: HTTP 403", forge.ErrRateLimited)
+				}
+				return "", "", fmt.Errorf("%w: HTTP 403", forge.ErrPermanentAuth)
+			}
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				return "", "", fmt.Errorf("%w: redirect blocked (HTTP %d)", forge.ErrPermanentAuth, resp.StatusCode)
+			}
+			if resp.StatusCode != http.StatusOK {
+				return "", "", fmt.Errorf("%w: HTTP %d", forge.ErrUnexpectedStatus, resp.StatusCode)
+			}
+			var payload struct {
+				Login string `json:"login"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+				return "", "", err
+			}
+			return payload.Login, resp.Header.Get("GitHub-Authentication-Token-Expiration"), nil
+		},
+	}
 }
 
 func TestPATStoreNormalizeOwnerValidation(t *testing.T) {
@@ -357,6 +406,7 @@ func TestUnlockValidateAndStoreOwnerDiscoveryAndExpiry(t *testing.T) {
 	client := &UnlockClient{
 		PATDir:        patDir,
 		GitHubBaseURL: srv.URL,
+		Validator:     testHTTPValidator(srv.URL),
 		TmpfsChecker:  okTmpfs,
 	}
 
@@ -412,6 +462,7 @@ func TestUnlockRejectsEmptyStdinAndRedirects(t *testing.T) {
 	defer srv.Close()
 
 	client.GitHubBaseURL = srv.URL
+	client.Validator = testHTTPValidator(srv.URL)
 	var logBuf bytes.Buffer
 	client.LogWriter = &logBuf
 
@@ -540,6 +591,7 @@ func TestUnlockUnwrapFalseSkipsPinVaultWrap(t *testing.T) {
 	client := &UnlockClient{
 		PATDir:        patDir,
 		GitHubBaseURL: srv.URL,
+		Validator:     testHTTPValidator(srv.URL),
 		TmpfsChecker:  okTmpfs,
 		WrapRunner: func(context.Context, string, []string, []byte) ([]byte, error) {
 			t.Fatal("WrapRunner must not be invoked when Unwrap is false")
@@ -609,6 +661,7 @@ func TestUnlockUnwrapTruePassesRawBytesAndScrubs(t *testing.T) {
 			client := &UnlockClient{
 				PATDir:        patDir,
 				GitHubBaseURL: srv.URL,
+				Validator:     testHTTPValidator(srv.URL),
 				TmpfsChecker:  okTmpfs,
 				WrapCommand:   tc.wrapCommand,
 				WrapRunner: func(_ context.Context, cmdExe string, args []string, stdin []byte) ([]byte, error) {
@@ -676,6 +729,7 @@ func TestUnlockUnwrapTrueWhitespaceOnlyAndBoundarySizes(t *testing.T) {
 	client := &UnlockClient{
 		PATDir:        filepath.Join(t.TempDir(), "pat.d"),
 		GitHubBaseURL: srv.URL,
+		Validator:     testHTTPValidator(srv.URL),
 		TmpfsChecker:  okTmpfs,
 		WrapCommand:   exe,
 		WrapRunner: func(_ context.Context, _ string, _ []string, stdin []byte) ([]byte, error) {
