@@ -287,14 +287,14 @@ func (s *Server) newUnixHandler() http.Handler {
 
 func (s *Server) serveRoutes(w http.ResponseWriter, r *http.Request, requireBearer bool) {
 	switch r.URL.Path {
-	case "/v2/health", "/v2/healthz":
+	case "/health", "/healthz":
 		if r.Method != http.MethodGet {
 			writeMethodNotAllowed(w, http.MethodGet)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 
-	case "/v2/status":
+	case "/status":
 		if requireBearer && !s.opts.APIToken.VerifyBearer(r.Header.Get("Authorization")) {
 			writeUnauthorized(w)
 			return
@@ -306,7 +306,7 @@ func (s *Server) serveRoutes(w http.ResponseWriter, r *http.Request, requireBear
 		snap := s.ctrl.Snapshot().Clone()
 		writeJSON(w, http.StatusOK, snap)
 
-	case "/v2/pause":
+	case "/pause":
 		if requireBearer && !s.opts.APIToken.VerifyBearer(r.Header.Get("Authorization")) {
 			writeUnauthorized(w)
 			return
@@ -321,7 +321,7 @@ func (s *Server) serveRoutes(w http.ResponseWriter, r *http.Request, requireBear
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"paused": true})
 
-	case "/v2/resume":
+	case "/resume":
 		if requireBearer && !s.opts.APIToken.VerifyBearer(r.Header.Get("Authorization")) {
 			writeUnauthorized(w)
 			return

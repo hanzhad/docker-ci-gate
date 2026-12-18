@@ -89,7 +89,7 @@ repo_egress_modes:
 - **`allowlist` (default):** Attaches each pod to an isolated `/29` bridge (`cipod-<hex8>`) and routes HTTP/HTTPS through `ci-egress:3128`. `ci-pod-init` runs a local `dnsmasq` NXDOMAIN sinkhole (`127.0.0.1`) and exports `CI_RUNNERS_EGRESS_MODE=allowlist`. `ci-egress` rejects blocked targets with HTTP `403 Forbidden` and header `X-CI-Egress-Block: allowlist`.
 - **`direct`:** Attaches pods to `cidirect0`, omits proxy variables, writes public DNS (`1.1.1.1`, `8.8.8.8`), and exports `CI_RUNNERS_EGRESS_MODE=direct`. The daemon fails closed if `cidirect0` or `ci-runners-firewall.service` rules are missing.
 
-See [Architecture (v2)](docs/architecture.md) and [Operations Runbook (v2)](docs/operations.md) for firewall layers and troubleshooting.
+See [Architecture](docs/architecture.md) and [Operations Runbook](docs/operations.md) for firewall layers and troubleshooting.
 
 ## Host Runtime Profiles
 
@@ -119,14 +119,14 @@ Automatic guardrails pause new pod launches when host capacity tightens:
 
 ## Control API, Status Schema, and MCP
 
-- **`status.v2.schema.json`:** `GET /v2/status` and `ci-runners status --json` emit a `schema: 2` JSON payload. It reports lock state, slots, pods, queue depth, `cache_bytes`, `cache_max_bytes`, rate limits, memory floor, and load.
+- **`status.schema.json`:** `GET /status` and `ci-runners status --json` emit a `schema: 1` JSON payload. It reports lock state, slots, pods, queue depth, `cache_bytes`, `cache_max_bytes`, rate limits, memory floor, and load.
 - **`ci-runners mcp`:** Runs a stdio JSON-RPC 2.0 MCP server exposing `ci_status`, `ci_doctor`, and `ci_job_logs`.
 - **`delivery-gate`:** Routes PR workflows on `little`, `big`, and `mega` labels to isolated `ci-runners` pods.
 
 ## Documentation and Verification
 
-- [Architecture (v2)](docs/architecture.md) — `tini` + `ci-pod-init`, runtime profiles, `ci-runner-cache`, firewalls, `ci-egress`, `registry`, `.git` mirror seeding, and Control API.
-- [Operations Runbook (v2)](docs/operations.md) — WSL2, Linux Sysbox, macOS Lima setup, `PIN_VAULT_WRAP` / `--unwrap`, `ci-runners setup --install-firewall`, and `delivery-gate`.
+- [Architecture](docs/architecture.md) — `tini` + `ci-pod-init`, runtime profiles, `ci-runner-cache`, firewalls, `ci-egress`, `registry`, `.git` mirror seeding, and Control API.
+- [Operations Runbook](docs/operations.md) — WSL2, Linux Sysbox, macOS Lima setup, `PIN_VAULT_WRAP` / `--unwrap`, `ci-runners setup --install-firewall`, and `delivery-gate`.
 - [Optimizing CI Jobs](docs/optimizing-jobs.md) — slot classes (`little`, `big`, `mega`), `steal_after_seconds`, `mega` drain mode, `host_tag` targeting, `claim_delay_seconds`, `label_aliases`, and `vars.CI_RUNNER`.
 - [Security Policy](SECURITY.md) & [Contributing](CONTRIBUTING.md)
 

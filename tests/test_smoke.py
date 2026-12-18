@@ -33,7 +33,7 @@ class SmokeTest(unittest.TestCase):
             "gate",
             "Dockerfile",
             "entrypoint.sh",
-            "status.schema.json",
+            "status.v2.schema.json",
             "seed.sh",
             "seed.list",
             "autolink-node.sh",

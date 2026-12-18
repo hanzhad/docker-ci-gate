@@ -684,8 +684,8 @@ func TestStatusSnapshotJSONShapeAndConcurrentAccess(t *testing.T) {
 		t.Fatalf("json.Unmarshal error = %v", err)
 	}
 
-	if doc["schema"] != float64(2) {
-		t.Fatalf("schema = %v, want 2", doc["schema"])
+	if doc["schema"] != float64(1) {
+		t.Fatalf("schema = %v, want 1", doc["schema"])
 	}
 	if doc["locked"] != true {
 		t.Fatalf("locked = %v, want true", doc["locked"])

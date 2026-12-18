@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/hanzhad/self-hosted-ci-runners/blob/main/status.v2.schema.json",
-  "title": "ci-runners status --json (v2)",
-  "description": "Schema v2 for GET /v2/status and `ci-runners status --json`.",
+  "$id": "https://github.com/hanzhad/self-hosted-ci-runners/blob/main/status.schema.json",
+  "title": "ci-runners status --json",
+  "description": "Schema for GET /status and `ci-runners status --json`.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -30,7 +30,7 @@
   ],
   "properties": {
     "schema": {
-      "const": 2
+      "const": 1
     },
     "ts": {
       "type": "string",

@@ -177,7 +177,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  pause         Pause spawning new runner containers")
 	_, _ = fmt.Fprintln(w, "  resume        Resume spawning runner containers")
 	_, _ = fmt.Fprintln(w, "  setup         Check host readiness for the active profile and print remediation")
-	_, _ = fmt.Fprintln(w, "  doctor        Check host readiness, config, and Control API /v2/health")
+	_, _ = fmt.Fprintln(w, "  doctor        Check host readiness, config, and Control API /health")
 	_, _ = fmt.Fprintln(w, "  mcp           Run the stdio MCP server (ci_status, ci_doctor, ci_job_logs)")
 	_, _ = fmt.Fprintln(w, "  version             Print version and commit information")
 	_, _ = fmt.Fprintln(w, "  cache-prune-helper  Prune a host cache directory to a byte limit")
@@ -629,7 +629,7 @@ func runStatusCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 
 	var asJSON bool
 	var tFlags controlTransportFlags
-	fs.BoolVar(&asJSON, "json", false, "Print status as schema v2 JSON")
+	fs.BoolVar(&asJSON, "json", false, "Print status as JSON")
 	registerTransportFlags(fs, &tFlags)
 
 	if err := fs.Parse(args); err != nil {
@@ -643,7 +643,7 @@ func runStatusCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if err != nil {
 		return err
 	}
-	body, err := client.do(context.Background(), http.MethodGet, "/v2/status")
+	body, err := client.do(context.Background(), http.MethodGet, "/status")
 	if err != nil {
 		return err
 	}
@@ -704,7 +704,7 @@ func runPauseCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if err != nil {
 		return err
 	}
-	if _, err := client.do(context.Background(), http.MethodPost, "/v2/pause"); err != nil {
+	if _, err := client.do(context.Background(), http.MethodPost, "/pause"); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintln(stdout, "paused")
@@ -729,7 +729,7 @@ func runResumeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if err != nil {
 		return err
 	}
-	if _, err := client.do(context.Background(), http.MethodPost, "/v2/resume"); err != nil {
+	if _, err := client.do(context.Background(), http.MethodPost, "/resume"); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintln(stdout, "resumed")
@@ -948,18 +948,18 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 			Detail:      fmt.Sprintf("resolve control client: %v", err),
 			Remediation: "Start the ci-runners daemon (docker compose up -d) or pass --socket/--addr.",
 		})
-	} else if _, err := client.do(ctx, http.MethodGet, "/v2/health"); err != nil {
+	} else if _, err := client.do(ctx, http.MethodGet, "/health"); err != nil {
 		checks = append(checks, setup.CheckResult{
 			Name:        "control_api",
 			Status:      setup.StatusFail,
-			Detail:      fmt.Sprintf("GET /v2/health failed: %v", err),
+			Detail:      fmt.Sprintf("GET /health failed: %v", err),
 			Remediation: "Start the ci-runners daemon (docker compose up -d) and verify Control API socket/port.",
 		})
 	} else {
 		checks = append(checks, setup.CheckResult{
 			Name:   "control_api",
 			Status: setup.StatusPass,
-			Detail: "Control API /v2/health is reachable",
+			Detail: "Control API /health is reachable",
 		})
 	}
 
@@ -1068,7 +1068,7 @@ func runMCPCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cl
 				if err != nil {
 					return nil, err
 				}
-				body, err := client.do(ctx, http.MethodGet, "/v2/status")
+				body, err := client.do(ctx, http.MethodGet, "/status")
 				if err != nil {
 					return nil, err
 				}
@@ -1084,7 +1084,7 @@ func runMCPCmd(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cl
 					})
 					return json.RawMessage(b), nil
 				}
-				if _, err := client.do(ctx, http.MethodGet, "/v2/health"); err != nil {
+				if _, err := client.do(ctx, http.MethodGet, "/health"); err != nil {
 					b, _ := json.Marshal(map[string]any{
 						"ok":          false,
 						"control_api": "unhealthy",

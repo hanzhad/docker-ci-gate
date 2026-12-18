@@ -1,4 +1,4 @@
-# Architecture (v2)
+# Architecture
 
 ## Standalone Multi-Host Operation
 
@@ -79,5 +79,5 @@ Each runner pod starts with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/
 - **Slot classes:** `orchestrator` assigns jobs to `little`, `big`, and `mega` slots without default aliases.
 - **Work stealing and drain mode:** Idle `big` slots claim queued `little` jobs after `steal_after_seconds`. When a `mega` job queues, `orchestrator` halts new launches and drains active pods before starting `mega`.
 - **Resource guardrails:** Spawning pauses whenever host `MemAvailable` falls below `memory_floor_mib` or load exceeds `max_load_avg`.
-- **Control API:** Serves `/v2/health`, `/v2/healthz`, `/v2/status`, `/v2/pause`, and `/v2/resume` over `/run/ci-runners/api.sock` (`0660`, group `ci-api`). It also listens on `127.0.0.1:47291` with a Bearer token from `api.token` and rejects `Origin` and `Sec-Fetch-*` headers.
-- **Status and MCP:** `GET /v2/status` and `ci-runners status --json` match `status.v2.schema.json` (`schema: 2`), including `cache_bytes` and `cache_max_bytes`. `ci-runners mcp` exposes `ci_status`, `ci_doctor`, and `ci_job_logs` over stdio JSON-RPC 2.0.
+- **Control API:** Serves `/health`, `/healthz`, `/status`, `/pause`, and `/resume` over `/run/ci-runners/api.sock` (`0660`, group `ci-api`). It also listens on `127.0.0.1:47291` with a Bearer token from `api.token` and rejects `Origin` and `Sec-Fetch-*` headers.
+- **Status and MCP:** `GET /status` and `ci-runners status --json` match `status.schema.json` (`schema: 1`), including `cache_bytes` and `cache_max_bytes`. `ci-runners mcp` exposes `ci_status`, `ci_doctor`, and `ci_job_logs` over stdio JSON-RPC 2.0.

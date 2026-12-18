@@ -104,7 +104,7 @@ func TestMCPServerStdioToolsFlow(t *testing.T) {
 		Version: "2.0.0",
 		Handlers: Handlers{
 			FetchStatus: func(context.Context) (json.RawMessage, error) {
-				return json.RawMessage(`{"schema":2,"paused":false}`), nil
+				return json.RawMessage(`{"schema":1,"paused":false}`), nil
 			},
 			RunDoctor: func(context.Context) (json.RawMessage, error) {
 				return json.RawMessage(`{"ok":true}`), nil
@@ -128,7 +128,7 @@ func TestMCPServerStdioToolsFlow(t *testing.T) {
 	if len(lines) != 4 {
 		t.Fatalf("expected 4 JSON-RPC responses (notification skipped), got %d:\n%s", len(lines), out.String())
 	}
-	if !strings.Contains(lines[1], `"ci_job_logs"`) || !strings.Contains(lines[2], `\"schema\":2`) || !strings.Contains(lines[3], `\"ok\":true`) {
+	if !strings.Contains(lines[1], `"ci_job_logs"`) || !strings.Contains(lines[2], `\"schema\":1`) || !strings.Contains(lines[3], `\"ok\":true`) {
 		t.Fatalf("unexpected MCP responses:\n%s", out.String())
 	}
 	var initResp struct {
